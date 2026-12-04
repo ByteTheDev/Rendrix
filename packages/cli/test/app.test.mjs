@@ -5,7 +5,7 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { buildApp, BuildError } from '../src/app/build.mjs';
-import { init, findRuntime, packExecutable, MAGIC } from '../src/app/commands.mjs';
+import { init, clean, templateNames, findRuntime, packExecutable, MAGIC } from '../src/app/commands.mjs';
 
 async function project(files) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-cli-test-'));
@@ -161,7 +161,7 @@ test('permissions and window config are validated and normalised', async () => {
   const dir = await project({ 'rendrix.json': '{"name":"p","window":{"width":10,"title":"T"},"permissions":{"network":true,"fs_read":["data"]}}', 'src/main.ts': '' });
   try {
     const { bundle } = await buildApp(dir, { typecheck: false });
-    assert.deepEqual(bundle.permissions, { network: true, fs_read: ['data'], fs_write: [] });
+    assert.deepEqual(bundle.permissions, { network: true, fs_read: ['data'], fs_write: [], notifications: false, shortcuts: false, tray: false });
     assert.equal(bundle.width, 960, 'out-of-range width falls back to the default');
     assert.equal(bundle.title, 'T');
   } finally { await cleanup(dir); }
@@ -214,5 +214,49 @@ test('a compiled bundle runs in the real runtime and responds to a scripted clic
     const r = spawnSync(findRuntime(), ['run', bundlePath, '--headless', '--script', script, '--size', '300x200'], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.match(r.stdout, /\[expect\] ok/);
+  } finally { await cleanup(dir); }
+});
+
+test('every init template type-checks, builds and starts headlessly', async () => {
+  assert.deepEqual(templateNames(), ['3d', 'app', 'form', 'list-detail']);
+  const root = await mkdtemp(path.join(os.tmpdir(), 'rendrix-cli-tpl-'));
+  try {
+    for (const template of templateNames()) {
+      const dir = path.join(root, template);
+      await init(dir, { template });
+      const { bundle } = await buildApp(dir, { typecheck: true });
+      assert.equal(bundle.name, template === '3d' ? 'app-3d' : template);
+      const runtime = findRuntime();
+      if (!runtime) continue;
+      const out = path.join(root, `${template}.rdxapp`);
+      await writeFile(out, JSON.stringify(bundle));
+      const r = spawnSync(runtime, ['run', out, '--headless'], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      assert.doesNotMatch(r.stdout + r.stderr, /Uncaught|\[error\]/);
+    }
+    await assert.rejects(init(path.join(root, 'nope'), { template: '../app' }), /unknown template .*available: 3d, app, form, list-detail/);
+  } finally { await cleanup(root); }
+});
+
+test('clean removes generated folders only, and only inside a project', async () => {
+  const dir = await project({ 'dist/t.rdxapp': 'x', '.rendrix/hot-update.json': '{}', 'src/main.ts': 'export {};' });
+  const other = await mkdtemp(path.join(os.tmpdir(), 'rendrix-cli-other-'));
+  try {
+    assert.deepEqual(await clean(dir), ['dist', '.rendrix']);
+    assert.equal(await readFile(path.join(dir, 'src/main.ts'), 'utf8'), 'export {};');
+    await assert.rejects(readFile(path.join(dir, 'dist/t.rdxapp')));
+    assert.deepEqual(await clean(dir), []);
+    await mkdir(path.join(other, 'dist'));
+    await writeFile(path.join(other, 'dist/keep'), 'k');
+    await assert.rejects(clean(other), /no rendrix\.json/);
+    assert.equal(await readFile(path.join(other, 'dist/keep'), 'utf8'), 'k');
+  } finally { await cleanup(dir); await cleanup(other); }
+});
+
+test('permissions for desktop services reach the bundle and default to denied', async () => {
+  const dir = await project({ 'rendrix.json': '{"name":"t","permissions":{"notifications":true,"tray":"yes"}}', 'src/main.ts': 'export {};' });
+  try {
+    const { bundle } = await buildApp(dir, { typecheck: false });
+    assert.deepEqual([bundle.permissions.notifications, bundle.permissions.shortcuts, bundle.permissions.tray], [true, false, false]);
   } finally { await cleanup(dir); }
 });

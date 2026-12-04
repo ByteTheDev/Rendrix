@@ -32,6 +32,12 @@ pub struct PermissionConfig {
     pub fs_read: Vec<String>,
     #[serde(default)]
     pub fs_write: Vec<String>,
+    #[serde(default)]
+    pub notifications: bool,
+    #[serde(default)]
+    pub shortcuts: bool,
+    #[serde(default)]
+    pub tray: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +86,9 @@ impl AppBundle {
             network: self.permissions.network,
             fs_read: self.permissions.fs_read.iter().map(PathBuf::from).collect(),
             fs_write: self.permissions.fs_write.iter().map(PathBuf::from).collect(),
+            notifications: self.permissions.notifications,
+            shortcuts: self.permissions.shortcuts,
+            tray: self.permissions.tray,
         }
     }
 

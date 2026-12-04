@@ -5,7 +5,7 @@
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { BuildError } from '../src/app/build.mjs';
-import { build, check, dev, doctor, init, pack, render, run } from '../src/app/commands.mjs';
+import { build, check, clean, dev, doctor, init, pack, render, run, templateNames } from '../src/app/commands.mjs';
 
 const require = createRequire(import.meta.url);
 const VERSION = require('../package.json').version;
@@ -13,7 +13,7 @@ const VERSION = require('../package.json').version;
 const HELP = `rendrix ${VERSION}: build native apps with TypeScript, DOM and CSS (no Chromium, Electron or WebView)
 
 Usage:
-  rendrix init <dir> [--name N] [--template app]   create a new project
+  rendrix init <dir> [--name N] [--template T]      create a new project (templates: ${templateNames().join(', ')})
   rendrix dev [dir]                                 build, run, and rebuild on every change
   rendrix build [dir] [--out file] [--no-typecheck] [--check-js] compile to a .rdxapp bundle
   rendrix run [dir]                                 build and run once
@@ -22,8 +22,12 @@ Usage:
   build a standalone executable, .app bundle (macOS) or tarball (Linux)
   rendrix render <page.html|dir> -o out.png|out.pdf|frames/ [--size WxH] [--scale S] [--frames N] [--frame-ms MS] [--script steps.json]
   render a page headlessly (PNG, PDF, or a PNG frame sequence for the /video pipeline)
+  rendrix clean [dir]                               delete the project's dist/ and .rendrix/ folders
   rendrix doctor [dir]                              verify the toolchain, GPU and runtime
-  rendrix help | version
+  rendrix help | version                            (also --help, -h, --version)
+
+Permissions (rendrix.json "permissions"): network, fs_read, fs_write, notifications,
+  shortcuts, tray. Everything is denied unless listed; shortcuts and tray are desktop only.
 
 Options (any command that takes [dir] defaults to the current directory):
   --target TRIPLE                                    package for another OS/arch (e.g. aarch64-apple-darwin,
@@ -76,6 +80,8 @@ function parse(argv) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  if (argv.includes('--help') || argv.includes('-h')) { console.log(HELP); return 0; }
+  if (argv[0] === '--version') { console.log(VERSION); return 0; }
   const cmd = argv[0] && !argv[0].startsWith('-') ? argv.shift() : 'help';
   const opts = parse(argv);
   const dir = path.resolve(opts._[0] || '.');
@@ -87,8 +93,9 @@ async function main() {
     case 'dev': await dev(dir, opts); return 0;
     case 'package': await pack(dir, opts); return 0;
     case 'render': if (!opts._[0]) throw new BuildError('usage: rendrix render <page.html|dir> -o out.png|out.pdf|frames/'); await render(opts._[0], opts); return 0;
+    case 'clean': await clean(dir); return 0;
     case 'doctor': return doctor(dir);
-    case 'version': case '--version': console.log(VERSION); return 0;
+    case 'version': console.log(VERSION); return 0;
     case 'help': default: console.log(HELP); return cmd === 'help' ? 0 : 2;
   }
 }

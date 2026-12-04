@@ -119,6 +119,10 @@ authoritative for resolved versions.
 | `gilrs` | 0.11 | `rendrix-runtime` (non-mobile) | Desktop gamepad input forwarded into `Session` | 1 Essential |
 | `web-time` | 1 | `rendrix-core`, `-js`, `-runtime` | A `Instant` that works on native and wasm32 (`std::time::Instant` panics on wasm) | 1 Essential |
 | `sys-locale`, `glam` | 0.3, 0.34 | workspace | OS locale detection and small vector/matrix math for 3D scene projection | 1 Essential |
+| `global-hotkey`, `tray-icon` | 0.11, 0.28 | `rendrix-runtime` (desktop; tray on Windows/macOS) | Global shortcuts and the tray icon (0.5.2) | 1 Essential |
+| `windows` | 0.62 | `rendrix-runtime` (Windows) | WinRT toast notifications (0.5.2) | 1 Essential |
+| `zbus`, `ksni` | 5, 0.3 | `rendrix-runtime` (Linux/BSD) | D-Bus notifications, the Wayland shortcut portal and a StatusNotifierItem tray, without GTK (0.5.2) | 1 Essential |
+| `objc2`, `objc2-foundation`, `objc2-user-notifications`, `block2` | 0.6, 0.3, 0.3, 0.6 | `rendrix-runtime` (macOS/iOS) | `UNUserNotificationCenter` (0.5.2) | 1 Essential |
 | `wasm-bindgen`, `wasm-bindgen-futures`, `js-sys`, `web-sys` | 0.2 / 0.4 / 0.3 / 0.3 | `rendrix-web` only (wasm32) | Bind the same engine to the browser Worker, `OffscreenCanvas` and browser APIs | 1 Essential (web target) |
 
 `packages/cli/src/installer/*` and `signing.mjs` are now wired into `rendrix package --sign --installer nsis --manifest/--manifest-key/--publish-url/--app-version` plus macOS `.app` layout (S1); the "unwired" note above is superseded. The renderer's offscreen compositing (real blur, backdrop-filter, per-pixel polygon clips), Canvas 2D, SVG painting and 3D scene rasterization are implemented internally in `rendrix-gfx` with no new rendering dependencies.

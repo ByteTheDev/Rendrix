@@ -48,7 +48,8 @@ npm test                              # Rust workspace + CLI tests
 npm run wpt                           # curated CSS layout conformance subset
 ```
 
-Create your own: `rendrix init my-app && cd my-app && rendrix dev`. Ship it: `rendrix package` produces one
+Create your own: `rendrix init my-app && cd my-app && rendrix dev` (`--template form`, `list-detail` or `3d`
+for other starting points). Ship it: `rendrix package` produces one
 standalone executable that needs no Node, Bun or browser. The bare Windows `rendrix-runtime.exe` built with
 the current release profile is roughly 15–16 MB; the older ≈13.8 MB figure was a *packaged app* from a
 pre-0.5.0 revision and is not comparable (see [PERF_BINARY_SIZE.md](docs/PERF_BINARY_SIZE.md)). Packaging is target-driven:
