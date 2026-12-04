@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
+import { inflateSync } from 'node:zlib';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { resolveTarget, isCrossTarget } from '../src/app/target.mjs';
 import { androidManifest, findAndroidTools, iosPlist, mobileConfig, signIosApp, versionCodeFor, writeApk, writeIosApp, writeIpa, BUNDLE_FILE } from '../src/app/mobile.mjs';
@@ -97,4 +98,11 @@ test('the iOS .app and .ipa layouts keep the bundle outside the executable', asy
     await assert.rejects(signIosApp(appDir, target, { RENDRIX_IOS_IDENTITY: 'x' }, 'darwin'), /both/);
     assert.equal(await signIosApp(appDir, target, {}, 'linux'), 'unsigned');
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('the generated icon holds a zlib stream that decodes to the full image', () => {
+  const png = defaultPng(192);
+  const at = png.indexOf('IDAT');
+  const pixels = inflateSync(png.subarray(at + 4, at + 4 + png.readUInt32BE(at - 4)));
+  assert.equal(pixels.length, (192 * 4 + 1) * 192);
 });
