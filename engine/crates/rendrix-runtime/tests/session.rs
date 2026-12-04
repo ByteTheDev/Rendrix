@@ -268,3 +268,85 @@ fn focus_visible_follows_input_modality() {
     assert_eq!(eval(&mut s, "document.getElementById('b').matches(':focus-visible')"), "true");
     assert_eq!(eval(&mut s, "getComputedStyle(document.getElementById('b')).backgroundColor"), "rgb(0, 255, 0)");
 }
+
+const RANGE_PAGE: &str = r#"<html><head><style>body{margin:0} input{display:block;margin:0;width:216px}</style></head><body>
+  <input id="r" type="range" min="0" max="200" step="10" value="100"><input id="off" type="range" disabled value="20">
+  <script type="module" src="main.js"></script></body></html>"#;
+
+const RANGE_JS: &str = r#"
+  globalThis.log = [];
+  for (const id of ['r','off']) {
+    const el = document.getElementById(id);
+    for (const t of ['input','change']) el.addEventListener(t, () => log.push(t + ':' + id + ':' + el.valueAsNumber));
+  }
+"#;
+
+fn take_log(s: &mut Session) -> String {
+    eval(s, "log.splice(0).join(' ')")
+}
+
+#[test]
+fn range_pointer_drag_fires_input_then_one_change() {
+    let mut s = session(RANGE_PAGE, RANGE_JS);
+    let (x, y) = center(&mut s, "#r");
+    // Thumb travel is 200px (216 wide, 16px thumb): one CSS px is one unit.
+    s.pointer_move(x, y);
+    s.pointer_down(x + 50.0, y, 0);
+    assert_eq!(take_log(&mut s), "input:r:150");
+    s.pointer_move(x + 52.0, y);
+    assert_eq!(take_log(&mut s), "", "same step, no event");
+    s.pointer_move(x + 500.0, y + 200.0);
+    s.pointer_up(x + 500.0, y + 200.0, 0);
+    assert_eq!(take_log(&mut s), "input:r:200 change:r:200", "drag continues outside the control");
+    s.pointer_move(x - 100.0, y);
+    assert_eq!(take_log(&mut s), "", "released");
+}
+
+#[test]
+fn range_touch_drag_and_tap() {
+    let mut s = session(RANGE_PAGE, RANGE_JS);
+    let (x, y) = center(&mut s, "#r");
+    s.touch_start(0, x, y);
+    s.touch_move(0, x + 30.0, y + 1.0);
+    s.touch_move(0, x + 60.0, y + 2.0);
+    s.touch_end(0, x + 60.0, y + 2.0);
+    assert_eq!(take_log(&mut s), "input:r:130 input:r:160 change:r:160");
+    s.touch_start(0, x - 40.0, y);
+    s.touch_end(0, x - 40.0, y);
+    assert_eq!(take_log(&mut s), "input:r:60 change:r:60");
+}
+
+#[test]
+fn range_keyboard_attributes_and_disabled() {
+    let mut s = session(RANGE_PAGE, RANGE_JS);
+    s.js.eval("document.getElementById('r').focus()").unwrap();
+    for (k, want) in [("ArrowRight", "110"), ("ArrowUp", "120"), ("ArrowLeft", "110"), ("ArrowDown", "100"), ("PageUp", "120"), ("PageDown", "100"), ("End", "200"), ("Home", "0")] {
+        s.key_down(key(k));
+        s.key_up(key(k));
+        assert_eq!(take_log(&mut s), format!("input:r:{want} change:r:{want}"), "{k}");
+    }
+    s.key_down(key("ArrowLeft"));
+    assert_eq!(take_log(&mut s), "", "at the minimum");
+    assert_eq!(eval(&mut s, "(r => (r.valueAsNumber = 74, r.value))(document.getElementById('r'))"), "70");
+    assert_eq!(eval(&mut s, "document.getElementById('r').setAttribute('max', '50'), document.getElementById('r').value"), "50");
+    assert_eq!(take_log(&mut s), "", "script changes are silent");
+    let (x, y) = center(&mut s, "#off");
+    s.pointer_down(x + 60.0, y, 0);
+    s.pointer_up(x + 60.0, y, 0);
+    assert_eq!(take_log(&mut s), "");
+    assert_eq!(eval(&mut s, "document.getElementById('off').value"), "20");
+}
+
+#[test]
+fn range_accessibility_role_and_value() {
+    let mut s = session(RANGE_PAGE, RANGE_JS);
+    s.frame();
+    let id = s.query("#r").unwrap();
+    let tree = rendrix_js::host::a11y::build_tree(&s.js.host.borrow());
+    let node = &tree.nodes.iter().find(|(n, _)| *n == rendrix_js::host::a11y::node_id(id)).unwrap().1;
+    assert_eq!(node.role(), accesskit::Role::Slider);
+    assert_eq!((node.numeric_value(), node.min_numeric_value(), node.max_numeric_value()), (Some(100.0), Some(0.0), Some(200.0)));
+    assert!(node.supports_action(accesskit::Action::Increment));
+    s.nudge_range(id, 1.0);
+    assert_eq!(take_log(&mut s), "input:r:110 change:r:110");
+}

@@ -5,11 +5,13 @@
 //! collapsing, replaced elements, form controls, generated content and containing blocks for
 //! absolutely positioned boxes.
 
+use crate::table::{self, TableSlots};
 use crate::Engine;
 use rendrix_css::{Align, ComputedStyle, Dim, Display, GridLine, RepeatCount, TextAlign, TrackItem, TrackSize, WhiteSpace};
 use rendrix_dom::{NodeId, NodeKind};
 use rendrix_layout::{InlineContent, InlineRun, LayoutKind, LayoutNode};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub const ANON: u64 = 1 << 40;
@@ -33,6 +35,8 @@ pub(crate) struct Builder<'a> {
     taken: HashMap<u64, LayoutNode>,
     /// P1: DOM ids whose box subtree must be rebuilt (this frame's style/state roots).
     dirty: HashSet<NodeId>,
+    /// Slot grids computed during this build.
+    tables: HashMap<NodeId, Rc<TableSlots>>,
 }
 
 fn is_text_input(engine: &Engine, id: NodeId) -> bool {
@@ -41,7 +45,7 @@ fn is_text_input(engine: &Engine, id: NodeId) -> bool {
 
 impl<'a> Builder<'a> {
     pub fn new(engine: &'a Engine) -> Self {
-        Builder { engine, abs_stack: vec![Vec::new()], taken: HashMap::new(), dirty: HashSet::new() }
+        Builder { engine, abs_stack: vec![Vec::new()], taken: HashMap::new(), dirty: HashSet::new(), tables: HashMap::new() }
     }
 
     pub fn build_root(mut self) -> Option<LayoutNode> {
@@ -70,48 +74,47 @@ impl<'a> Builder<'a> {
         matches!(tag, "img" | "canvas" | "video" | "svg" | "iframe" | "object" | "embed" | "rendrix-scene")
     }
 
+    fn table_slots(&mut self, table: NodeId) -> Rc<TableSlots> {
+        let engine = self.engine;
+        self.tables.entry(table).or_insert_with(|| Rc::new(TableSlots::build(engine, table))).clone()
+    }
+
     /// Rewrite a `display: table` style into its grid-backed equivalent.
-    fn table_grid_style(engine: &Engine, id: NodeId, style: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+    fn table_grid_style(&mut self, id: NodeId, style: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
         let mut s = (**style).clone();
         s.display = Display::Grid;
         if s.grid_template_columns.is_empty() {
-            let cols = Self::table_columns(engine, id).max(1);
+            let cols = self.table_slots(id).column_count as u16;
             s.grid_template_columns = vec![TrackItem::Repeat(RepeatCount::Count(cols), vec![TrackSize::Fr(1.0)])];
         }
         Arc::new(s)
     }
 
-    /// Widest row of the table in cells (through row groups; bare cells count as
-    /// one-column rows). Capped: pathological tables still lay out.
-    fn table_columns(engine: &Engine, id: NodeId) -> u16 {
-        let mut max = 0u16;
-        for row in engine.doc.child_elements(id) {
-            match engine.style_of(row).map(|s| s.display) {
-                Some(Display::TableRow) => max = max.max(Self::row_cells(engine, row)),
-                Some(Display::TableHeaderGroup) | Some(Display::TableRowGroup) | Some(Display::TableFooterGroup) => {
-                    for r in engine.doc.child_elements(row) {
-                        if engine.style_of(r).map(|s| s.display) == Some(Display::TableRow) {
-                            max = max.max(Self::row_cells(engine, r));
-                        }
-                    }
+    /// In a table with spans, cells and captions are placed explicitly in the slot grid.
+    fn place_table_item(&mut self, id: NodeId, style: &Arc<ComputedStyle>) -> Option<Arc<ComputedStyle>> {
+        let table = table::owning_table(self.engine, id)?;
+        let slots = self.table_slots(table);
+        if !slots.spanned {
+            return None;
+        }
+        let mut s = (**style).clone();
+        if style.display == Display::TableCaption {
+            let row = slots.captions.iter().position(|c| *c == id)?;
+            s.grid_row = (GridLine::Line(row as i16 + 1), GridLine::Auto);
+        } else {
+            let slot = slots.cells.get(&id)?;
+            let row = slots.captions.len() + slot.row;
+            s.grid_row = (GridLine::Line(row.min(i16::MAX as usize - 1) as i16 + 1), GridLine::Span(slot.rows as u16));
+            s.grid_column = (GridLine::Line(slot.column as i16 + 1), GridLine::Span(slot.columns as u16));
+            // A cell's `height` is a minimum: it still stretches over the rows it covers.
+            if let Dim::Px(h) = s.height {
+                s.height = Dim::Auto;
+                if !matches!(s.min_height, Dim::Px(m) if m > h) {
+                    s.min_height = Dim::Px(h);
                 }
-                // Cells outside any row (invalid HTML the parser kept): each starts a row.
-                Some(Display::TableCell) => max = max.max(1),
-                _ => {}
             }
         }
-        max.max(1).min(64)
-    }
-
-    fn row_cells(engine: &Engine, row: NodeId) -> u16 {
-        let mut n = 0u16;
-        for c in engine.doc.child_elements(row) {
-            if engine.style_of(c).map(|s| s.display) == Some(Display::TableCell) {
-                // `colspan` is not modelled: one cell, one column.
-                n += 1;
-            }
-        }
-        n.max(1).min(64)
+        Some(Arc::new(s))
     }
 
     fn is_box_like(s: &ComputedStyle) -> bool {
@@ -199,9 +202,10 @@ impl<'a> Builder<'a> {
         // `display: table` collapses to a grid-like layout: the table becomes a grid
         // container (explicit `grid-template-*` wins; otherwise one `1fr` track per
         // column, counted from the rows), rows and row groups dissolve, cells are items.
-        // `colspan`/`rowspan`, automatic column sizing and anonymous table objects are ❌.
+        // `colspan`/`rowspan` place cells explicitly (see `table`). Automatic column sizing
+        // and anonymous table objects are not modelled.
         if style.display == Display::Table {
-            style = Self::table_grid_style(engine, id, &style);
+            style = self.table_grid_style(id, &style);
         }
         // Multi-column basics: `column-count` (or a `column-width` that yields > 1
         // column against the viewport width) lays children out in N equal grid tracks.
@@ -233,6 +237,12 @@ impl<'a> Builder<'a> {
                         style = Arc::new(s);
                     }
                 }
+            }
+        }
+
+        if matches!(style.display, Display::TableCell | Display::TableCaption) {
+            if let Some(placed) = self.place_table_item(id, &style) {
+                style = placed;
             }
         }
 
@@ -746,10 +756,20 @@ fn unit_candidates(engine: &Engine, id: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     let mut cur = box_ancestor(engine, start);
     while let Some(n) = cur {
-        out.push(n);
+        // Spans make every cell's position depend on its neighbours: rebuild the whole table.
+        if !in_spanned_table(engine, n) {
+            out.push(n);
+        }
         cur = box_ancestor(engine, engine.doc.parent(n));
     }
     out
+}
+
+fn in_spanned_table(engine: &Engine, id: NodeId) -> bool {
+    if !table::is_cell(engine, id) {
+        return false;
+    }
+    table::owning_table(engine, id).is_some_and(|t| TableSlots::build(engine, t).spanned)
 }
 
 fn contains(engine: &Engine, anc: NodeId, desc: NodeId) -> bool {
@@ -865,7 +885,7 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
         } else {
             return (false, Vec::new()); // unit not in the old tree: full rebuild
         }
-        let mut builder = Builder { engine, abs_stack: vec![Vec::new()], taken: std::mem::take(&mut pool), dirty: dirty.clone() };
+        let mut builder = Builder { engine, abs_stack: vec![Vec::new()], taken: std::mem::take(&mut pool), dirty: dirty.clone(), tables: HashMap::new() };
         let rebuilt = builder.build_box_cached(u);
         if !builder.abs_stack[0].is_empty() {
             return (false, Vec::new()); // escaping out-of-flow boxes: full rebuild re-hangs them

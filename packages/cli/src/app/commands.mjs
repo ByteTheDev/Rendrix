@@ -1,9 +1,9 @@
-// `rendrix` commands for application projects: init, check, build, run, dev, package, doctor, render.
+// `rendrix` commands for application projects: init, check, build, run, dev, package, clean, doctor, render.
 
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, watch, statSync } from 'node:fs';
+import { existsSync, readdirSync, watch, statSync } from 'node:fs';
 import { readFile, writeFile, mkdir, mkdtemp, readdir, copyFile, rm, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { buildApp, writeBundle, bundleStats, typeCheck, loadProject, BuildError, BUNDLE_FORMAT } from './build.mjs';
@@ -283,11 +283,17 @@ export async function writeHotUpdate(dir, bundle) {
 
 // ----- init -----------------------------------------------------------------------------------
 
+export function templateNames() {
+  return readdirSync(path.join(cliRoot, 'templates'), { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+}
+
 export async function init(target, opts = {}) {
   const dir = path.resolve(target);
-  const name = (opts.name || path.basename(dir)).replace(/[^A-Za-z0-9_-]/g, '-').replace(/^[^A-Za-z]+/, 'app-') || 'app';
-  const template = path.join(cliRoot, 'templates', opts.template || 'app');
-  if (!existsSync(template)) throw new BuildError(`unknown template '${opts.template || 'app'}'`);
+  const name = (opts.name || path.basename(dir)).replace(/[^A-Za-z0-9_-]/g, '-').replace(/^(?=[^A-Za-z])/, 'app-') || 'app';
+  const chosen = opts.template || 'app';
+  const available = templateNames();
+  if (!available.includes(chosen)) throw new BuildError(`unknown template '${chosen}' (available: ${available.join(', ')})`);
+  const template = path.join(cliRoot, 'templates', chosen);
   if (existsSync(dir) && (await readdir(dir)).length) throw new BuildError(`${dir} already exists and is not empty`);
   const typesDir = path.join(repoRoot, 'packages', 'types');
   const typesRel = existsSync(path.join(typesDir, 'index.d.ts')) ? path.relative(dir, typesDir).split(path.sep).join('/') : null;
@@ -304,8 +310,26 @@ export async function init(target, opts = {}) {
     }
   }
   await copyDir(template, dir);
-  ok(`created ${path.relative(process.cwd(), dir) || '.'} from the '${opts.template || 'app'}' template`);
+  ok(`created ${path.relative(process.cwd(), dir) || '.'} from the '${chosen}' template`);
   console.log(`\n  cd ${path.relative(process.cwd(), dir) || '.'}\n  rendrix dev      # build, run and rebuild on change\n  rendrix package  # produce a standalone executable\n`);
+}
+
+// ----- clean ----------------------------------------------------------------------------------
+
+/** Remove what `build`, `package` and `dev` generate: `dist/` and `.rendrix/` inside a project. */
+export async function clean(dir) {
+  dir = path.resolve(dir);
+  // Only inside a project, so a mistyped path never deletes somebody else's `dist`.
+  if (!existsSync(path.join(dir, 'rendrix.json'))) throw new BuildError(`${dir} has no rendrix.json; \`rendrix clean\` only runs inside a Rendrix project`);
+  const removed = [];
+  for (const name of ['dist', '.rendrix']) {
+    const target = path.join(dir, name);
+    if (!existsSync(target)) continue;
+    await rm(target, { recursive: true, force: true });
+    removed.push(name);
+  }
+  ok(removed.length ? `removed ${removed.join(', ')}` : 'nothing to clean');
+  return removed;
 }
 
 // ----- doctor ---------------------------------------------------------------------------------

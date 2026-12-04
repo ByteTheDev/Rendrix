@@ -744,6 +744,19 @@ impl<'a> Painter<'a> {
                     return;
                 }
                 let id = node.id as NodeId;
+                // Range track and thumb.
+                if let Some(range) = engine.doc.range_state(id) {
+                    let disabled = engine.doc.has_attr(id, "disabled");
+                    let accent = if disabled { Color::rgba(0.68, 0.68, 0.68, 1.0) } else { Color::rgba(0.102, 0.451, 0.91, 1.0) };
+                    let rest = Color::rgba(0.82, 0.82, 0.84, 1.0);
+                    let (thumb, left) = range_geometry(content_x, content_w, content_h, range.fraction() as f32);
+                    let (track, mid) = (4.0f32.min(content_h), content_y + content_h / 2.0);
+                    let bar = |x: f32, w: f32, fill: Color| Item::Rect(RectItem { rect: [x, mid - track / 2.0, w, track], radii: [track / 2.0; 4], fill: Fill::Solid(fill), border: None });
+                    self.list.push(bar(content_x, content_w, rest));
+                    self.list.push(bar(content_x, left + thumb / 2.0 - content_x, accent));
+                    self.list.push(Item::Rect(RectItem { rect: [left, mid - thumb / 2.0, thumb, thumb], radii: [thumb / 2.0; 4], fill: Fill::Solid(accent), border: None }));
+                    return;
+                }
                 // Checkbox / radio marks.
                 if engine.doc.tag(id) == Some("input") && engine.doc.is_checked(id) {
                     let ty = engine.doc.get_attr(id, "type").unwrap_or("").to_ascii_lowercase();
@@ -834,6 +847,12 @@ impl<'a> Painter<'a> {
             self.clips.pop();
         }
     }
+}
+
+/// Thumb diameter and left edge of a range input with the given content box.
+pub(crate) fn range_geometry(x: f32, width: f32, height: f32, fraction: f32) -> (f32, f32) {
+    let thumb = height.min(16.0).min(width).max(0.0);
+    (thumb, x + (width - thumb) * fraction)
 }
 
 /// Bounds of a box after its own transform, expressed in the parent's coordinate space.

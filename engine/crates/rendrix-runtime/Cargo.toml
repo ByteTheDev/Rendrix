@@ -32,6 +32,18 @@ winit.workspace = true
 pollster.workspace = true
 accesskit_winit = "0.34"
 
+# Desktop only: global shortcuts (all desktops) and the tray icon (Windows and macOS; the Linux
+# backend would add GTK to every Linux build, so it is not offered yet).
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
+global-hotkey = "0.11"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = { version = "0.28", default-features = false }
+
+# Windows toast notifications.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_System_Registry"] }
+
 # Desktop only: system clipboard and gamepads have no backend on Android/iOS (the shell
 # supplies a memory clipboard; gamepads arrive through the platform driver).
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dependencies]

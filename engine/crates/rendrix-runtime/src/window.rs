@@ -192,7 +192,12 @@ impl App {
                 format!("{} ({:?})", i.name, i.backend)
             }, format);
         }
-        let session = Session::new(&self.bundle, Box::new(SystemClipboard::new()), (lw as f32, lh as f32, scale as f32))?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>> = Some(Box::new(crate::desktop_native::NativeDesktop::new()));
+        // Mobile shells have no OS backend: the host refuses these APIs there.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>> = None;
+        let session = Session::new_native(&self.bundle, Box::new(SystemClipboard::new()), (lw as f32, lh as f32, scale as f32), desktop)?;
         window.set_ime_allowed(true);
         // Attach the screen-reader bridge before first show; a missing proxy (tests) skips it.
         let a11y = self.a11y_proxy.clone().map(|proxy| Adapter::with_event_loop_proxy(event_loop, &window, proxy));
@@ -629,8 +634,20 @@ impl App {
                 state.session.js.set_focus(Some(dom));
             }
             Action::Blur => state.session.js.set_focus(None),
+            Action::Increment => state.session.nudge_range(dom, 1.0),
+            Action::Decrement => state.session.nudge_range(dom, -1.0),
             Action::SetValue => {
-                if let Some(ActionData::Value(v)) = req.data {
+                let is_range = state.session.engine.borrow().doc.is_range_input(dom);
+                if is_range {
+                    let v = match &req.data {
+                        Some(ActionData::NumericValue(v)) => Some(*v),
+                        Some(ActionData::Value(v)) => v.trim().parse().ok(),
+                        _ => None,
+                    };
+                    if let Some(v) = v {
+                        state.session.adjust_range(dom, v);
+                    }
+                } else if let Some(ActionData::Value(v)) = req.data {
                     let v = v.to_string();
                     state.session.engine.borrow_mut().doc.set_form_value(dom, &v);
                     state.session.engine.borrow_mut().reset_caret();

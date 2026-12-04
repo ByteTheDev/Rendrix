@@ -54,6 +54,7 @@ select { width: auto; min-width: 6em; padding-right: 1.4em; }
 input[type="button"], input[type="submit"], input[type="reset"] { width: auto; }
 input[type="checkbox"], input[type="radio"] { min-height: 0; }
 input[type="radio"] { border-radius: 50%; }
+input[type="range"], input[type="range"]:disabled { width: 129px; height: 16px; min-height: 0; padding: 0; margin: 2px; border: 0; background-color: transparent; cursor: default; }
 ul, ol, menu { list-style: disc; }
 label { cursor: default; }
 [hidden] { display: none; }

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.2 — Desktop services, range input, table spans and container units
+
+### Added
+- `Notification` (web-standard constructor, `permission`, `requestPermission`, `title`/`body`/`icon`/`tag`/
+  `silent`, `show`/`click`/`close`/`error` events), gated by `permissions.notifications`.
+- `rendrix.globalShortcut` and `rendrix.tray` (desktop only), gated by `permissions.shortcuts` and
+  `permissions.tray`. Headless runs use an in-memory backend that never touches the desktop.
+- CSS container query units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`.
+- `<input type="range">`: rendering, pointer and touch drag, arrow/Page/Home/End keys, `min`/`max`/`step`,
+  `input`/`change` events and a slider accessibility node.
+- Table `colspan` and `rowspan`.
+- `rendrix init --template form|list-detail|3d`, `rendrix clean`, `--help`/`-h`/`--version`.
+- Headless script steps `down` and `up`.
+
+### Fixed
+- Setting an input's or textarea's `value` from script now repaints the control.
+- `rendrix init` keeps the whole directory name when it starts with a digit (`3d` becomes `app-3d`).
+
+### Changed
+- Engine/CLI/types packages now report version `0.5.2`.
+
 ## 0.5.1 — Startup, animation layout and architecture targets
 
 Patch release on top of 0.5.0. Full details are in the 0.5.0 sections below; the changes since the

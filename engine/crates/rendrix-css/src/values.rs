@@ -40,11 +40,16 @@ pub struct LengthContext {
     pub root_font_size: f32,
     pub viewport_w: f32,
     pub viewport_h: f32,
+    /// Content width of the nearest query container (`cqw`/`cqi`); the viewport width without one.
+    pub container_w: f32,
+    /// Content height of the nearest `container-type: size` ancestor (`cqh`/`cqb`); the viewport
+    /// height without one.
+    pub container_h: f32,
 }
 
 impl LengthContext {
     pub fn new(font_size: f32, root_font_size: f32, vw: f32, vh: f32) -> Self {
-        LengthContext { font_size, root_font_size, viewport_w: vw, viewport_h: vh }
+        LengthContext { font_size, root_font_size, viewport_w: vw, viewport_h: vh, container_w: vw, container_h: vh }
     }
 }
 
@@ -140,6 +145,11 @@ fn abs_unit(n: f32, unit: &str, cx: &LengthContext) -> Option<f32> {
         "vh" => n * cx.viewport_h / 100.0,
         "vmin" => n * cx.viewport_w.min(cx.viewport_h) / 100.0,
         "vmax" => n * cx.viewport_w.max(cx.viewport_h) / 100.0,
+        // Horizontal writing mode only: inline = width, block = height.
+        "cqw" | "cqi" => n * cx.container_w / 100.0,
+        "cqh" | "cqb" => n * cx.container_h / 100.0,
+        "cqmin" => n * cx.container_w.min(cx.container_h) / 100.0,
+        "cqmax" => n * cx.container_w.max(cx.container_h) / 100.0,
         "pt" => n * 96.0 / 72.0,
         "pc" => n * 16.0,
         "in" => n * 96.0,
@@ -373,8 +383,18 @@ pub fn value_uses_viewport_units(v: &str) -> bool {
     if lower.contains("var(") || lower.contains("env(") {
         return true;
     }
+    // Container units fall back to the viewport when there is no container, so they count too.
+    has_unit(&lower, &["vw", "vh", "vmin", "vmax"]) || value_uses_container_units(&lower)
+}
+
+/// True when a declaration value contains a container query length unit.
+pub fn value_uses_container_units(v: &str) -> bool {
+    has_unit(&v.to_ascii_lowercase(), &["cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax"])
+}
+
+fn has_unit(lower: &str, units: &[&str]) -> bool {
     let b = lower.as_bytes();
-    for needle in [&b"vw"[..], &b"vh"[..], &b"vmin"[..], &b"vmax"[..]] {
+    for needle in units.iter().map(|u| u.as_bytes()) {
         let mut i = 0;
         while i + needle.len() <= b.len() {
             if &b[i..i + needle.len()] == needle {
@@ -529,6 +549,24 @@ mod tests {
         assert_eq!(parse_length("auto", &cx()), Some(Dim::Auto));
         assert_eq!(parse_length("12", &cx()), None, "unitless non-zero is invalid");
         assert_eq!(parse_length("1in", &cx()), Some(Dim::Px(96.0)));
+    }
+
+    #[test]
+    fn container_units() {
+        let mut c = cx();
+        c.container_w = 400.0;
+        c.container_h = 200.0;
+        assert_eq!(parse_length("10cqw", &c), Some(Dim::Px(40.0)));
+        assert_eq!(parse_length("10cqi", &c), Some(Dim::Px(40.0)));
+        assert_eq!(parse_length("10cqh", &c), Some(Dim::Px(20.0)));
+        assert_eq!(parse_length("10cqb", &c), Some(Dim::Px(20.0)));
+        assert_eq!(parse_length("10cqmin", &c), Some(Dim::Px(20.0)));
+        assert_eq!(parse_length("10cqmax", &c), Some(Dim::Px(40.0)));
+        assert_eq!(parse_length("calc(100% - 5cqw)", &c), Some(Dim::Calc(100.0, -20.0)));
+        assert_eq!(parse_length("10cqw", &cx()), Some(Dim::Px(100.0)), "viewport without a container");
+        assert!(value_uses_container_units("calc(1px + 2CQMIN)"));
+        assert!(value_uses_viewport_units("5cqw"));
+        assert!(!value_uses_container_units("10vw acquire.png"));
     }
 
     #[test]

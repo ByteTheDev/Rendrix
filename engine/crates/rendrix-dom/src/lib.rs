@@ -6,6 +6,8 @@
 
 mod html;
 mod query;
+mod range;
+pub use range::RangeState;
 
 pub use html::{decode_entities, escape_attr, escape_text};
 pub use query::ElRef;
@@ -164,6 +166,8 @@ pub struct Document {
     /// cleared (clearing would need a full scan; a stale `true` only costs a full restyle on
     /// resize, never correctness). P3 reads this to decide whether resize can skip restyle.
     pub inline_viewport_units: bool,
+    /// Set once any `style` attribute uses a container query unit (`cqw`, ...).
+    pub inline_container_units: bool,
     /// Bumped whenever a node leaves its parent (lets wrapper caches know to re-check connectivity).
     pub detach_epoch: u64,
     /// Last input modality: true for keyboard/a11y/programmatic focus (shows `:focus-visible`),
@@ -208,6 +212,7 @@ impl Document {
             gc_pending: false,
             sheets_dirty: true,
             inline_viewport_units: false,
+            inline_container_units: false,
             detach_epoch: 0,
             focus_modality_keyboard: true,
         }
@@ -681,6 +686,7 @@ impl Document {
         // computed styles are provably unaffected (html.rs parses through here too).
         if name == "style" && rendrix_css::values::value_uses_viewport_units(value) {
             self.inline_viewport_units = true;
+            self.inline_container_units |= rendrix_css::values::value_uses_container_units(value);
         }
         self.record(MutationRecord {
             kind: MutationKind::Attributes,
@@ -694,13 +700,17 @@ impl Document {
             old_value: old,
         });
         self.touch(id, false);
+        // A span change moves the cell's neighbours: the row (and so the table) must rebuild.
+        if matches!(name.as_str(), "colspan" | "rowspan") {
+            self.span_changed(id);
+        }
         // Content attributes whose effect lives outside `ComputedStyle`
         // (replaced intrinsic size, control text): force layout even when the
         // computed style is paint-identical. `class`/`style` go through the
         // style layout check instead so paint-only toggles skip layout.
         if matches!(
             name.as_str(),
-            "width" | "height" | "value" | "placeholder" | "src" | "srcset" | "type" | "selected" | "cols" | "rows" | "size"
+            "width" | "height" | "value" | "placeholder" | "src" | "srcset" | "type" | "selected" | "cols" | "rows" | "size" | "colspan" | "rowspan"
         ) {
             self.dirty.content = true;
         }
@@ -724,12 +734,22 @@ impl Document {
             old_value: Some(old),
         });
         self.touch(id, false);
+        if matches!(name.as_str(), "colspan" | "rowspan") {
+            self.span_changed(id);
+        }
         if matches!(
             name.as_str(),
             "width" | "height" | "value" | "placeholder" | "src" | "srcset" | "type" | "selected" | "cols" | "rows" | "size"
         ) {
             self.dirty.content = true;
         }
+    }
+
+    fn span_changed(&mut self, cell: NodeId) {
+        if let Some(row) = self.parent(cell) {
+            self.mark_state_dirty(row);
+        }
+        self.dirty.content = true;
     }
 
     fn sync_cached_attr(e: &mut ElementData, name: &str, value: Option<&str>) {
@@ -779,6 +799,8 @@ impl Document {
         e.form.selection_start = value.len();
         e.form.selection_end = value.len();
         self.touch(id, true);
+        // Controls draw their value inside their own box, so that box must be rebuilt too.
+        self.mark_state_dirty(id);
     }
 
     pub fn set_selection(&mut self, id: NodeId, start: usize, end: usize) {
@@ -805,7 +827,10 @@ impl Document {
                     None => String::new(),
                 }
             }
-            _ => self.form_value(id),
+            _ => match self.range_state(id) {
+                Some(r) => range::format_value(r.value),
+                None => self.form_value(id),
+            },
         }
     }
 

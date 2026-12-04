@@ -10,7 +10,7 @@
     },
     "packages/cli": {
       "name": "@renasine-studios/rendrix",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "bin": {
         "rendrix": "bin/rendrix.mjs",
       },
@@ -36,7 +36,7 @@
     },
     "packages/types": {
       "name": "rendrix",
-      "version": "0.5.1",
+      "version": "0.5.2",
     },
   },
   "packages": {

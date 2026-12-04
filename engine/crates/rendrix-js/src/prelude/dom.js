@@ -604,6 +604,10 @@ function reflectNum(P, prop, attr = prop.toLowerCase(), def = 0) {
   Object.defineProperty(P, prop, { get() { const v = parseFloat(this.getAttribute(attr)); return Number.isNaN(v) ? def : v; }, set(v) { this.setAttribute(attr, String(v)); }, configurable: true, enumerable: true });
 }
 
+for (const [P, prop] of [['colSpan', 'colspan'], ['rowSpan', 'rowspan']]) {
+  Object.defineProperty(global.HTMLTableCellElement.prototype, P, { get() { const v = parseInt(this.getAttribute(prop), 10); return Number.isNaN(v) || v < (P === 'colSpan' ? 1 : 0) ? 1 : v; }, set(v) { this.setAttribute(prop, String(v)); }, configurable: true, enumerable: true });
+}
+
 function formOf(el) { return el.closest('form'); }
 
 // ----- constraint validation ---------------------------------------------------------------

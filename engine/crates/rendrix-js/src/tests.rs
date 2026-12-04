@@ -773,6 +773,7 @@ fn filesystem_access_is_permission_gated() {
         network: false,
         fs_read: vec![dir.clone()],
         fs_write: vec![],
+        ..Default::default()
     };
     let p = dir.join("a.txt").to_string_lossy().replace('\\', "/");
     run(
@@ -1786,4 +1787,103 @@ fn scene3d_set_texture_reaches_the_gpu_texture_store() {
     run(&mut r, "RendrixScene.deleteTexture(9);");
     // The staged entry is gone; the renderer may still hold its own uploaded copy.
     assert!(!rendrix_gfx::scene3d::has_scene_texture(9));
+}
+
+// ----- notifications, global shortcuts, tray -----------------------------------------------------
+
+use crate::desktop::{DesktopEvent, NotificationEventKind};
+
+#[test]
+fn notifications_use_the_headless_backend_and_deliver_events() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.log = []; globalThis.n = new Notification('Hi', { body: 'there', tag: 't', data: { a: 1 }, icon: 'data:image/png;base64,AAEC' });
+        n.onshow = () => log.push('show'); n.addEventListener('click', () => log.push('click:' + n.data.a)); n.onclose = () => log.push('close');
+        Notification.requestPermission().then(p => log.push('permission:' + p));");
+    pump(&mut r, 10);
+    let id = {
+        let h = r.host.borrow();
+        let sent = &h.headless_desktop.notifications[0];
+        assert_eq!((sent.title.as_str(), sent.body.as_str(), sent.tag.as_str(), sent.icon.as_deref()), ("Hi", "there", "t", Some(&[0u8, 1, 2][..])));
+        sent.id
+    };
+    r.host.borrow_mut().headless_desktop.inject(DesktopEvent::Notification { id, kind: NotificationEventKind::Click });
+    pump(&mut r, 10);
+    run(&mut r, "n.close(); n.close();");
+    pump(&mut r, 10);
+    r.host.borrow_mut().headless_desktop.inject(DesktopEvent::Notification { id, kind: NotificationEventKind::Click });
+    pump(&mut r, 10);
+    assert_eq!(s(&mut r, "log.join(' ')"), "permission:granted show click:1 close");
+    assert_eq!(r.host.borrow().headless_desktop.closed, vec![id]);
+}
+
+#[test]
+fn notifications_with_the_same_tag_replace_each_other() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.a = new Notification('1', { tag: 'x' }); globalThis.b = new Notification('2', { tag: 'x' });");
+    assert_eq!(r.host.borrow().headless_desktop.closed.len(), 1);
+}
+
+#[test]
+fn desktop_services_are_permission_gated() {
+    let mut r = rt("");
+    r.host.borrow_mut().permissions = Permissions::default();
+    run(&mut r, "globalThis.log = [Notification.permission]; const n = new Notification('no'); n.onerror = () => log.push('error');
+        rendrix.globalShortcut.register('Ctrl+K', () => {}).catch(e => log.push(/rendrix\\.json/.test(e.message) ? 'shortcut denied' : e.message));
+        rendrix.tray.create({}).catch(e => log.push(/\"tray\"/.test(e.message) ? 'tray denied' : e.message));");
+    pump(&mut r, 20);
+    assert_eq!(s(&mut r, "log.sort().join(', ')"), "denied, error, shortcut denied, tray denied");
+    let h = r.host.borrow();
+    assert!(h.headless_desktop.notifications.is_empty() && h.headless_desktop.shortcuts.is_empty() && h.headless_desktop.tray.is_none());
+}
+
+#[test]
+fn global_shortcuts_register_fire_and_unregister() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.log = []; const g = rendrix.globalShortcut;
+        g.register('Control+Shift+K', a => log.push('fired ' + a));
+        g.register('shift+ctrl+k', () => {}).catch(() => log.push('duplicate'));
+        g.register('K', () => {}).catch(() => log.push('invalid'));");
+    pump(&mut r, 10);
+    assert_eq!(r.host.borrow().headless_desktop.shortcuts, vec!["Ctrl+Shift+KeyK"]);
+    r.host.borrow_mut().headless_desktop.inject(DesktopEvent::Shortcut("Ctrl+Shift+KeyK".into()));
+    pump(&mut r, 10);
+    assert_eq!(s(&mut r, "[rendrix.globalShortcut.isRegistered('Ctrl+Shift+K'), log.join('|')]"), "[true,\"duplicate|invalid|fired Control+Shift+K\"]");
+    run(&mut r, "rendrix.globalShortcut.unregisterAll(); log.length = 0;");
+    r.host.borrow_mut().headless_desktop.inject(DesktopEvent::Shortcut("Ctrl+Shift+KeyK".into()));
+    pump(&mut r, 10);
+    assert_eq!(s(&mut r, "log.length"), "0");
+    assert!(r.host.borrow().headless_desktop.shortcuts.is_empty());
+}
+
+#[test]
+fn tray_menu_selection_click_update_and_destroy() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.log = [];
+        rendrix.tray.create({ tooltip: 'app', menu: [{ id: 'open', label: 'Open' }, { type: 'separator' }, { id: 'quit', label: 'Quit', enabled: false }] }).then(t => {
+          globalThis.t = t; t.addEventListener('click', () => log.push('click')); t.addEventListener('select', e => log.push(e.detail.id));
+        });
+        rendrix.tray.create({ menu: [{ label: 'no id' }] }).catch(() => log.push('rejected'));");
+    pump(&mut r, 10);
+    {
+        let mut h = r.host.borrow_mut();
+        let tray = h.headless_desktop.tray.clone().unwrap();
+        assert_eq!((tray.tooltip.as_str(), tray.menu.len(), tray.menu[1].separator, tray.menu[2].enabled), ("app", 3, true, false));
+        h.headless_desktop.inject(DesktopEvent::TrayClick);
+        h.headless_desktop.inject(DesktopEvent::TraySelect("open".into()));
+    }
+    pump(&mut r, 10);
+    assert_eq!(s(&mut r, "log.join(' ')"), "rejected click open");
+    run(&mut r, "t.update({ tooltip: 'new' });");
+    assert_eq!(r.host.borrow().headless_desktop.tray.as_ref().map(|t| (t.tooltip.clone(), t.menu.len())), Some(("new".to_string(), 3)));
+    run(&mut r, "t.destroy();");
+    assert!(r.host.borrow().headless_desktop.tray.is_none());
+}
+
+#[test]
+fn the_rendrix_module_exports_desktop_apis() {
+    let mut r = rt("");
+    r.add_module("main.js", "import { globalShortcut, tray } from 'rendrix'; globalThis.out = [typeof globalShortcut.register, typeof tray.create].join();".into());
+    r.run_module("main.js").unwrap();
+    pump(&mut r, 10);
+    assert_eq!(s(&mut r, "globalThis.out"), "function,function");
 }

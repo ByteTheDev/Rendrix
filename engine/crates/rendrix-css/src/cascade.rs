@@ -5,7 +5,7 @@ use crate::parser::{Declaration, FontFace, Keyframes, MediaContext, MediaQueryLi
 use crate::properties::{apply_declaration, StyleContext};
 use crate::selector::{PseudoElement, Selector, SelectorElement};
 use crate::style::{ComputedStyle, Display, Position};
-use crate::values::{substitute_env, substitute_vars, value_uses_viewport_units};
+use crate::values::{substitute_env, substitute_vars, value_uses_container_units, value_uses_viewport_units};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -53,6 +53,7 @@ pub struct RuleSet {
     /// or a `var()` that might substitute one). Checked on resize to decide whether computed
     /// styles can be reused.
     pub uses_viewport_units: bool,
+    pub uses_container_units: bool,
     /// Some declaration value contains a `%` (informational; percentages resolve at layout time
     /// and never force a restyle by themselves).
     pub uses_percent: bool,
@@ -158,11 +159,12 @@ impl RuleSet {
         for d in decls {
             if value_uses_viewport_units(&d.value) {
                 self.uses_viewport_units = true;
+                self.uses_container_units |= value_uses_container_units(&d.value);
             }
             if d.value.contains('%') {
                 self.uses_percent = true;
             }
-            if self.uses_viewport_units && self.uses_percent {
+            if self.uses_viewport_units && self.uses_percent && self.uses_container_units {
                 break;
             }
         }
@@ -293,12 +295,12 @@ impl RuleSet {
                     Some((name, query)) => {
                         let mut cur = el.parent_element();
                         while let Some(a) = cur {
-                            if let Some((cname, w, h)) = sc.container_sizes.get(&a.node_id()) {
+                            if let Some(ci) = sc.container_sizes.get(&a.node_id()) {
                                 // An unnamed query matches the nearest container of any name.
-                                if name.is_empty() || cname == name {
+                                if name.is_empty() || &ci.name == name {
                                     let mc = MediaContext {
-                                        width: *w,
-                                        height: *h,
+                                        width: ci.width,
+                                        height: ci.height,
                                         dpr: 1.0,
                                         dark: false,
                                         reduced_motion: false,
@@ -352,6 +354,21 @@ fn declaration_key(
     )
 }
 
+/// `sc` with the container-unit basis filled in for `el`. Containers are ancestors, so the walk
+/// starts at the parent, except for pseudo-elements whose originating element is `el`.
+pub fn with_container_basis<E: SelectorElement>(el: &E, sc: &StyleContext, include_self: bool) -> StyleContext {
+    let mut out = sc.clone();
+    let mut found = include_self.then(|| sc.container_sizes.get(&el.node_id())).flatten();
+    let mut cur = el.parent_element();
+    while found.is_none() {
+        let Some(a) = cur else { break };
+        found = sc.container_sizes.get(&a.node_id());
+        cur = a.parent_element();
+    }
+    out.container_basis = found.map_or((None, None), |c| (c.unit_width, c.unit_height));
+    out
+}
+
 /// Compute the style of one element.
 ///
 /// * `inline` are declarations from the `style` attribute (highest author normal precedence).
@@ -364,6 +381,13 @@ pub fn compute_style<E: SelectorElement>(
     sc: &StyleContext,
     pseudo: Option<PseudoElement>,
 ) -> ComputedStyle {
+    let scoped;
+    let sc = if sc.container_sizes.is_empty() {
+        sc
+    } else {
+        scoped = with_container_basis(el, sc, pseudo.is_some());
+        &scoped
+    };
     let default_parent = ComputedStyle::default();
     let parent_style = parent.unwrap_or(&default_parent);
 

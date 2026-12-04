@@ -14,10 +14,10 @@ pub mod style;
 pub mod ua;
 pub mod values;
 
-pub use cascade::{compute_style, Origin, RuleSet};
+pub use cascade::{compute_style, with_container_basis, Origin, RuleSet};
 pub use color::Color;
 pub use parser::{parse_declarations, Declaration, MediaContext, Stylesheet};
-pub use properties::{apply_declaration, StyleContext};
+pub use properties::{apply_declaration, ContainerInfo, StyleContext};
 pub use selector::{ElementState, PseudoElement, Selector, SelectorElement};
 pub use style::*;
 pub use values::{Dim, LengthContext};

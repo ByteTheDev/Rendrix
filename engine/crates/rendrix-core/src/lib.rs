@@ -6,6 +6,7 @@
 
 mod assets;
 mod boxtree;
+mod table;
 mod edit;
 mod paint;
 mod style;
@@ -120,7 +121,7 @@ pub struct Engine {
     pub(crate) layout_tree: Option<LayoutNode>,
     layout_result: LayoutResult,
     /// Container sizes from the last layout, used to evaluate `@container` during restyle.
-    pub(crate) container_sizes: Arc<HashMap<u64, (String, f32, f32)>>,
+    pub(crate) container_sizes: Arc<HashMap<u64, rendrix_css::ContainerInfo>>,
     display: DisplayList,
     hits: Vec<HitEntry>,
     scrolls: Vec<ScrollInfo>,
@@ -597,13 +598,16 @@ impl Engine {
             self.stats.layouts += 1;
             self.stats.last_layout_micros = t1.elapsed().as_micros() as u64;
         }
-        // `@container` conditions need geometry. Refresh the map and, when a container
-        // changed size, force a rule rebuild so the next frame restyles with fresh sizes.
-        if self.rules.has_container_rules {
+        // `@container` conditions and container units need geometry. Refresh the map and, when
+        // a container changed size, force a rule rebuild so the next frame restyles with fresh
+        // sizes. That frame is requested through `animating`.
+        let mut containers_changed = false;
+        if self.rules.has_container_rules || self.rules.uses_container_units || self.doc.inline_container_units {
             let previous = self.container_sizes.clone();
             self.refresh_container_sizes();
             if previous != self.container_sizes {
                 self.rules_dirty = true;
+                containers_changed = true;
             }
         }
 
@@ -618,7 +622,7 @@ impl Engine {
         }
         self.finalize_frame_stats(shape_nanos_start, is_first);
         self.stats.frames += 1;
-        UpdateInfo { repainted: true, animating, next_wake: self.next_wake() }
+        UpdateInfo { repainted: true, animating: animating || containers_changed, next_wake: self.next_wake() }
     }
 
     /// Convert the shaping-nanos delta into micros and, on the first repainted update, latch the
@@ -717,6 +721,24 @@ impl Engine {
             }
             None => Some(r),
         }
+    }
+
+    /// The value a range input takes when the pointer is at viewport x coordinate `x`
+    /// (not yet snapped to the step).
+    pub fn range_value_at(&self, id: NodeId, x: f32) -> Option<f64> {
+        let state = self.doc.range_state(id)?;
+        let rect = self.element_rect(id)?;
+        let b = self.layout_result.boxes.get(&(id as u64))?;
+        let left = rect[0] + b.border[3] + b.padding[3];
+        let width = rect[2] - b.border[3] - b.padding[3] - b.border[1] - b.padding[1];
+        let height = rect[3] - b.border[0] - b.padding[0] - b.border[2] - b.padding[2];
+        let (thumb, _) = paint::range_geometry(left, width, height, 0.0);
+        let travel = width - thumb;
+        if travel <= 0.0 {
+            return Some(state.value);
+        }
+        let fraction = ((x - left - thumb / 2.0) / travel).clamp(0.0, 1.0) as f64;
+        Some(state.min + fraction * (state.max - state.min).max(0.0))
     }
 
     /// Untransformed layout size and offset within the offset parent chain (offsetWidth/Height).

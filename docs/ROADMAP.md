@@ -3,7 +3,8 @@
 Date of original audit: 2026-11-14. **Updated 2026-11-24** to reflect the 0.5.1 release and the
 2026-11-22 cold-start measurements. Status reflects verified source and tests, not README claims. The
 authoritative feature list is [COMPATIBILITY.md](COMPATIBILITY.md); measurements are in
-[PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md). A 2026-11-24 run reported 410 Rust tests passing (2 ignored),
+[PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md). 0.5.2 (2026-12-03) added container units, the range input,
+table spans, notifications, global shortcuts, the tray and new CLI templates. A 2026-11-24 run reported 410 Rust tests passing (2 ignored),
 44 CLI tests and 2 Solid adapter tests; older counts in this repo (234/375/393 Rust, 22 CLI) were recorded
 at earlier points. Re-run `cargo test --workspace` on the revision you are building for the current count.
 
@@ -14,9 +15,9 @@ are superseded by engine/renderer-level tests); CLI 44/44, Solid adapter 2/2. Th
 tests and 1 failing real-runtime test. CSS at-rules, compositing, DOM APIs, canvas, forms, 3D and the web
 target are **committed and released** in 0.5.0/0.5.1.
 
-Landed task IDs: R0.2, R1.1–R1.4, R2.1, R2.3 (except tray/shortcuts), R3.1, R3.2, R3.5, R4.1–R4.3,
+Landed task IDs: R0.2, R1.1–R1.4, R2.1, R2.3, R3.1, R3.2, R3.5, R4.1–R4.3,
 R5.1 (Solid), R5.2 (snapshot inspector), plus 3D scenes, the wasm web target and mobile-input scaffolding.
-Partial: R3.3, R3.4, R2.3 (tray/shortcuts), R6.x distribution. Open: R2.2, the web-target follow-ups,
+Partial: R3.3, R3.4, R2.3 (real-OS verification of notifications/shortcuts/tray), R6.x distribution. Open: R2.2, the web-target follow-ups,
 manual accessibility verification, a quiet-machine cold-start absolute and scale measurement. A
 concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the performance audit).
 
@@ -28,8 +29,8 @@ concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the perf
 3. macOS/Linux validation on real hardware plus the manual screen-reader pass in [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md).
 4. Web-target gaps: browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage, import cycles, runaway-script interrupt.
 5. Scale measurement: 50k+ nodes and a second machine/GPU.
-6. Compatibility gaps with high web value: `cqw`/`cqh`, WOFF2, `writing-mode`, spatially-varying masks,
-   table `colspan`/`rowspan`, float text wrap, range input, validation bubble UI.
+6. Compatibility gaps with high web value: WOFF2, `writing-mode`, spatially-varying masks, automatic table
+   column sizing, float text wrap, validation bubble UI.
 7. Ecosystem: make the experimental React adapter's integration test green, and build an overlay inspector on top of the existing `--inspect` snapshot.
 
 ## Phase 0 — Stabilize and measure
@@ -78,7 +79,8 @@ done. Font paths, clipboard and IME are the expected portability risks. Procedur
 
 ### R2.3 Platform services — mostly done
 Native file dialogs (`rfd`), multi-window, native file drag-and-drop, external links and the update client
-are implemented and tested (`tests/platform.rs`). **Tray and global shortcuts remain unimplemented.**
+are implemented and tested (`tests/platform.rs`). 0.5.2 added notifications, global shortcuts and the tray
+(Linux has no tray yet), tested against a headless backend; hands-on checks per OS are still open.
 Mobile OS shells (Android NDK activity, iOS Metal shell) are not written; the platform-independent `Session`
 already handles touch, safe-area/keyboard insets, gamepads and soft-keyboard intent
 (`engine/crates/rendrix-runtime/tests/mobile.rs`).
@@ -95,15 +97,15 @@ Thresholds, `rootMargin` and per-frame delivery, with observer tests in `rendrix
 
 ### R3.3 Form controls — partial
 Undo/redo, full constraint validation API, select popup and keyboard navigation, file and date pickers,
-`stepUp`/`stepDown`/`valueAsDate` and native file drops are in. Open: visual validation bubble UI, range
-input, script-synthesized draggable-element DnD.
+`stepUp`/`stepDown`/`valueAsDate`, native file drops and the range input (0.5.2) are in. Open: visual
+validation bubble UI, script-synthesized draggable-element DnD.
 
 ### R3.4 CSS gaps — partial
 Landed: `:has()`, `@supports` (real evaluation), `@layer` (reversed for `!important`), `@container` size
 queries, nesting, `@import`, `calc()` with mixed units, `grid-template-areas`, `word-break`, line-clamp,
 `text-overflow: ellipsis`, real blur/backdrop-filter/polygon clips, per-side border colours and dashed/
-dotted borders, `:focus-visible`, font-DB cache. Open: `cqw`/`cqh`, WOFF2, `writing-mode`, spatially-varying
-masks, full table (`colspan`/`rowspan`, automatic sizing) and float (text wrap, packing) fidelity.
+dotted borders, `:focus-visible`, font-DB cache. Container units and table `colspan`/`rowspan` landed in 0.5.2. Open: WOFF2,
+`writing-mode`, spatially-varying masks, full table (automatic sizing) and float (text wrap, packing) fidelity.
 
 ### R3.5 Shadow DOM and custom elements — done (minimal)
 Open/closed shadow roots, `customElements.define/get/whenDefined/upgrade` and connected/disconnected
@@ -183,7 +185,7 @@ sequence (the handoff to the video pipeline).
 - Browser: no full HTML5 tree builder, no security/multi-process model, no navigation, no full CSS.
 - IDE class app: no terminal/pty, no process model, no overlays/devtools protocol.
 - Full 3D engine or video editor: the GPU scene path has depth testing, but there is no PBR, glTF, skeletal animation or instancing; no media decoding or timeline either.
-- Complex multi-window desktop: several windows and dialogs work; no tray or global shortcuts yet.
+- Complex multi-window desktop: several windows, dialogs, tray and global shortcuts exist; none are verified beyond Windows.
 
 ## Dependencies and blockers
 

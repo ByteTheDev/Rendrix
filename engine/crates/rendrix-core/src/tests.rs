@@ -132,6 +132,22 @@ fn hover_state_restyles_and_incremental_restyle_is_scoped() {
 }
 
 #[test]
+fn a_script_set_value_repaints_the_control() {
+    let mut e = engine(r#"<div><input id="a" type="text"></div><textarea id="b"></textarea>"#, "", 400.0, 200.0);
+    let texts = |e: &Engine| -> Vec<String> {
+        e.display_list().items.iter().filter_map(|i| if let rendrix_gfx::Item::Text(t) = i { Some(t.content.runs.iter().map(|r| r.text.as_str()).collect::<String>()) } else { None }).filter(|t| !t.is_empty()).collect()
+    };
+    assert!(texts(&e).is_empty(), "{:?}", texts(&e));
+    let (a, b) = (by_id(&e, "a"), by_id(&e, "b"));
+    e.doc.set_form_value(a, "Ada");
+    e.update(16.0);
+    assert_eq!(texts(&e), ["Ada"]);
+    e.doc.set_form_value(b, "notes");
+    e.update(32.0);
+    assert_eq!(texts(&e), ["Ada", "notes"]);
+}
+
+#[test]
 fn idle_frames_do_no_work() {
     let mut e = engine("<p>hi</p>", "", 300.0, 200.0);
     let frames = e.stats.frames;
@@ -611,6 +627,85 @@ fn container_query_uses_the_containers_box_size() {
     e.update(1.0);
     assert_eq!(e.computed_value(by_id(&e, "child"), "color"), "rgb(0, 255, 0)");
     assert_eq!(e.computed_value(by_id(&e, "child"), "background-color"), "rgba(0, 0, 0, 0)");
+}
+
+#[test]
+fn container_units_resolve_against_the_nearest_container() {
+    let mut e = engine(
+        r#"<div id="outer"><div id="inner"><div id="a"></div></div></div><div id="free"></div><div id="inl" style="container-type:inline-size;width:100px"><div id="b" style="width:50cqw"></div></div>"#,
+        "body{margin:0} #outer{width:400px;height:200px;container-type:size} \
+         #inner{width:300px;padding:0 10px;container-type:inline-size} \
+         #a{width:50cqw;height:10cqh} #free{width:10cqw;height:10px}",
+        800.0,
+        600.0,
+    );
+    e.update(1.0);
+    let a = rect(&e, "a");
+    assert!(near(a[2], 150.0), "cqw uses the inner container's content width: {a:?}");
+    assert!(near(a[3], 20.0), "cqh skips the inline-size container: {a:?}");
+    assert!(near(rect(&e, "free")[2], 80.0), "viewport fallback");
+    assert!(near(rect(&e, "b")[2], 50.0), "inline style");
+    let outer = by_id(&e, "inner");
+    e.doc.set_attr(outer, "style", "width: 200px");
+    e.update(2.0);
+    e.update(3.0);
+    assert!(near(rect(&e, "a")[2], 100.0), "follows a container resize: {:?}", rect(&e, "a"));
+    assert!(!e.update(4.0).animating, "settles");
+}
+
+const SPAN_CSS: &str = "body{margin:0} #t{width:300px} td,th{height:20px;padding:0}";
+
+#[test]
+fn table_colspan_and_rowspan_place_cells() {
+    let e = engine(
+        r#"<table id="t"><caption id="cap" style="height:10px">c</caption>
+           <thead><tr><th id="h" colspan="3">h</th></tr></thead>
+           <tbody><tr><td id="a" rowspan="2">a</td><td id="b">b</td><td id="c">c</td></tr>
+           <tr><td id="d" colspan="2">d</td></tr>
+           <tr><td id="e">e</td><td id="f" rowspan="0">f</td><td id="g">g</td></tr>
+           <tr><td id="i">i</td><td id="j">j</td></tr></tbody></table>"#,
+        SPAN_CSS,
+        800.0,
+        600.0,
+    );
+    let at = |id: &str, want: [f32; 4]| {
+        let r = rect(&e, id);
+        assert!((0..4).all(|i| near(r[i], want[i])), "{id}: {r:?} != {want:?}");
+    };
+    at("cap", [0.0, 0.0, 300.0, 10.0]);
+    at("h", [0.0, 10.0, 300.0, 20.0]);
+    at("a", [0.0, 30.0, 100.0, 40.0]);
+    at("b", [100.0, 30.0, 100.0, 20.0]);
+    at("c", [200.0, 30.0, 100.0, 20.0]);
+    at("d", [100.0, 50.0, 200.0, 20.0]);
+    at("e", [0.0, 70.0, 100.0, 20.0]);
+    at("f", [100.0, 70.0, 100.0, 40.0]);
+    at("i", [0.0, 90.0, 100.0, 20.0]);
+    at("j", [200.0, 90.0, 100.0, 20.0]);
+}
+
+#[test]
+fn table_spans_stay_correct_through_updates() {
+    let mut e = engine(
+        r#"<table id="t"><tr><td id="a">a</td><td id="b">b</td><td id="c">c</td></tr><tr><td id="d">d</td><td id="x">x</td></tr></table>"#,
+        SPAN_CSS,
+        800.0,
+        600.0,
+    );
+    assert!(near(rect(&e, "b")[0], 100.0));
+    let a = by_id(&e, "a");
+    e.doc.set_attr(a, "colspan", "2");
+    e.update(1.0);
+    // The first row is now four columns wide.
+    assert!(near(rect(&e, "a")[2], 150.0) && near(rect(&e, "b")[0], 150.0), "{:?} {:?}", rect(&e, "a"), rect(&e, "b"));
+    assert!(near(rect(&e, "c")[0], 225.0) && near(rect(&e, "x")[0], 75.0), "{:?}", rect(&e, "c"));
+    e.doc.set_attr(a, "style", "display:none");
+    e.update(2.0);
+    assert!(near(rect(&e, "b")[0], 0.0), "hidden cells leave the grid: {:?}", rect(&e, "b"));
+    e.doc.set_attr(a, "style", "");
+    e.doc.remove_attr(a, "colspan");
+    e.update(3.0);
+    assert!(near(rect(&e, "a")[2], 100.0) && near(rect(&e, "b")[0], 100.0), "{:?} {:?}", rect(&e, "a"), rect(&e, "b"));
 }
 
 #[test]
