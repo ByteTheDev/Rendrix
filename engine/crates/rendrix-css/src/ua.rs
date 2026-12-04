@@ -1,5 +1,12 @@
 //! The user-agent stylesheet: default presentation for HTML elements.
 
+/// Appended on Android/iOS, where the surface extends under status bars, notches and home
+/// indicators: keep documents clear of them by default. `html { padding: 0 }` opts into
+/// edge-to-edge, after which `env(safe-area-inset-*)` is the author's to apply.
+pub const MOBILE_USER_AGENT_CSS: &str = r#"
+html { box-sizing: border-box; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+"#;
+
 pub const USER_AGENT_CSS: &str = r#"
 html, body, div, section, article, aside, header, footer, main, nav, p, h1, h2, h3, h4, h5, h6,
 ul, ol, dl, dt, dd, li, form, fieldset, legend, figure, figcaption, blockquote, pre, hr, address,

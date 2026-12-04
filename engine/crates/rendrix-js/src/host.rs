@@ -681,7 +681,12 @@ impl DomHost {
             // only when no error is attached) instead of pretending the user cancelled.
             self.immediate_fetches.push(FetchResult { id, status: 0, status_text: TAG_DIALOG.into(), headers: vec![], body: b"null".to_vec(), error: Some("file dialogs are not available on the web target (use an <input type=file> element instead)".into()), releases_slot: false });
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = (&title, &default_path, directory, multiple, &filters, save);
+            self.immediate_fetches.push(FetchResult { id, status: 0, status_text: TAG_DIALOG.into(), headers: vec![], body: b"null".to_vec(), error: Some("file dialogs are not available on Android/iOS yet".into()), releases_slot: false });
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
         {
         self.pending_fetches += 1;
         let tx = self.fetch_tx.clone();
@@ -723,7 +728,12 @@ impl DomHost {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn open_external(&mut self, _url: &str) -> Result<(), String> {
+        Err("openExternal is not available on Android/iOS yet".to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
     fn open_external(&mut self, url: &str) -> Result<(), String> {
         let lower = url.to_ascii_lowercase();
         if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
@@ -960,7 +970,12 @@ impl DomHost {
         Err("app updates do not apply to the web target".to_string())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn update_install(&mut self, _staged: &str) -> Result<(), String> {
+        Err("self-update does not apply on Android/iOS: ship updates through the app store".to_string())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
     fn update_install(&mut self, staged: &str) -> Result<(), String> {
         let staged = PathBuf::from(staged);
         if !staged.is_file() {

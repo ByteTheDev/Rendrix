@@ -2,7 +2,9 @@
 //! them from a native window (or headlessly).
 //!
 //! `session` is platform-independent and also compiles to wasm32 (driven by `rendrix-web`); the
-//! winit window shell, the headless GPU driver and desktop gamepads are native-only.
+//! winit window shell and the headless GPU driver are native-only, gamepads desktop-only. The same
+//! window shell runs on iOS (as the `rendrix-runtime` executable inside an .app) and on Android
+//! (as a cdylib loaded by a NativeActivity, see [`android`]).
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;

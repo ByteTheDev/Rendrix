@@ -27,9 +27,17 @@ sha2 = "0.11"
 rquickjs.workspace = true
 getrandom = "0.2"
 ureq = { version = "2", default-features = false, features = ["tls"] }
-rfd = "0.18"
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+
+# File dialogs: desktop only (`rfd` has no Android/iOS backend).
+[target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dependencies]
+rfd = "0.18"
+
+# rquickjs-sys 0.14 ships no pregenerated bindings for Android or iOS targets: generate them at
+# build time (requires libclang and the NDK / Xcode sysroot).
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
 
 # rquickjs-sys 0.14 ships pregenerated QuickJS bindings for x64 and ARM64 Windows but not for
 # i686-pc-windows-msvc. Generate them at build time for 32-bit x86 instead (requires libclang).

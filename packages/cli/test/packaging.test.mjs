@@ -36,7 +36,7 @@ test('resolveTarget accepts distribution keys, Rust triples and short aliases', 
   assert.deepEqual(resolveTarget('X86_64-UNKNOWN-LINUX-GNU'), resolveTarget('linux-x64'));
   assert.deepEqual(resolveTarget(undefined), currentTarget());
   assert.throws(() => resolveTarget('plan9-arm64'), /unknown target.*plan9-arm64/);
-  assert.equal(supportedTargets().length, 10);
+  assert.equal(supportedTargets().length, 16);
   assert.ok(supportedTargets().includes('win32-x86'));
   assert.ok(supportedTargets().includes('linux-x86'));
   assert.ok(supportedTargets().includes('linux-armv7'));

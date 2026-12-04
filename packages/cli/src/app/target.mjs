@@ -16,6 +16,13 @@ const TARGETS = new Map([
   ['linux-arm64', { platform: 'linux', arch: 'arm64' }],
   ['linux-armv7', { platform: 'linux', arch: 'armv7' }],
   ['linux-riscv64', { platform: 'linux', arch: 'riscv64' }],
+  // Mobile: `triple` is the Rust target the runtime is built for.
+  ['android-arm64', { platform: 'android', arch: 'arm64', triple: 'aarch64-linux-android', abi: 'arm64-v8a' }],
+  ['android-x64', { platform: 'android', arch: 'x64', triple: 'x86_64-linux-android', abi: 'x86_64' }],
+  ['android-armv7', { platform: 'android', arch: 'armv7', triple: 'armv7-linux-androideabi', abi: 'armeabi-v7a' }],
+  ['ios-arm64', { platform: 'ios', arch: 'arm64', triple: 'aarch64-apple-ios', simulator: false }],
+  ['ios-sim-arm64', { platform: 'ios', arch: 'arm64', triple: 'aarch64-apple-ios-sim', simulator: true }],
+  ['ios-sim-x64', { platform: 'ios', arch: 'x64', triple: 'x86_64-apple-ios', simulator: true }],
 ]);
 
 // Rust triples and short aliases → the distribution key above. `macos` is accepted as an
@@ -59,6 +66,11 @@ const ALIASES = new Map([
   ['linux-riscv64', 'linux-riscv64'], ['riscv64', 'linux-riscv64'],
   ['riscv64gc', 'linux-riscv64'], ['riscv64-linux', 'linux-riscv64'],
   ['riscv64-unknown-linux-gnu', 'linux-riscv64'], ['riscv64gc-unknown-linux-gnu', 'linux-riscv64'],
+  // Android and iOS. The bare platform names pick what physical devices run.
+  ['android', 'android-arm64'], ['aarch64-linux-android', 'android-arm64'],
+  ['x86_64-linux-android', 'android-x64'], ['armv7-linux-androideabi', 'android-armv7'],
+  ['ios', 'ios-arm64'], ['aarch64-apple-ios', 'ios-arm64'],
+  ['ios-sim', 'ios-sim-arm64'], ['aarch64-apple-ios-sim', 'ios-sim-arm64'], ['x86_64-apple-ios', 'ios-sim-x64'],
 ]);
 
 export function currentTarget() {

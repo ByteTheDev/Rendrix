@@ -9,11 +9,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
+
+/// Phone/tablet shell: one full-screen window, touch input, on-demand soft keyboard.
+const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 /// Everything the driver needs to present and interact with one native window. Each window owns
 /// an independent `Session` (engine + JS context), so script state is isolated per window and an
@@ -22,7 +25,9 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 /// `docs/COMPATIBILITY.md`).
 struct WindowState {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
+    /// `None` while Android has the app suspended (the native window is gone); recreated on resume.
+    surface: Option<wgpu::Surface<'static>>,
+    instance: wgpu::Instance,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
     session: Session,
@@ -63,8 +68,27 @@ struct App {
     pads_active: bool,
 }
 
+/// The event loop's user event type (AccessKit requests).
+pub type UserEvent = accesskit_winit::Event;
+
 pub fn run(bundle: AppBundle) -> Result<(), String> {
-    let event_loop = EventLoop::<accesskit_winit::Event>::with_user_event().build().map_err(|e| format!("event loop: {e}"))?;
+    #[cfg(target_os = "ios")]
+    prepare_ios_environment();
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| format!("event loop: {e}"))?;
+    run_event_loop(bundle, event_loop)
+}
+
+/// The container root is read-only on iOS, so the default `~/.local/share` cannot hold
+/// `localStorage`.
+#[cfg(target_os = "ios")]
+fn prepare_ios_environment() {
+    if let Some(home) = std::env::var_os("HOME") {
+        std::env::set_var("XDG_DATA_HOME", std::path::Path::new(&home).join("Library/Application Support"));
+    }
+}
+
+/// Drive an already-built event loop (Android builds it around its `AndroidApp` handle).
+pub fn run_event_loop(bundle: AppBundle, event_loop: EventLoop<UserEvent>) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App { bundle, windows: HashMap::new(), mods: ModifiersState::empty(), error: None, start: Instant::now(), frames: 0, a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
     app.a11y_proxy = Some(event_loop.create_proxy());
@@ -81,6 +105,8 @@ fn mods_of(m: ModifiersState) -> Mods {
 
 fn dom_key(key: &Key) -> String {
     match key {
+        // The iOS soft keyboard delivers Return as a newline character.
+        Key::Character(s) if s.as_str() == "\n" => "Enter".into(),
         Key::Character(s) => s.to_string(),
         Key::Named(n) => match n {
             NamedKey::Space => " ".into(),
@@ -145,16 +171,67 @@ fn file_name_of(path: &std::path::Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// Push the OS window insets into CSS `env(safe-area-inset-*)`.
-///
-/// winit 0.30 exposes no safe-area-insets API on any backend: on iOS `inner_size` already *is*
-/// the safe area (so zero padding is correct there) and everywhere else there is nothing to
-/// query. Native mobile shells that do know the insets (edge-to-edge Android, notched iOS)
-/// feed them through [`Session::set_safe_area`] directly; this stays the single call site so a
-/// future backend only changes this function. Re-run on resize because rotation can change the
-/// insets; `set_safe_area` no-ops when the values are unchanged, so the steady state is free.
+/// The drawable size in physical pixels. On iOS winit's `inner_size` is only the safe area while
+/// the view (and so the Metal layer) covers the whole window.
+fn surface_size(window: &Window) -> PhysicalSize<u32> {
+    #[cfg(target_os = "ios")]
+    {
+        window.outer_size()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        window.inner_size()
+    }
+}
+
+/// OS insets as (top, right, bottom, left) physical pixels.
+#[cfg(target_os = "ios")]
+fn window_insets(window: &Window) -> [f64; 4] {
+    let (Ok(inner), Ok(outer)) = (window.inner_position(), window.outer_position()) else { return [0.0; 4] };
+    let (safe, full) = (window.inner_size(), window.outer_size());
+    let (top, left) = ((inner.y - outer.y) as f64, (inner.x - outer.x) as f64);
+    [top, full.width as f64 - left - safe.width as f64, full.height as f64 - top - safe.height as f64, left]
+}
+
+#[cfg(target_os = "android")]
+fn window_insets(window: &Window) -> [f64; 4] {
+    use winit::platform::android::WindowExtAndroid;
+    let r = window.content_rect();
+    // An empty rect means the activity has not reported its content area yet.
+    if r.right <= r.left || r.bottom <= r.top {
+        return [0.0; 4];
+    }
+    let full = window.inner_size();
+    [r.top as f64, full.width as f64 - r.right as f64, full.height as f64 - r.bottom as f64, r.left as f64]
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn window_insets(_window: &Window) -> [f64; 4] {
+    [0.0; 4]
+}
+
+/// Push the OS window insets into CSS `env(safe-area-inset-*)`. winit does not forward inset
+/// changes on Android, so this also runs every frame; `set_safe_area` no-ops when unchanged.
 fn refresh_safe_area(state: &mut WindowState) {
-    state.session.set_safe_area(0.0, 0.0, 0.0, 0.0);
+    let s = state.window.scale_factor();
+    let [t, r, b, l] = window_insets(&state.window).map(|v| (v / s) as f32);
+    state.session.set_safe_area(t, r, b, l);
+}
+
+/// Match the surface and session to the window's current size.
+fn resize_window_state(state: &mut WindowState) {
+    let size = surface_size(&state.window);
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    state.config.width = size.width;
+    state.config.height = size.height;
+    if let Some(surface) = &state.surface {
+        surface.configure(state.renderer.device(), &state.config);
+    }
+    let s = state.window.scale_factor();
+    state.session.resize((size.width as f64 / s) as f32, (size.height as f64 / s) as f32, s as f32);
+    refresh_safe_area(state);
 }
 
 impl App {
@@ -164,13 +241,13 @@ impl App {
         let attrs = WindowAttributes::default().with_visible(false).with_title(title).with_inner_size(LogicalSize::new(width as f64, height as f64));
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("create window: {e}"))?);
         let id = window.id();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: rendrix_gfx::context::default_backends(), ..Default::default() });
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("create surface: {e}"))?;
-        let ctx = GpuContext::new(Some(&surface), Some(instance))?;
+        let ctx = GpuContext::new(Some(&surface), Some(instance.clone()))?;
         let caps = surface.get_capabilities(&ctx.adapter);
         // Blend in sRGB space like CSS does: use a non-sRGB surface format.
         let format = caps.formats.iter().find(|f| !f.is_srgb()).copied().unwrap_or(caps.formats[0]);
-        let size = window.inner_size();
+        let size = surface_size(&window);
         let alpha_mode = caps.alpha_modes.iter().copied().find(|m| *m == wgpu::CompositeAlphaMode::Opaque).unwrap_or(caps.alpha_modes[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -193,13 +270,18 @@ impl App {
             }, format);
         }
         let session = Session::new(&self.bundle, Box::new(SystemClipboard::new()), (lw as f32, lh as f32, scale as f32))?;
-        window.set_ime_allowed(true);
+        // Mobile opens the soft keyboard only once a text control has focus.
+        window.set_ime_allowed(!MOBILE);
         // Attach the screen-reader bridge before first show; a missing proxy (tests) skips it.
         let a11y = self.a11y_proxy.clone().map(|proxy| Adapter::with_event_loop_proxy(event_loop, &window, proxy));
         window.set_visible(true);
         window.request_redraw();
-        self.windows.insert(id, WindowState { window, surface, config, renderer, session, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: true, a11y });
-        refresh_safe_area(self.windows.get_mut(&id).expect("just inserted"));
+        self.windows.insert(id, WindowState { window, surface: Some(surface), instance, config, renderer, session, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: false, a11y });
+        let state = self.windows.get_mut(&id).expect("just inserted");
+        if MOBILE {
+            state.session.set_max_touch_points(5);
+        }
+        refresh_safe_area(state);
         Ok(id)
     }
 
@@ -214,6 +296,10 @@ impl App {
             closes.extend(std::mem::take(&mut host.window_close_requests));
         }
         for (req, _from_size) in opens {
+            if MOBILE {
+                eprintln!("[rendrix] window.open is not supported on Android/iOS");
+                continue;
+            }
             // New windows start at the bundle size unless `features` says otherwise.
             let (w, h) = parse_window_features(&req.features, (self.bundle.width, self.bundle.height));
             let title = if req.url.is_empty() { self.bundle.window_title() } else { format!("{} — {}", self.bundle.window_title(), req.url) };
@@ -266,6 +352,12 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         let Some(state) = self.windows.get_mut(&id) else { return };
+        if state.surface.is_none() {
+            return;
+        }
+        if MOBILE {
+            refresh_safe_area(state);
+        }
         let info = state.session.frame();
         if info.quit {
             event_loop.exit();
@@ -290,15 +382,16 @@ impl App {
         if let Some(r) = state.session.caret_rect() {
             state.window.set_ime_cursor_area(LogicalPosition::new(r[0] as f64, r[1] as f64), LogicalSize::new(r[2] as f64, r[3] as f64));
         }
-        let size = state.window.inner_size();
+        let size = surface_size(&state.window);
         if size.width == 0 || size.height == 0 {
             return;
         }
         if info.repainted || self.frames == 0 {
-            let frame = match state.surface.get_current_texture() {
+            let Some(surface) = &state.surface else { return };
+            let frame = match surface.get_current_texture() {
                 Ok(f) => f,
                 Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                    state.surface.configure(state.renderer.device(), &state.config);
+                    surface.configure(state.renderer.device(), &state.config);
                     state.window.request_redraw();
                     return;
                 }
@@ -365,6 +458,23 @@ impl App {
 impl ApplicationHandler<accesskit_winit::Event> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.windows.is_empty() {
+            // Back from suspension: the app state survived, only the native surface did not.
+            for state in self.windows.values_mut() {
+                if state.surface.is_none() {
+                    match state.instance.create_surface(state.window.clone()) {
+                        Ok(surface) => state.surface = Some(surface),
+                        Err(e) => {
+                            self.error = Some(format!("recreate surface: {e}"));
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                    resize_window_state(state);
+                    // The new surface holds nothing yet: present even if the page is unchanged.
+                    self.frames = 0;
+                    state.window.request_redraw();
+                }
+            }
             return;
         }
         let (w, h) = (self.bundle.width, self.bundle.height);
@@ -372,6 +482,15 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
         if let Err(e) = self.create_window_state(event_loop, w, h, &title, None) {
             self.error = Some(e);
             event_loop.exit();
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Android destroys the native window here; the surface must not outlive it.
+        if cfg!(target_os = "android") {
+            for state in self.windows.values_mut() {
+                state.surface = None;
+            }
         }
     }
 
@@ -454,23 +573,15 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                 self.redraw(event_loop, id);
                 return;
             }
-            WindowEvent::Resized(size) => {
+            // The event's size is ignored: on iOS it is the safe area, not the drawable.
+            WindowEvent::Resized(_) => {
                 if let Some(state) = self.windows.get_mut(&id) {
-                    if size.width > 0 && size.height > 0 {
-                        state.config.width = size.width;
-                        state.config.height = size.height;
-                        state.surface.configure(state.renderer.device(), &state.config);
-                        let s = state.window.scale_factor();
-                        state.session.resize((size.width as f64 / s) as f32, (size.height as f64 / s) as f32, s as f32);
-                        refresh_safe_area(state);
-                    }
+                    resize_window_state(state);
                 }
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(state) = self.windows.get_mut(&id) {
-                    let size = state.window.inner_size();
-                    state.session.resize((size.width as f64 / scale_factor) as f32, (size.height as f64 / scale_factor) as f32, scale_factor as f32);
-                    refresh_safe_area(state);
+                    resize_window_state(state);
                 }
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -546,6 +657,15 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // Android Back: the page may cancel it (`keydown` "GoBack"); otherwise leave the app.
+                if cfg!(target_os = "android") && event.logical_key == Key::Named(NamedKey::BrowserBack) {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        if self.windows.get_mut(&id).is_some_and(|s| s.session.back_requested()) {
+                            event_loop.exit();
+                        }
+                    }
+                    return;
+                }
                 let k = translate_key(&event, self.mods);
                 if let Some(s) = self.windows.get_mut(&id) {
                     match event.state {

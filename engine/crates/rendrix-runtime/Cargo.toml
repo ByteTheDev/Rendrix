@@ -32,6 +32,10 @@ winit.workspace = true
 pollster.workspace = true
 accesskit_winit = "0.34"
 
+# NativeActivity needs no Java or Kotlin: the APK is this crate's cdylib plus a manifest.
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }
+
 # Desktop only: system clipboard and gamepads have no backend on Android/iOS (the shell
 # supplies a memory clipboard; gamepads arrive through the platform driver).
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dependencies]

@@ -108,3 +108,71 @@ jobs:
           echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
       - name: Check rendrix-runtime compiles for linux ${{ matrix.arch }} (${{ matrix.target }})
         run: cargo check --target ${{ matrix.target }} -p rendrix-runtime --manifest-path engine/Cargo.toml
+
+  android:
+    name: android (build, package, emulator smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the Android runtimes
+        run: |
+          npm install --no-audit --no-fund
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          node scripts/build-mobile-runtime.mjs android-arm64
+          node scripts/build-mobile-runtime.mjs android-x64
+      - name: Package the counter example
+        run: |
+          for t in android-arm64 android-x64; do
+            node packages/cli/bin/rendrix.mjs package examples/app-counter --target "$t" --out "$PWD/mobile-out/counter-$t.apk"
+          done
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Launch on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: bash scripts/ci-android-smoke.sh mobile-out/counter-android-x64.apk mobile-out/emulator
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android
+          path: mobile-out/
+
+  ios:
+    name: ios (build, package, simulator smoke)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the iOS runtimes
+        run: |
+          npm install --no-audit --no-fund
+          node scripts/build-mobile-runtime.mjs ios-arm64
+          node scripts/build-mobile-runtime.mjs ios-sim-arm64
+      - name: Package the counter example
+        run: |
+          for t in ios-arm64 ios-sim-arm64; do
+            node packages/cli/bin/rendrix.mjs package examples/app-counter --target "$t" --out "$PWD/mobile-out/$t/counter.app"
+          done
+      - name: Launch on a simulator
+        run: bash scripts/ci-ios-smoke.sh mobile-out/ios-sim-arm64/counter.app mobile-out/simulator
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios
+          path: mobile-out/

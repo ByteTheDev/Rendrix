@@ -252,3 +252,20 @@ fn gamepad_connect_state_and_disconnect() {
     assert_eq!(eval(&mut s, "ev"), "[\"c:0:Test Pad\",\"d:0\"]");
     assert_eq!(eval(&mut s, "navigator.getGamepads().length"), "0");
 }
+
+#[test]
+fn mobile_user_agent_sheet_keeps_content_clear_of_system_bars() {
+    let page = format!("<html><head><style>{}body{{margin:0}} #a{{height:10px}}</style></head><body><div id=a></div></body></html>", rendrix_css::ua::MOBILE_USER_AGENT_CSS);
+    let mut s = session(&page, "");
+    s.set_safe_area(40.0, 0.0, 20.0, 8.0);
+    s.frame();
+    assert_eq!(eval(&mut s, "(r => [r.left, r.top, r.width])(document.getElementById('a').getBoundingClientRect())"), "[8,40,352]");
+}
+
+#[test]
+fn back_gesture_leaves_the_app_unless_the_page_cancels_it() {
+    let mut s = session(PAGE, "");
+    assert!(s.back_requested());
+    s.js.eval("addEventListener('keydown', e => { if (e.key === 'GoBack') e.preventDefault(); })").expect("listener");
+    assert!(!s.back_requested());
+}

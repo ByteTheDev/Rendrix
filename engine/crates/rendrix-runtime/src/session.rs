@@ -846,6 +846,17 @@ impl Session {
         self.default_key_action(&k, target);
     }
 
+    /// The platform's "back" gesture (Android Back). Pages see a cancelable `keydown`/`keyup` with
+    /// `key: "GoBack"`; returns true when nothing cancelled it and the shell should leave the app.
+    pub fn back_requested(&mut self) -> bool {
+        let k = KeyInput { key: "GoBack".into(), code: "BrowserBack".into(), text: None, repeat: false, mods: self.input.mods };
+        let target = self.key_target();
+        let init = self.key_init(&k);
+        let allowed = self.js.dispatch("keydown", target, &init);
+        self.js.dispatch("keyup", target, &init);
+        allowed
+    }
+
     pub fn key_up(&mut self, k: KeyInput) {
         self.input.mods = k.mods;
         let target = self.key_target();

@@ -24,6 +24,8 @@ cargo build --release -p rendrix-runtime    # engine/target/release/rendrix-runt
 The CLI finds the runtime through `RENDRIX_RUNTIME`, then `engine/target/{release,debug}`, then
 `$RENDRIX_HOME/runtime/<platform>-<arch>/`.
 
+Android and iOS runtimes are cross-built separately; see [MOBILE.md](MOBILE.md).
+
 ## Create and run an application
 
 ```sh
