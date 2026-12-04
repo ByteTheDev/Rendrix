@@ -1,7 +1,7 @@
 //! Native operations behind `__native(op, ...args)`: DOM access, timers, storage, networking, console, window control.
 
 use std::collections::BTreeSet;
-use crate::desktop::{Accelerator, DesktopBackend, DesktopEvent, HeadlessDesktop, NotificationEventKind, NotificationRequest, TrayMenuItem, TraySpec};
+use crate::desktop::{find_menu_item, Accelerator, DesktopBackend, DesktopEvent, HeadlessDesktop, NotificationEventKind, NotificationPermission, NotificationRequest, TrayMenuItem, TraySpec};
 use crate::engine_trait::{Host, Val};
 use rendrix_core::Engine;
 use rendrix_dom::{MutationKind, NodeId};
@@ -14,6 +14,35 @@ use web_time::Instant;
 
 // `crypto.subtle.digest` hash backends (pure Rust, available on native and wasm).
 use sha1::Digest as _;
+
+/// Menus nest at most this deep.
+const MAX_MENU_DEPTH: usize = 4;
+
+fn parse_tray_menu(value: &serde_json::Value, seen: &mut BTreeSet<String>, depth: usize) -> Result<Vec<TrayMenuItem>, String> {
+    let Some(items) = value.as_array() else { return Ok(Vec::new()) };
+    if depth >= MAX_MENU_DEPTH {
+        return Err(format!("tray menus nest at most {MAX_MENU_DEPTH} levels"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for i in items {
+        let kind = i["type"].as_str();
+        let submenu = parse_tray_menu(&i["submenu"], seen, depth + 1)?;
+        let item = TrayMenuItem {
+            id: i["id"].as_str().unwrap_or("").to_string(),
+            label: i["label"].as_str().unwrap_or("").to_string(),
+            enabled: i["enabled"].as_bool().unwrap_or(true),
+            separator: kind == Some("separator"),
+            checked: (kind == Some("checkbox") && submenu.is_empty()).then(|| i["checked"].as_bool().unwrap_or(false)),
+            submenu,
+        };
+        // Items that can be chosen are told apart by id; a submenu's parent needs none.
+        if !item.separator && (item.submenu.is_empty() || !item.id.is_empty()) && (item.id.is_empty() || !seen.insert(item.id.clone())) {
+            return Err("every tray menu item needs a unique, non-empty id".to_string());
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Permissions {
@@ -244,6 +273,7 @@ pub struct DomHost {
     /// The default in-memory backend. Tests read what was requested and inject user actions here.
     pub headless_desktop: HeadlessDesktop,
     live_notifications: BTreeSet<u32>,
+    permission_pending: bool,
     shortcuts: BTreeMap<String, Accelerator>,
     tray: Option<TraySpec>,
     /// Overflow for WebSocket messages beyond `WS_MAX_PER_TICK`; oldest first.
@@ -398,6 +428,7 @@ impl DomHost {
             desktop: None,
             headless_desktop: HeadlessDesktop::default(),
             live_notifications: BTreeSet::new(),
+            permission_pending: false,
             shortcuts: BTreeMap::new(),
             tray: None,
             ws_overflow: VecDeque::new(),
@@ -461,7 +492,7 @@ impl DomHost {
 
     /// An OS backend is installed and something can still call back, so the loop must poll it.
     pub fn desktop_needs_poll(&self) -> bool {
-        self.desktop.is_some() && (!self.shortcuts.is_empty() || self.tray.is_some() || !self.live_notifications.is_empty())
+        self.desktop.as_ref().is_some_and(|d| d.needs_polling()) && (!self.shortcuts.is_empty() || self.tray.is_some() || !self.live_notifications.is_empty() || self.permission_pending)
     }
 
     pub fn desktop_events_queued(&self) -> bool {
@@ -479,21 +510,47 @@ impl DomHost {
                 _ => self.live_notifications.contains(id),
             },
             DesktopEvent::Shortcut(name) => self.shortcuts.contains_key(name),
-            DesktopEvent::TrayClick | DesktopEvent::TraySelect(_) => self.tray.is_some(),
+            DesktopEvent::TrayClick => self.tray.is_some(),
+            DesktopEvent::TraySelect(id) => match self.tray.as_mut().and_then(|t| find_menu_item(&mut t.menu, id)) {
+                Some(item) => {
+                    // The backends flip a checkable item themselves; mirror it here.
+                    item.checked = item.checked.map(|c| !c);
+                    true
+                }
+                None => false,
+            },
+            DesktopEvent::PermissionChanged => std::mem::take(&mut self.permission_pending),
         });
         events
     }
 
     /// Platforms with no OS shell backend refuse these APIs rather than pretending.
-    const NO_SHELL_SERVICES: bool = cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"));
+    const NO_SHELL_SERVICES: bool = cfg!(target_os = "android");
 
-    /// `"granted"` when the app declares the `notifications` permission, else `"denied"`.
+    /// The checked state of a tray menu item, for checkable items.
+    pub(crate) fn tray_item_checked(&mut self, id: &str) -> Option<bool> {
+        self.tray.as_mut().and_then(|t| find_menu_item(&mut t.menu, id)).and_then(|i| i.checked)
+    }
+
+    /// `"denied"` unless the app declares the `notifications` permission, then whatever the
+    /// platform says (`"default"` until the user answers a browser's or iOS's prompt).
     fn notification_permission(&self) -> &'static str {
-        if self.permissions.notifications && !Self::NO_SHELL_SERVICES {
-            "granted"
-        } else {
-            "denied"
+        if !self.permissions.notifications || Self::NO_SHELL_SERVICES {
+            return "denied";
         }
+        self.desktop.as_ref().map_or_else(|| self.headless_desktop.permission(), |d| d.permission()).name()
+    }
+
+    /// Returns whether an answer is still to come.
+    fn request_notification_permission(&mut self) -> bool {
+        if self.notification_permission() != NotificationPermission::Default.name() {
+            return false;
+        }
+        if !self.permission_pending {
+            self.permission_pending = true;
+            self.desktop().request_permission();
+        }
+        true
     }
 
     fn require(allowed: bool, name: &str) -> Result<(), String> {
@@ -521,6 +578,9 @@ impl DomHost {
 
     fn show_notification(&mut self, id: u32, opts_json: &str) -> Result<(), String> {
         Self::require(self.permissions.notifications, "notifications")?;
+        if self.notification_permission() != "granted" {
+            return Err("notification permission has not been granted".to_string());
+        }
         let o: serde_json::Value = serde_json::from_str(opts_json).map_err(|e| e.to_string())?;
         let text = |k: &str| o[k].as_str().unwrap_or("").to_string();
         let request = NotificationRequest {
@@ -569,26 +629,7 @@ impl DomHost {
         if !icon_url.is_empty() && icon.is_none() {
             return Err(format!("tray icon '{icon_url}' is not a bundled asset or base64 data URL"));
         }
-        let menu = o["menu"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|i| TrayMenuItem {
-                        id: i["id"].as_str().unwrap_or("").to_string(),
-                        label: i["label"].as_str().unwrap_or("").to_string(),
-                        enabled: i["enabled"].as_bool().unwrap_or(true),
-                        separator: i["type"].as_str() == Some("separator"),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut seen = BTreeSet::new();
-        for item in menu.iter().filter(|i| !i.separator) {
-            if item.id.is_empty() || !seen.insert(item.id.as_str()) {
-                return Err("every tray menu item needs a unique, non-empty id".to_string());
-            }
-        }
+        let menu = parse_tray_menu(&o["menu"], &mut BTreeSet::new(), 0)?;
         let spec = TraySpec { tooltip: o["tooltip"].as_str().unwrap_or("").to_string(), icon, menu };
         self.desktop().set_tray(&spec)?;
         self.tray = Some(spec);
@@ -1838,6 +1879,7 @@ impl Host for DomHost {
             }
             // ---- desktop shell services (permission-gated) ----
             "notification_permission" => Val::Str(self.notification_permission().to_string()),
+            "notification_request" => Val::Bool(self.request_notification_permission()),
             "notification_show" => {
                 self.show_notification(num(a, 0) as u32, &s(a, 1))?;
                 Val::Undefined

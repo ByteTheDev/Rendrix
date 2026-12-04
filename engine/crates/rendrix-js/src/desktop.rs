@@ -45,6 +45,28 @@ pub enum DesktopEvent {
     TrayClick,
     /// A tray menu item was chosen, by its application id.
     TraySelect(String),
+    /// The user answered (or dismissed) a notification permission prompt.
+    PermissionChanged,
+}
+
+/// What the platform says about showing notifications, on top of the app's declared capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotificationPermission {
+    /// Not asked yet: `requestPermission()` prompts the user.
+    Default,
+    #[default]
+    Granted,
+    Denied,
+}
+
+impl NotificationPermission {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+        }
+    }
 }
 
 /// A parsed global shortcut such as `CommandOrControl+Shift+K`.
@@ -95,6 +117,18 @@ impl Accelerator {
         Ok(out)
     }
 
+    /// The XDG "shortcuts" spelling the Wayland portal takes as a preferred trigger.
+    pub fn xdg_trigger(&self) -> String {
+        let mut s = String::new();
+        for (on, name) in [(self.ctrl, "CTRL+"), (self.alt, "ALT+"), (self.shift, "SHIFT+"), (self.meta, "LOGO+")] {
+            if on {
+                s.push_str(name);
+            }
+        }
+        s.push_str(&keysym(&self.code));
+        s
+    }
+
     /// Stable spelling used as the identity of a registration.
     pub fn canonical(&self) -> String {
         let mut s = String::new();
@@ -106,6 +140,40 @@ impl Accelerator {
         s.push_str(&self.code);
         s
     }
+}
+
+/// The xkb keysym name for a `KeyboardEvent.code` produced by [`key_code`].
+fn keysym(code: &str) -> String {
+    if let Some(letter) = code.strip_prefix("Key") {
+        return letter.to_ascii_lowercase();
+    }
+    if let Some(digit) = code.strip_prefix("Digit") {
+        return digit.to_string();
+    }
+    match code {
+        "Space" => "space",
+        "Enter" => "Return",
+        "Backspace" => "BackSpace",
+        "PageUp" => "Page_Up",
+        "PageDown" => "Page_Down",
+        "ArrowUp" => "Up",
+        "ArrowDown" => "Down",
+        "ArrowLeft" => "Left",
+        "ArrowRight" => "Right",
+        "Minus" => "minus",
+        "Equal" => "equal",
+        "BracketLeft" => "bracketleft",
+        "BracketRight" => "bracketright",
+        "Backslash" => "backslash",
+        "Semicolon" => "semicolon",
+        "Quote" => "apostrophe",
+        "Comma" => "comma",
+        "Period" => "period",
+        "Slash" => "slash",
+        "Backquote" => "grave",
+        other => other, // Tab, Escape, Delete, Insert, Home, End, F1…
+    }
+    .to_string()
 }
 
 fn key_code(lower: &str) -> Option<String> {
@@ -159,6 +227,23 @@ pub struct TrayMenuItem {
     pub label: String,
     pub enabled: bool,
     pub separator: bool,
+    /// `Some` for a checkable item. Choosing it flips the state.
+    pub checked: Option<bool>,
+    /// Non-empty for an item that opens a submenu instead of being chosen.
+    pub submenu: Vec<TrayMenuItem>,
+}
+
+/// The item with application id `id`, anywhere in the menu tree.
+pub fn find_menu_item<'a>(items: &'a mut [TrayMenuItem], id: &str) -> Option<&'a mut TrayMenuItem> {
+    for item in items {
+        if !item.separator && item.id == id {
+            return Some(item);
+        }
+        if let Some(found) = find_menu_item(&mut item.submenu, id) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -177,6 +262,17 @@ pub trait DesktopBackend {
     fn reports_dismissal(&self) -> bool {
         true
     }
+    fn permission(&self) -> NotificationPermission {
+        NotificationPermission::Granted
+    }
+    /// Ask the user; the answer arrives as [`DesktopEvent::PermissionChanged`].
+    fn request_permission(&mut self) {
+        // Platforms without a prompt have nothing to wait for.
+    }
+    /// `false` when the host is woken by whoever queues events, so it need not poll on a timer.
+    fn needs_polling(&self) -> bool {
+        true
+    }
     fn register_shortcut(&mut self, accelerator: &Accelerator) -> Result<(), String>;
     fn unregister_shortcut(&mut self, accelerator: &Accelerator);
     /// Create the tray icon, or update it if it exists.
@@ -193,6 +289,9 @@ pub struct HeadlessDesktop {
     pub closed: Vec<u32>,
     pub shortcuts: Vec<String>,
     pub tray: Option<TraySpec>,
+    /// Set to [`NotificationPermission::Default`] to simulate a platform that prompts.
+    pub permission: NotificationPermission,
+    pub permission_requests: u32,
     queue: VecDeque<DesktopEvent>,
 }
 
@@ -215,6 +314,12 @@ impl DesktopBackend for HeadlessDesktop {
     }
     fn close_notification(&mut self, id: u32) {
         self.closed.push(id);
+    }
+    fn permission(&self) -> NotificationPermission {
+        self.permission
+    }
+    fn request_permission(&mut self) {
+        self.permission_requests += 1;
     }
     fn register_shortcut(&mut self, accelerator: &Accelerator) -> Result<(), String> {
         self.shortcuts.push(accelerator.canonical());
@@ -247,6 +352,8 @@ mod tests {
         assert_eq!(Accelerator::parse("F9").unwrap().canonical(), "F9");
         assert_eq!(Accelerator::parse("Alt+Left").unwrap().code, "ArrowLeft");
         assert_eq!(Accelerator::parse("Super+1").unwrap().canonical(), "Meta+Digit1");
+        assert_eq!(a.xdg_trigger(), "CTRL+SHIFT+k");
+        assert_eq!(Accelerator::parse("Super+PageUp").unwrap().xdg_trigger(), "LOGO+Page_Up");
         let platform = Accelerator::parse("CmdOrCtrl+Space").unwrap();
         assert_eq!(platform.meta, cfg!(target_os = "macos"));
         for bad in ["", "K", "Shift+K", "Ctrl", "Ctrl+K+J", "Ctrl+Nope", "F99", "Ctrl++"] {

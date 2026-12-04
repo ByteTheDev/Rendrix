@@ -11,8 +11,10 @@
 
 #![cfg(target_arch = "wasm32")]
 
+mod desktop;
 mod engine;
 
+use desktop::{WebDesktop, WebDesktopState};
 use engine::{console_log, do_fetch, random_f64, BrowserEngine};
 use rendrix_gfx::{GpuContext, Renderer};
 use rendrix_js::host::{FetchResult, HttpRequest};
@@ -53,6 +55,7 @@ pub struct WebApp {
     clip_text: Rc<RefCell<String>>,
     clip_pending: Rc<RefCell<Option<String>>>,
     adapter: String,
+    desktop: WebDesktopState,
 }
 
 fn install_panic_hook() {
@@ -86,9 +89,10 @@ fn http_backend(req: HttpRequest) {
 }
 
 /// Boot an app on `canvas` (transferred from the page). `bundle_json` is a `rendrix-app/1` bundle
-/// as produced by `rendrix build`. Sizes are CSS pixels; `dpr` is the device pixel ratio.
+/// as produced by `rendrix build`. Sizes are CSS pixels; `dpr` is the device pixel ratio;
+/// `notification_permission` is the page's `Notification.permission`.
 #[wasm_bindgen]
-pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w: f32, css_h: f32, dpr: f32) -> Result<WebApp, JsValue> {
+pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w: f32, css_h: f32, dpr: f32, notification_permission: String) -> Result<WebApp, JsValue> {
     install_panic_hook();
     let bundle = AppBundle::from_json(&bundle_json).map_err(|e| JsValue::from_str(&format!("invalid app bundle: {e}")))?;
     let size = (((css_w * dpr).round() as u32).max(1), ((css_h * dpr).round() as u32).max(1));
@@ -113,17 +117,20 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
     let clip_text = Rc::new(RefCell::new(String::new()));
     let clip_pending = Rc::new(RefCell::new(None));
     let clipboard = Box::new(WebClipboard { text: clip_text.clone(), pending: clip_pending.clone() });
+    let desktop = WebDesktopState::new(&notification_permission);
+    let backend = WebDesktop(desktop.clone());
     let session = Session::new_with_engine(&bundle, clipboard, (css_w, css_h, dpr), |host| {
         {
             let mut h = host.borrow_mut();
             h.echo_console = false;
             h.rng = Some(Box::new(random_f64));
             h.http_backend = Some(Rc::new(http_backend));
+            h.set_desktop_backend(Box::new(backend));
         }
         Ok(Box::new(BrowserEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
     })
     .map_err(|e| JsValue::from_str(&e))?;
-    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter })
+    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop })
 }
 
 fn cursor_css(c: rendrix_css::Cursor) -> &'static str {
@@ -179,6 +186,7 @@ impl WebApp {
             "clipboard": self.clip_pending.borrow_mut().take(),
             "external": external,
             "textRects": text_rects,
+            "notifications": self.desktop.take_commands(),
         })
         .to_string()
     }
@@ -295,6 +303,17 @@ impl WebApp {
         *self.clip_text.borrow_mut() = text;
         self.session.key_down(KeyInput { key: "v".into(), code: "KeyV".into(), text: None, repeat: false, mods: Mods { ctrl: true, ..Default::default() } });
         self.session.key_up(KeyInput { key: "v".into(), code: "KeyV".into(), text: None, repeat: false, mods: Mods { ctrl: true, ..Default::default() } });
+    }
+
+    // ---- notifications (the page shows them) -------------------------------------------------
+
+    /// A page notification reported `show`, `click`, `close` or `error`.
+    pub fn notification_event(&mut self, id: u32, kind: &str) {
+        self.desktop.notification_event(id, kind);
+    }
+    /// The page's `Notification.permission`, after a prompt or a change.
+    pub fn set_notification_permission(&mut self, permission: &str) {
+        self.desktop.set_permission(permission);
     }
 
     // ---- environment -------------------------------------------------------------------------

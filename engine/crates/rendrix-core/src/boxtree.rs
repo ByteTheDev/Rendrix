@@ -84,20 +84,27 @@ impl<'a> Builder<'a> {
         let mut s = (**style).clone();
         s.display = Display::Grid;
         if s.grid_template_columns.is_empty() {
-            let cols = self.table_slots(id).column_count as u16;
-            s.grid_template_columns = vec![TrackItem::Repeat(RepeatCount::Count(cols), vec![TrackSize::Fr(1.0)])];
+            s.grid_template_columns = table::tracks(&self.table_slots(id).widths);
         }
         Arc::new(s)
     }
 
-    /// In a table with spans, cells and captions are placed explicitly in the slot grid.
+    /// Adjust a cell or caption for its table: explicit placement when there are spans.
     fn place_table_item(&mut self, id: NodeId, style: &Arc<ComputedStyle>) -> Option<Arc<ComputedStyle>> {
         let table = table::owning_table(self.engine, id)?;
         let slots = self.table_slots(table);
-        if !slots.spanned {
+        // A single-column cell's width belongs to its column (see `table::tracks`).
+        let sized = style.display == Display::TableCell && style.width != Dim::Auto && slots.cells.get(&id).is_some_and(|c| c.columns == 1);
+        if !slots.spanned && !sized {
             return None;
         }
         let mut s = (**style).clone();
+        if sized {
+            s.width = Dim::Auto;
+        }
+        if !slots.spanned {
+            return Some(Arc::new(s));
+        }
         if style.display == Display::TableCaption {
             let row = slots.captions.iter().position(|c| *c == id)?;
             s.grid_row = (GridLine::Line(row as i16 + 1), GridLine::Auto);
@@ -200,10 +207,9 @@ impl<'a> Builder<'a> {
             style = Arc::new(s);
         }
         // `display: table` collapses to a grid-like layout: the table becomes a grid
-        // container (explicit `grid-template-*` wins; otherwise one `1fr` track per
-        // column, counted from the rows), rows and row groups dissolve, cells are items.
-        // `colspan`/`rowspan` place cells explicitly (see `table`). Automatic column sizing
-        // and anonymous table objects are not modelled.
+        // container (explicit `grid-template-*` wins; otherwise one track per column), rows and row groups dissolve, cells are items.
+        // `colspan`/`rowspan` place cells explicitly, and columns are sized by content and
+        // requested widths (see `table`). Anonymous table objects are not modelled.
         if style.display == Display::Table {
             style = self.table_grid_style(id, &style);
         }
@@ -751,13 +757,13 @@ fn box_ancestor(engine: &Engine, mut start: Option<NodeId>) -> Option<NodeId> {
 /// box its contribution dissolves into, then successively outer boxes. The patcher takes the
 /// first candidate present in the old tree, so a display change that alters grouping simply
 /// escalates to the parent instead of falling back to a full rebuild.
-fn unit_candidates(engine: &Engine, id: NodeId) -> Vec<NodeId> {
+fn unit_candidates(engine: &Engine, old_root: &LayoutNode, id: NodeId) -> Vec<NodeId> {
     let start = if engine.doc.element(id).is_some() { Some(id) } else { engine.doc.parent(id) };
     let mut out = Vec::new();
     let mut cur = box_ancestor(engine, start);
     while let Some(n) = cur {
-        // Spans make every cell's position depend on its neighbours: rebuild the whole table.
-        if !in_spanned_table(engine, n) {
+        // A cell that depends on the rest of its table rebuilds the whole table.
+        if !needs_table_rebuild(engine, old_root, n) {
             out.push(n);
         }
         cur = box_ancestor(engine, engine.doc.parent(n));
@@ -765,11 +771,19 @@ fn unit_candidates(engine: &Engine, id: NodeId) -> Vec<NodeId> {
     out
 }
 
-fn in_spanned_table(engine: &Engine, id: NodeId) -> bool {
+/// Spans make every cell's position depend on its neighbours, and a changed width request
+/// changes the table's column tracks.
+fn needs_table_rebuild(engine: &Engine, old_root: &LayoutNode, id: NodeId) -> bool {
     if !table::is_cell(engine, id) {
         return false;
     }
-    table::owning_table(engine, id).is_some_and(|t| TableSlots::build(engine, t).spanned)
+    let Some(t) = table::owning_table(engine, id) else { return false };
+    let slots = TableSlots::build(engine, t);
+    if slots.spanned {
+        return true;
+    }
+    let authored = engine.style_of(t).is_some_and(|s| !s.grid_template_columns.is_empty());
+    !authored && find_node(old_root, t as u64).is_some_and(|n| n.style.grid_template_columns != table::tracks(&slots.widths))
 }
 
 fn contains(engine: &Engine, anc: NodeId, desc: NodeId) -> bool {
@@ -847,7 +861,7 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
             continue;
         }
         let mut chosen = None;
-        for cand in unit_candidates(engine, *id) {
+        for cand in unit_candidates(engine, old_root, *id) {
             if old_root.id == cand as u64 || find_node(old_root, cand as u64).is_some() {
                 chosen = Some(cand);
                 break;

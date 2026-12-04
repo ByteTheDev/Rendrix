@@ -1887,3 +1887,43 @@ fn the_rendrix_module_exports_desktop_apis() {
     pump(&mut r, 10);
     assert_eq!(s(&mut r, "globalThis.out"), "function,function");
 }
+
+#[test]
+fn request_permission_waits_for_a_platform_prompt() {
+    use crate::desktop::NotificationPermission;
+    let mut r = rt("");
+    r.host.borrow_mut().headless_desktop.permission = NotificationPermission::Default;
+    run(&mut r, "globalThis.log = [Notification.permission]; new Notification('early').onerror = () => log.push('error');
+        Notification.requestPermission(p => log.push('callback ' + p)); Notification.requestPermission().then(p => log.push('promise ' + p));");
+    pump(&mut r, 10);
+    assert_eq!(s(&mut r, "log.join(', ')"), "default, error");
+    assert_eq!(r.host.borrow().headless_desktop.permission_requests, 1, "one prompt for both calls");
+    {
+        let mut h = r.host.borrow_mut();
+        h.headless_desktop.permission = NotificationPermission::Granted;
+        h.headless_desktop.inject(DesktopEvent::PermissionChanged);
+    }
+    pump(&mut r, 10);
+    assert_eq!(s(&mut r, "log.slice(2).sort().join(', ')"), "callback granted, promise granted");
+    run(&mut r, "new Notification('now');");
+    assert_eq!(r.host.borrow().headless_desktop.notifications.len(), 1);
+}
+
+#[test]
+fn tray_menus_nest_and_checkable_items_toggle() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.log = []; globalThis.options = { menu: [{ label: 'View', submenu: [{ id: 'wrap', label: 'Wrap', type: 'checkbox' }, { id: 'about', label: 'About' }] }] };
+        rendrix.tray.create(options).then(t => { globalThis.t = t; t.addEventListener('select', e => log.push(e.detail.id + ':' + e.detail.checked)); });
+        rendrix.tray.create({ menu: [{ id: 'a', label: 'a' }, { label: 's', submenu: [{ id: 'a', label: 'again' }] }] }).catch(() => log.push('duplicate'));");
+    pump(&mut r, 10);
+    let view = r.host.borrow().headless_desktop.tray.clone().unwrap().menu.remove(0);
+    assert_eq!((view.label.as_str(), view.submenu[0].checked, view.submenu[1].checked), ("View", Some(false), None));
+    for id in ["wrap", "about", "wrap", "wrap"] {
+        r.host.borrow_mut().headless_desktop.inject(DesktopEvent::TraySelect(id.into()));
+        pump(&mut r, 10);
+    }
+    assert_eq!(s(&mut r, "log.join(' ')"), "duplicate wrap:true about:undefined wrap:false wrap:true");
+    run(&mut r, "t.update({ tooltip: 'again' });");
+    assert_eq!(r.host.borrow().headless_desktop.tray.clone().unwrap().menu[0].submenu[0].checked, Some(true), "update keeps the chosen state");
+    assert_eq!(s(&mut r, "String(options.menu[0].submenu[0].checked)"), "undefined", "the caller's object is left alone");
+}

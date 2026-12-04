@@ -80,6 +80,7 @@ function tick() {
   if (report.title != null && changed('title', report.title)) { out.title = report.title; dirty = true; }
   if (report.textRects && !sameRects(last.textRects, report.textRects)) { last.textRects = report.textRects; out.textRects = report.textRects; dirty = true; }
   if (report.clipboard != null) { out.clipboard = report.clipboard; dirty = true; }
+  if (report.notifications && report.notifications.length) { out.notifications = report.notifications; dirty = true; }
   if (report.external && report.external.length) { out.external = report.external; dirty = true; }
   if (report.quit) { out.quit = true; dirty = true; }
   if (report.repainted) { out.painted = true; dirty = true; }
@@ -122,6 +123,8 @@ function handle(m) {
       break;
     case 'pad': app.set_gamepad(m.i, m.id, Float32Array.from(m.buttons), Float32Array.from(m.axes)); break;
     case 'padOff': app.clear_gamepad(m.i); break;
+    case 'notification': app.notification_event(m.id, m.k); break;
+    case 'permission': app.set_notification_permission(m.v); break;
     case 'eval': post({ t: 'evalResult', id: m.id, value: app.eval(m.expr) }); break;
     default: break;
   }
@@ -138,7 +141,7 @@ addMessageListener('message', async (e) => {
     try {
       await wasmReady;
       if (wasmError) throw wasmError;
-      app = await start(m.canvas, m.bundle, m.w, m.h, m.dpr);
+      app = await start(m.canvas, m.bundle, m.w, m.h, m.dpr, m.permission);
       post({ t: 'ready', adapter: app.adapter() });
       for (const q of early.splice(0)) handle(q);
       settle = 5;

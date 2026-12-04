@@ -281,8 +281,34 @@ pub struct AnimationSpec {
     pub fill: FillMode,
 }
 
+/// `writing-mode`. Text and box layout stay horizontal; the vertical values orient range inputs
+/// and select the logical axes of `inline-size`, `block-size`, `cqi` and `cqb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+}
+
+impl WritingMode {
+    pub fn is_vertical(self) -> bool {
+        self != Self::HorizontalTb
+    }
+}
+
+/// `direction`. Currently orients range inputs only (text direction comes from the bidi algorithm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
+    pub writing_mode: WritingMode,
+    pub direction: Direction,
     // box tree
     pub display: Display,
     pub position: Position,
@@ -496,6 +522,8 @@ impl Default for ComputedStyle {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             text_align: TextAlign::Start,
+            writing_mode: WritingMode::HorizontalTb,
+            direction: Direction::Ltr,
             text_decoration: TextDecoration::default(),
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
@@ -517,6 +545,8 @@ impl ComputedStyle {
     /// Start a child's style: inherited properties carry over, everything else is initial.
     pub fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         ComputedStyle {
+            writing_mode: parent.writing_mode,
+            direction: parent.direction,
             color: parent.color,
             font_family: parent.font_family.clone(),
             font_size: parent.font_size,

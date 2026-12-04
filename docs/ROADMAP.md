@@ -80,7 +80,8 @@ done. Font paths, clipboard and IME are the expected portability risks. Procedur
 ### R2.3 Platform services — mostly done
 Native file dialogs (`rfd`), multi-window, native file drag-and-drop, external links and the update client
 are implemented and tested (`tests/platform.rs`). 0.5.2 added notifications, global shortcuts and the tray
-(Linux has no tray yet), tested against a headless backend; hands-on checks per OS are still open.
+(Windows, macOS, Linux; notifications also on the web and in the iOS backend), tested against a headless
+backend; hands-on checks per OS are still open.
 Mobile OS shells (Android NDK activity, iOS Metal shell) are not written; the platform-independent `Session`
 already handles touch, safe-area/keyboard insets, gamepads and soft-keyboard intent
 (`engine/crates/rendrix-runtime/tests/mobile.rs`).
@@ -104,8 +105,9 @@ validation bubble UI, script-synthesized draggable-element DnD.
 Landed: `:has()`, `@supports` (real evaluation), `@layer` (reversed for `!important`), `@container` size
 queries, nesting, `@import`, `calc()` with mixed units, `grid-template-areas`, `word-break`, line-clamp,
 `text-overflow: ellipsis`, real blur/backdrop-filter/polygon clips, per-side border colours and dashed/
-dotted borders, `:focus-visible`, font-DB cache. Container units and table `colspan`/`rowspan` landed in 0.5.2. Open: WOFF2,
-`writing-mode`, spatially-varying masks, full table (automatic sizing) and float (text wrap, packing) fidelity.
+dotted borders, `:focus-visible`, font-DB cache. Container units, table spans and column sizing landed in 0.5.2. Open: WOFF2,
+vertical text layout (`writing-mode`), spatially-varying masks, full table (shrink-to-fit,
+`table-layout`) and float (text wrap, packing) fidelity.
 
 ### R3.5 Shadow DOM and custom elements — done (minimal)
 Open/closed shadow roots, `customElements.define/get/whenDefined/upgrade` and connected/disconnected

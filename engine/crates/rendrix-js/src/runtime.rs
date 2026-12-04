@@ -294,7 +294,12 @@ impl JsRuntime {
                 DesktopEvent::Notification { id, kind } => ("notification", id, kind.name().to_string()),
                 DesktopEvent::Shortcut(name) => ("shortcut", 0, name),
                 DesktopEvent::TrayClick => ("tray-click", 0, String::new()),
-                DesktopEvent::TraySelect(item) => ("tray-select", 0, item),
+                DesktopEvent::TraySelect(item) => {
+                    // `id` carries the state of a checkable item: 0 plain, 1 unchecked, 2 checked.
+                    let state = self.host.borrow_mut().tray_item_checked(&item).map_or(0, |c| 1 + u32::from(c));
+                    ("tray-select", state, item)
+                }
+                DesktopEvent::PermissionChanged => ("permission", 0, String::new()),
             };
             self.call("__rendrix_desktopEvent", vec![Val::Str(kind.into()), Val::Num(id as f64), Val::Str(detail)]);
             self.finish_task();

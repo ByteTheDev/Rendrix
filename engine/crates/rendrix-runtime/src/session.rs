@@ -385,7 +385,7 @@ impl Session {
             self.dispatch("mousemove", Some(t), json!({}));
         }
         if let Some(id) = self.input.range_drag.as_ref().map(|d| d.0) {
-            self.slide_range(id, x);
+            self.slide_range(id, x, y);
         }
         if let Some((c, anchor)) = self.input.drag {
             let off = self.engine.borrow().text_offset_at(c, x, y);
@@ -397,8 +397,8 @@ impl Session {
     }
 
     /// Move a range input to the pointer position, announcing `input` if the value changed.
-    fn slide_range(&mut self, id: NodeId, x: f32) {
-        let v = self.engine.borrow().range_value_at(id, x);
+    fn slide_range(&mut self, id: NodeId, x: f32, y: f32) {
+        let v = self.engine.borrow().range_value_at(id, x, y);
         if let Some(v) = v {
             self.input_range(id, v);
         }
@@ -508,7 +508,7 @@ impl Session {
             if f == t && self.engine.borrow().doc.is_range_input(f) {
                 let start = self.engine.borrow().doc.value(f);
                 self.input.range_drag = Some((f, start));
-                self.slide_range(f, x);
+                self.slide_range(f, x, y);
             }
             let is_text = self.engine.borrow().doc.is_text_control(f);
             if is_text {
@@ -652,8 +652,9 @@ impl Session {
             let e = self.engine.borrow();
             (e.doc.is_range_input(t) && !e.doc.has_attr(t, "disabled")).then(|| e.doc.value(t))
         });
-        if range_start.is_some() {
-            pan_mask &= 2; // horizontal movement drags the thumb
+        if let (Some(_), Some(t)) = (&range_start, target) {
+            // Movement along the track drags the thumb; the other axis may still pan.
+            pan_mask &= if self.engine.borrow().range_orientation(t).0 { 1 } else { 2 };
         }
         self.input.touches.push(TouchPoint { id, start: (x, y), pos: (x, y), target, t0: now, last_t: now, vel: (0.0, 0.0), panning: false, pointer_cancelled: false, prevented: false, long_press_fired: false, pan_mask, range_start, sliding: false });
         self.input.buttons |= 1;
@@ -706,7 +707,9 @@ impl Session {
         let slide = {
             let tp = &mut self.input.touches[i];
             let (dx, dy) = ((x - tp.start.0).abs(), (y - tp.start.1).abs());
-            if tp.range_start.is_some() && !tp.panning && !tp.prevented && dx > 4.0 && dx > dy {
+            let vertical = target.is_some_and(|t| self.engine.borrow().range_orientation(t).0);
+            let (along, across) = if vertical { (dy, dx) } else { (dx, dy) };
+            if tp.range_start.is_some() && !tp.panning && !tp.prevented && along > 4.0 && along > across {
                 tp.sliding = true;
                 tp.pan_mask = 0;
             }
@@ -714,7 +717,7 @@ impl Session {
         };
         if slide {
             if let Some(t) = target {
-                self.slide_range(t, x);
+                self.slide_range(t, x, y);
             }
         }
         let (prevented, start, pan_mask) = {
@@ -1076,9 +1079,21 @@ impl Session {
         if !m.ctrl && !m.alt && !m.meta {
             let state = self.engine.borrow().doc.range_state(t);
             if let Some(r) = state {
+                // Arrows move the thumb the way they point along the track; across it, up and
+                // right increase.
+                let (vertical, reversed) = self.engine.borrow().range_orientation(t);
+                let (right_up, down_increases) = match (vertical, reversed) {
+                    (false, false) => (true, false),
+                    (false, true) => (false, false),
+                    (true, false) => (true, true),
+                    (true, true) => (true, false),
+                };
+                let step = |forward: bool| Some(r.value + if forward { r.arrow_step() } else { -r.arrow_step() });
                 let next = match k.key.as_str() {
-                    "ArrowRight" | "ArrowUp" => Some(r.value + r.arrow_step()),
-                    "ArrowLeft" | "ArrowDown" => Some(r.value - r.arrow_step()),
+                    "ArrowRight" => step(right_up),
+                    "ArrowLeft" => step(!right_up),
+                    "ArrowDown" => step(down_increases),
+                    "ArrowUp" => step(!down_increases),
                     "PageUp" => Some(r.value + r.page_step()),
                     "PageDown" => Some(r.value - r.page_step()),
                     "Home" => Some(r.min),

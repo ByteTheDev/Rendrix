@@ -192,10 +192,10 @@ impl App {
                 format!("{} ({:?})", i.name, i.backend)
             }, format);
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(target_os = "android"))]
         let desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>> = Some(Box::new(crate::desktop_native::NativeDesktop::new()));
-        // Mobile shells have no OS backend: the host refuses these APIs there.
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        // Android has no OS backend: the host refuses these APIs there.
+        #[cfg(target_os = "android")]
         let desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>> = None;
         let session = Session::new_native(&self.bundle, Box::new(SystemClipboard::new()), (lw as f32, lh as f32, scale as f32), desktop)?;
         window.set_ime_allowed(true);

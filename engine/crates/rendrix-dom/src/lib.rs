@@ -710,7 +710,7 @@ impl Document {
         // style layout check instead so paint-only toggles skip layout.
         if matches!(
             name.as_str(),
-            "width" | "height" | "value" | "placeholder" | "src" | "srcset" | "type" | "selected" | "cols" | "rows" | "size" | "colspan" | "rowspan"
+            "width" | "height" | "value" | "placeholder" | "src" | "srcset" | "type" | "selected" | "cols" | "rows" | "size" | "colspan" | "rowspan" | "span"
         ) {
             self.dirty.content = true;
         }
@@ -739,7 +739,7 @@ impl Document {
         }
         if matches!(
             name.as_str(),
-            "width" | "height" | "value" | "placeholder" | "src" | "srcset" | "type" | "selected" | "cols" | "rows" | "size"
+            "width" | "height" | "value" | "placeholder" | "src" | "srcset" | "type" | "selected" | "cols" | "rows" | "size" | "span"
         ) {
             self.dirty.content = true;
         }

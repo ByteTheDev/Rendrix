@@ -614,7 +614,7 @@ fn line_clamp_limits_visible_lines_with_ellipsis() {
 
 #[test]
 fn container_query_uses_the_containers_box_size() {
-    let mut e = engine(
+    let e = engine(
         r#"<div id="box"><span id="child">x</span></div>"#,
         "body{margin:0} #box{width:200px;height:40px;container-type:inline-size;container-name:card} #child{color:red} \
          @container card (min-width:180px){#child{color:lime}} \
@@ -622,9 +622,7 @@ fn container_query_uses_the_containers_box_size() {
         400.0,
         300.0,
     );
-    // First frame lays out the container; its size feeds the next restyle.
-    assert_eq!(e.computed_value(by_id(&e, "child"), "color"), "rgb(255, 0, 0)");
-    e.update(1.0);
+    // The first frame already restyles against the laid-out container.
     assert_eq!(e.computed_value(by_id(&e, "child"), "color"), "rgb(0, 255, 0)");
     assert_eq!(e.computed_value(by_id(&e, "child"), "background-color"), "rgba(0, 0, 0, 0)");
 }
@@ -653,7 +651,8 @@ fn container_units_resolve_against_the_nearest_container() {
     assert!(!e.update(4.0).animating, "settles");
 }
 
-const SPAN_CSS: &str = "body{margin:0} #t{width:300px} td,th{height:20px;padding:0}";
+// `font-size:0` keeps every column's content equal, so the table width splits evenly.
+const SPAN_CSS: &str = "body{margin:0} #t{width:300px} td,th{height:20px;padding:0;font-size:0}";
 
 #[test]
 fn table_colspan_and_rowspan_place_cells() {
@@ -712,7 +711,7 @@ fn table_spans_stay_correct_through_updates() {
 fn tables_collapse_to_a_grid() {
     let e = engine(
         r#"<table id="t"><tr><td id="a">a</td><td id="b">b</td></tr><tr><td id="c">c</td><td id="d">d</td></tr></table>"#,
-        "body{margin:0} #t{width:300px} td{height:20px}",
+        "body{margin:0} #t{width:300px} td{font-size:0;height:20px}",
         800.0,
         600.0,
     );
@@ -728,7 +727,7 @@ fn tables_collapse_to_a_grid() {
 fn table_sections_caption_and_columns() {
     let e = engine(
         r#"<table id="t"><caption id="cap">cap</caption><colgroup><col><col></colgroup><thead><tr><td id="h">h</td><td>h2</td></tr></thead><tbody><tr><td id="a">a</td><td id="b">b</td></tr></tbody></table>"#,
-        "body{margin:0} #t{width:200px} td{height:10px}",
+        "body{margin:0} #t{width:200px} td{font-size:0;height:10px}",
         800.0,
         600.0,
     );
@@ -809,4 +808,77 @@ fn multicol_column_width_derives_a_count_and_span_all_stretches() {
     let (a, s) = (rect(&e, "a"), rect(&e, "s"));
     assert!(near(a[2], 200.0), "800px / 200px columns: {a:?}");
     assert!(near(s[2], 800.0), "column-span:all stretches across every track: {s:?}");
+}
+
+#[test]
+fn container_sizes_settle_within_one_update() {
+    let mut e = engine(
+        r#"<div id="o"><div id="m"><div id="a"></div></div></div>"#,
+        "body{margin:0} #o{width:400px;container-type:inline-size} #m{width:50cqw;container-type:inline-size} #a{width:50cqw;height:10px}",
+        800.0,
+        600.0,
+    );
+    let first = e.update(1.0);
+    assert!(near(rect(&e, "a")[2], 100.0), "nested containers resolve in the first frame: {:?}", rect(&e, "a"));
+    assert!(!first.animating);
+    let o = by_id(&e, "o");
+    e.doc.set_attr(o, "style", "width: 600px");
+    e.update(2.0);
+    assert!(near(rect(&e, "a")[2], 150.0), "{:?}", rect(&e, "a"));
+}
+
+#[test]
+fn logical_units_follow_the_writing_mode() {
+    let mut e = engine(
+        r#"<div id="c"><div id="h"></div><div id="v"></div></div>"#,
+        "body{margin:0} #c{width:400px;height:200px;container-type:size} \
+         #h{inline-size:10cqi;block-size:10cqb} \
+         #v{writing-mode:vertical-rl;inline-size:10cqi;block-size:10cqb}",
+        800.0,
+        600.0,
+    );
+    e.update(1.0);
+    let (h, v) = (rect(&e, "h"), rect(&e, "v"));
+    assert!(near(h[2], 40.0) && near(h[3], 20.0), "{h:?}");
+    // Vertical: the inline axis is the height, so `inline-size: 10cqi` is 10% of the container height.
+    assert!(near(v[2], 40.0) && near(v[3], 20.0), "{v:?}");
+}
+
+#[test]
+fn table_columns_size_to_their_content() {
+    let e = engine(
+        r#"<table id="t"><tr><td id="a">x</td><td id="b">a considerably longer piece of cell text</td></tr></table>"#,
+        "body{margin:0} #t{width:600px} td{padding:0}",
+        800.0,
+        600.0,
+    );
+    let (a, b) = (rect(&e, "a"), rect(&e, "b"));
+    assert!(b[2] > a[2] + 100.0, "the long column is wider: {a:?} {b:?}");
+    assert!(near(a[2] + b[2], 600.0), "columns fill the table: {a:?} {b:?}");
+}
+
+#[test]
+fn table_column_widths_come_from_cols_and_cells() {
+    let mut e = engine(
+        r#"<table id="t"><colgroup><col id="c1" width="50"><col style="width: 25%"><col></colgroup>
+           <tr><td id="a"></td><td id="b"></td><td id="c"></td></tr></table>
+           <table id="u"><tr><td id="d" style="width: 100px"></td><td id="e"></td></tr><tr><td></td><td></td></tr></table>
+           <table id="v"><colgroup span="2" width="10"></colgroup><col width="20"><tr><td id="f"></td><td></td><td id="g"></td></tr></table>"#,
+        "body{margin:0} table{width:400px} td{height:10px;padding:0}",
+        800.0,
+        600.0,
+    );
+    let widths = |e: &Engine, ids: [&str; 2]| ids.map(|i| rect(e, i)[2]);
+    assert!(near(rect(&e, "a")[2], 50.0) && near(rect(&e, "b")[2], 100.0) && near(rect(&e, "c")[2], 250.0), "{:?} {:?}", rect(&e, "a"), rect(&e, "b"));
+    assert_eq!(widths(&e, ["d", "e"]), [100.0, 300.0]);
+    assert_eq!(widths(&e, ["f", "g"]), [100.0, 200.0], "all columns sized: shared in proportion");
+    let (c1, d) = (by_id(&e, "c1"), by_id(&e, "d"));
+    e.doc.set_attr(c1, "width", "80");
+    e.doc.set_attr(d, "style", "width: 150px");
+    e.update(1.0);
+    assert!(near(rect(&e, "a")[2], 80.0), "{:?}", rect(&e, "a"));
+    assert_eq!(widths(&e, ["d", "e"]), [150.0, 250.0]);
+    e.doc.set_attr(d, "style", "");
+    e.update(2.0);
+    assert_eq!(widths(&e, ["d", "e"]), [200.0, 200.0], "the request is withdrawn");
 }

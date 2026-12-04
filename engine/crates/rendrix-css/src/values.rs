@@ -45,11 +45,13 @@ pub struct LengthContext {
     /// Content height of the nearest `container-type: size` ancestor (`cqh`/`cqb`); the viewport
     /// height without one.
     pub container_h: f32,
+    /// The element's writing mode is vertical, so its inline axis is the physical height.
+    pub vertical: bool,
 }
 
 impl LengthContext {
     pub fn new(font_size: f32, root_font_size: f32, vw: f32, vh: f32) -> Self {
-        LengthContext { font_size, root_font_size, viewport_w: vw, viewport_h: vh, container_w: vw, container_h: vh }
+        LengthContext { font_size, root_font_size, viewport_w: vw, viewport_h: vh, container_w: vw, container_h: vh, vertical: false }
     }
 }
 
@@ -145,9 +147,10 @@ fn abs_unit(n: f32, unit: &str, cx: &LengthContext) -> Option<f32> {
         "vh" => n * cx.viewport_h / 100.0,
         "vmin" => n * cx.viewport_w.min(cx.viewport_h) / 100.0,
         "vmax" => n * cx.viewport_w.max(cx.viewport_h) / 100.0,
-        // Horizontal writing mode only: inline = width, block = height.
-        "cqw" | "cqi" => n * cx.container_w / 100.0,
-        "cqh" | "cqb" => n * cx.container_h / 100.0,
+        "cqw" => n * cx.container_w / 100.0,
+        "cqh" => n * cx.container_h / 100.0,
+        "cqi" => n * if cx.vertical { cx.container_h } else { cx.container_w } / 100.0,
+        "cqb" => n * if cx.vertical { cx.container_w } else { cx.container_h } / 100.0,
         "cqmin" => n * cx.container_w.min(cx.container_h) / 100.0,
         "cqmax" => n * cx.container_w.max(cx.container_h) / 100.0,
         "pt" => n * 96.0 / 72.0,

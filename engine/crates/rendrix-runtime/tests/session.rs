@@ -350,3 +350,42 @@ fn range_accessibility_role_and_value() {
     s.nudge_range(id, 1.0);
     assert_eq!(take_log(&mut s), "input:r:110 change:r:110");
 }
+
+const ORIENTED_RANGES: &str = r#"<style>body{margin:0}</style>
+<input id="v" type="range" step="10" min="0" max="200" value="100" style="writing-mode: vertical-lr; height: 216px">
+<input id="up" type="range" step="10" min="0" max="200" value="100" style="writing-mode: vertical-lr; direction: rtl; height: 216px">
+<div dir="rtl"><input id="h" type="range" step="10" min="0" max="200" value="100" style="width: 216px"></div>"#;
+
+#[test]
+fn range_inputs_can_be_vertical_and_right_to_left() {
+    let mut s = session(ORIENTED_RANGES, RANGE_JS);
+    let value = |s: &mut Session, id: &str| eval(s, &format!("document.getElementById('{id}').value"));
+    // (control, pointer offset from its centre, value there)
+    for (id, dx, dy, want) in [("v", 0.0, 50.0, "150"), ("up", 0.0, 50.0, "50"), ("h", 50.0, 0.0, "50")] {
+        let (x, y) = center(&mut s, &format!("#{id}"));
+        s.pointer_down(x + dx, y + dy, 0);
+        s.pointer_up(x + dx, y + dy, 0);
+        assert_eq!(value(&mut s, id), want, "{id}");
+    }
+    let size = eval(&mut s, "(r => r.width < r.height)(document.getElementById('v').getBoundingClientRect())");
+    assert_eq!(size, "true");
+    for (id, key_name, want) in [("v", "ArrowDown", "160"), ("v", "ArrowUp", "150"), ("up", "ArrowUp", "60"), ("up", "ArrowDown", "50"), ("h", "ArrowLeft", "60"), ("h", "ArrowRight", "50")] {
+        s.js.eval(&format!("document.getElementById('{id}').focus()")).unwrap();
+        s.key_down(key(key_name));
+        s.key_up(key(key_name));
+        assert_eq!(value(&mut s, id), want, "{id} {key_name}");
+    }
+    let (x, y) = center(&mut s, "#v");
+    s.touch_start(0, x, y);
+    s.touch_move(0, x + 1.0, y + 40.0);
+    s.touch_end(0, x + 1.0, y + 40.0);
+    assert_eq!(value(&mut s, "v"), "140");
+}
+
+#[test]
+fn stepping_a_range_from_script_is_silent() {
+    let mut s = session(RANGE_PAGE, RANGE_JS);
+    assert_eq!(eval(&mut s, "(r => (r.stepUp(2), r.value))(document.getElementById('r'))"), "120");
+    assert_eq!(eval(&mut s, "(r => (r.stepDown(), r.value))(document.getElementById('r'))"), "110");
+    assert_eq!(take_log(&mut s), "");
+}

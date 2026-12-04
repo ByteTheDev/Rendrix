@@ -2,15 +2,15 @@
 //! them from a native window (or headlessly).
 //!
 //! `session` is platform-independent and also compiles to wasm32 (driven by `rendrix-web`); the
-//! winit window shell and the headless GPU driver are native-only; gamepads and OS shell services
-//! (notifications, shortcuts, tray) are desktop-only.
+//! winit window shell and the headless GPU driver are native-only; gamepads are desktop-only, and
+//! OS shell services cover the desktop systems plus notifications on iOS.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 pub mod gamepad;
 pub mod bundle;
-#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub mod desktop_native;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;

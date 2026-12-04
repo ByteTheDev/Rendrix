@@ -448,7 +448,7 @@ pub fn compute_style<E: SelectorElement>(
         if d.name.starts_with("--") {
             continue;
         }
-        if matches!(d.name.as_str(), "font-size" | "font" | "color") {
+        if crate::properties::is_early_property(&d.name) {
             if let Some(v) = value_of(d) {
                 apply_declaration(&mut style, parent_style, &d.name, &v, sc);
             }
@@ -456,7 +456,7 @@ pub fn compute_style<E: SelectorElement>(
     }
     // Pass 2: everything else, in cascade order.
     for d in &ordered {
-        if d.name.starts_with("--") || matches!(d.name.as_str(), "font-size" | "font" | "color") {
+        if d.name.starts_with("--") || crate::properties::is_early_property(&d.name) {
             continue;
         }
         if let Some(v) = value_of(d) {

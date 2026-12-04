@@ -343,7 +343,23 @@ impl Engine {
         d.all_style || d.layout || d.paint || !d.style_roots.is_empty() || !d.state_roots.is_empty() || self.doc.sheets_dirty || self.rules_dirty || self.viewport_changed || self.force_repaint || !self.anim.is_empty()
     }
 
+    /// Bring styles, layout and paint up to date. When layout changes the size of a query
+    /// container, the tree is restyled and laid out again before painting.
     pub fn update(&mut self, now: f64) -> UpdateInfo {
+        // Each pass settles at least one more level of nested containers. A style that keeps
+        // flipping its own container's size is painted as is and revisited next frame.
+        const PASSES: usize = 8;
+        for pass in 1..PASSES {
+            if let Some(info) = self.update_pass(now, pass < PASSES - 1) {
+                return info;
+            }
+        }
+        self.update_pass(now, false).expect("the last pass always paints")
+    }
+
+    /// One style/layout/paint pass. Returns `None`, without painting, when `may_defer` is set
+    /// and the layout changed a container size.
+    fn update_pass(&mut self, now: f64, may_defer: bool) -> Option<UpdateInfo> {
         self.now = now;
         self.stats.last_style_micros = 0;
         self.stats.last_layout_micros = 0;
@@ -421,7 +437,7 @@ impl Engine {
 
         let needs = restyled || dirty.layout || dirty.paint || self.viewport_changed || self.layout_tree.is_none() || animating || caret_toggled || self.force_repaint;
         if !needs {
-            return UpdateInfo { repainted: false, animating: false, next_wake: self.next_wake() };
+            return Some(UpdateInfo { repainted: false, animating: false, next_wake: self.next_wake() });
         }
         // Paint-only fast path: when no box geometry can have changed, rebuild boxes
         // for fresh (effective) styles but reuse the last Taffy solution. This skips
@@ -498,7 +514,7 @@ impl Engine {
                 }
                 self.finalize_frame_stats(shape_nanos_start, is_first);
                 self.stats.frames += 1;
-                return UpdateInfo { repainted: true, animating, next_wake: self.next_wake() };
+                return Some(UpdateInfo { repainted: true, animating, next_wake: self.next_wake() });
             }
             // Fall through to the full layout path (correctness first).
         }
@@ -599,8 +615,7 @@ impl Engine {
             self.stats.last_layout_micros = t1.elapsed().as_micros() as u64;
         }
         // `@container` conditions and container units need geometry. Refresh the map and, when
-        // a container changed size, force a rule rebuild so the next frame restyles with fresh
-        // sizes. That frame is requested through `animating`.
+        // a container changed size, force a rule rebuild and run another pass before painting.
         let mut containers_changed = false;
         if self.rules.has_container_rules || self.rules.uses_container_units || self.doc.inline_container_units {
             let previous = self.container_sizes.clone();
@@ -608,6 +623,9 @@ impl Engine {
             if previous != self.container_sizes {
                 self.rules_dirty = true;
                 containers_changed = true;
+                if may_defer {
+                    return None;
+                }
             }
         }
 
@@ -622,7 +640,7 @@ impl Engine {
         }
         self.finalize_frame_stats(shape_nanos_start, is_first);
         self.stats.frames += 1;
-        UpdateInfo { repainted: true, animating: animating || containers_changed, next_wake: self.next_wake() }
+        Some(UpdateInfo { repainted: true, animating: animating || containers_changed, next_wake: self.next_wake() })
     }
 
     /// Convert the shaping-nanos delta into micros and, on the first repainted update, latch the
@@ -723,22 +741,27 @@ impl Engine {
         }
     }
 
-    /// The value a range input takes when the pointer is at viewport x coordinate `x`
+    /// The value a range input takes when the pointer is at viewport point `(x, y)`
     /// (not yet snapped to the step).
-    pub fn range_value_at(&self, id: NodeId, x: f32) -> Option<f64> {
+    pub fn range_value_at(&self, id: NodeId, x: f32, y: f32) -> Option<f64> {
         let state = self.doc.range_state(id)?;
+        let style = self.style_of(id)?;
         let rect = self.element_rect(id)?;
         let b = self.layout_result.boxes.get(&(id as u64))?;
-        let left = rect[0] + b.border[3] + b.padding[3];
-        let width = rect[2] - b.border[3] - b.padding[3] - b.border[1] - b.padding[1];
-        let height = rect[3] - b.border[0] - b.padding[0] - b.border[2] - b.padding[2];
-        let (thumb, _) = paint::range_geometry(left, width, height, 0.0);
-        let travel = width - thumb;
-        if travel <= 0.0 {
-            return Some(state.value);
-        }
-        let fraction = ((x - left - thumb / 2.0) / travel).clamp(0.0, 1.0) as f64;
-        Some(state.min + fraction * (state.max - state.min).max(0.0))
+        let content = [
+            rect[0] + b.border[3] + b.padding[3],
+            rect[1] + b.border[0] + b.padding[0],
+            rect[2] - b.border[3] - b.padding[3] - b.border[1] - b.padding[1],
+            rect[3] - b.border[0] - b.padding[0] - b.border[2] - b.padding[2],
+        ];
+        let axis = paint::RangeAxis::of(&style, content);
+        let Some(fraction) = axis.fraction_at(if axis.vertical { y } else { x }) else { return Some(state.value) };
+        Some(state.min + f64::from(fraction) * (state.max - state.min).max(0.0))
+    }
+
+    /// `(vertical, reversed)` orientation of a range input's track.
+    pub fn range_orientation(&self, id: NodeId) -> (bool, bool) {
+        self.style_of(id).map_or((false, false), |s| (s.writing_mode.is_vertical(), s.direction == rendrix_css::Direction::Rtl))
     }
 
     /// Untransformed layout size and offset within the offset parent chain (offsetWidth/Height).

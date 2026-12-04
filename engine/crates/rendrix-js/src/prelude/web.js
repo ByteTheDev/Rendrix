@@ -1061,11 +1061,14 @@ function nativeUpdate(op, a, b) {
 
 let notificationSeq = 1;
 const liveNotifications = new Map();
+const permissionWaiters = [];
 class Notification extends EventTarget {
   static get permission() { return N('notification_permission'); }
-  // The capability is declared in rendrix.json, so there is no runtime prompt to await.
+  // Desktop systems have no prompt: rendrix.json declares the capability. Browsers and iOS ask.
   static requestPermission(callback) {
-    const p = Promise.resolve(Notification.permission);
+    const p = N('notification_request')
+      ? new Promise(resolve => permissionWaiters.push(resolve))
+      : Promise.resolve(Notification.permission);
     if (typeof callback === 'function') p.then(callback);
     return p;
   }
@@ -1124,12 +1127,18 @@ const globalShortcut = Object.freeze({
 });
 
 let currentTray = null;
+// The tray keeps its own copy: checkable items change under it when chosen.
+const copyMenu = menu => Array.isArray(menu) ? menu.map(i => ({ ...i, submenu: copyMenu(i.submenu) })) : undefined;
+const copyTray = options => ({ ...options, menu: copyMenu(options.menu) });
+function setChecked(menu, id, checked) {
+  for (const i of menu || []) { if (i.id === id) i.checked = checked; setChecked(i.submenu, id, checked); }
+}
 class Tray extends EventTarget {
   constructor(options) { super(); this._options = options; }
   update(options) {
     return new Promise((resolve, reject) => {
       if (currentTray !== this) return reject(new Error('this tray icon has been destroyed'));
-      const next = { ...this._options, ...options };
+      const next = copyTray({ ...this._options, ...options });
       try { N('tray_set', JSON.stringify(next)); this._options = next; resolve(); } catch (e) { reject(e); }
     });
   }
@@ -1138,7 +1147,7 @@ class Tray extends EventTarget {
 const trayApi = Object.freeze({
   // One tray icon per window: creating another replaces it.
   create: (options = {}) => new Promise((resolve, reject) => {
-    const copy = { ...options };
+    const copy = copyTray(options);
     try { N('tray_set', JSON.stringify(copy)); currentTray = new Tray(copy); resolve(currentTray); } catch (e) { reject(e); }
   }),
 });
@@ -1150,9 +1159,14 @@ function desktopEvent(kind, id, detail) {
     n.dispatchEvent(new Event(detail, { cancelable: detail === 'click' }));
   } else if (kind === 'shortcut') {
     const h = shortcutHandlers.get(detail); if (h) h.callback(h.accelerator);
+  } else if (kind === 'permission') {
+    for (const resolve of permissionWaiters.splice(0)) resolve(Notification.permission);
   } else if (currentTray) {
-    if (kind === 'tray-click') currentTray.dispatchEvent(new Event('click'));
-    else currentTray.dispatchEvent(new CustomEvent('select', { detail: { id: detail } }));
+    if (kind === 'tray-click') { currentTray.dispatchEvent(new Event('click')); return; }
+    // `id` is 0 for a plain item, 1 or 2 for an unchecked or checked one.
+    const chosen = { id: detail };
+    if (id) { chosen.checked = id === 2; setChecked(currentTray._options.menu, detail, chosen.checked); }
+    currentTray.dispatchEvent(new CustomEvent('select', { detail: chosen }));
   }
 }
 

@@ -854,9 +854,8 @@ class HTMLInputElement extends HTMLElement {
     let v = next;
     if (min !== null && min !== '' && Number.isFinite(Number(min))) v = Math.max(v, Number(min));
     if (max !== null && max !== '' && Number.isFinite(Number(max))) v = Math.min(v, Number(max));
+    // Like browsers, stepping from script fires no `input` or `change`.
     this.value = String(v);
-    try { this.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) {}
-    try { this.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) {}
   }
   showPicker() {
     const t = (this.type || '').toLowerCase();

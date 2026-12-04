@@ -32,13 +32,27 @@ winit.workspace = true
 pollster.workspace = true
 accesskit_winit = "0.34"
 
-# Desktop only: global shortcuts (all desktops) and the tray icon (Windows and macOS; the Linux
-# backend would add GTK to every Linux build, so it is not offered yet).
+# Desktop only: global shortcuts (all desktops) and the tray icon (Windows and macOS here; Linux
+# and the BSDs speak D-Bus below, which needs no GTK).
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
 global-hotkey = "0.11"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
+
+# Linux and BSD: notifications and the Wayland shortcut portal over D-Bus, and a
+# StatusNotifierItem tray.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
+zbus = "5"
+# async-io, matching accesskit's zbus: enabling tokio would require a tokio runtime everywhere.
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+# macOS and iOS notifications.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
 
 # Windows toast notifications.
 [target.'cfg(windows)'.dependencies]

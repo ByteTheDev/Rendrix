@@ -6,19 +6,25 @@
 - `Notification` (web-standard constructor, `permission`, `requestPermission`, `title`/`body`/`icon`/`tag`/
   `silent`, `show`/`click`/`close`/`error` events), gated by `permissions.notifications`.
 - `rendrix.globalShortcut` and `rendrix.tray` (desktop only), gated by `permissions.shortcuts` and
-  `permissions.tray`. Headless runs use an in-memory backend that never touches the desktop.
-- CSS container query units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`.
-- `<input type="range">`: rendering, pointer and touch drag, arrow/Page/Home/End keys, `min`/`max`/`step`,
+  `permissions.tray`. Tray menus nest and have checkable items. Linux uses StatusNotifierItem and, on
+  Wayland, the XDG shortcut portal. Headless runs use an in-memory backend that never touches the desktop.
+- Notification backends for Linux (D-Bus), macOS/iOS (`UNUserNotificationCenter`) and the web target.
+- CSS container query units `cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`, and `writing-mode`, `direction`,
+  `inline-size`, `block-size`.
+- `<input type="range">` (horizontal, vertical and right-to-left): rendering, pointer and touch drag, arrow/Page/Home/End keys, `min`/`max`/`step`,
   `input`/`change` events and a slider accessibility node.
-- Table `colspan` and `rowspan`.
+- Table `colspan` and `rowspan`, content-sized columns and `<col>`/cell widths.
 - `rendrix init --template form|list-detail|3d`, `rendrix clean`, `--help`/`-h`/`--version`.
 - Headless script steps `down` and `up`.
 
 ### Fixed
 - Setting an input's or textarea's `value` from script now repaints the control.
+- `stepUp`/`stepDown` no longer fire `input`/`change`.
 - `rendrix init` keeps the whole directory name when it starts with a digit (`3d` becomes `app-3d`).
 
 ### Changed
+- Table columns are no longer equal by default; they follow their content.
+- `@container` conditions and container units take effect in the same frame as the layout that changes them.
 - Engine/CLI/types packages now report version `0.5.2`.
 
 ## 0.5.1 — Startup, animation layout and architecture targets
