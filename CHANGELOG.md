@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Android and iOS (experimental):** the runtime now builds for both; `rendrix package --target
+  android-arm64|android-x64|android-armv7` produces a signed APK and `--target
+  ios-arm64|ios-sim-arm64|ios-sim-x64` an `.app` (plus `.ipa` for devices). See `docs/MOBILE.md`.
+
 ## 0.5.2 — Desktop services, range input, table spans and container units
 
 ### Added

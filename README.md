@@ -59,6 +59,9 @@ alongside `win32-x64` and `win32-arm64`; Linux covers `linux-x64` / `linux-arm64
 32-bit target) and `linux-riscv64` (`riscv64gc-unknown-linux-gnu`) keys; x64 is the only architecture
 verified on hardware here. Headless rendering to PNG, PDF or a PNG frame sequence: `rendrix render page.html -o out.png`.
 
+Android and iOS are **experimental**: `rendrix package --target android-arm64` builds an APK and
+`--target ios-arm64` (or `ios-sim-arm64`) an iOS app. See [docs/MOBILE.md](docs/MOBILE.md).
+
 CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Details in
 [docs/BUILDING.md](docs/BUILDING.md).
 
@@ -113,7 +116,7 @@ claim.
 | `examples/app-3d/` | 3D scene example |
 | `website/` | Marketing site and in-page documentation tabs (synced from `docs/`) |
 | `video/` | Optional Remotion project that renders launch videos from the Render/frame-sequence pipeline (not part of the engine) |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [mobile](docs/MOBILE.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
 
 Earlier versions of this project compiled a static HTML subset to a native view tree and shipped an Electron
 compatibility layer. That direction was replaced; the old code remains in git history

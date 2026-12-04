@@ -32,6 +32,10 @@ winit.workspace = true
 pollster.workspace = true
 accesskit_winit = "0.34"
 
+# NativeActivity needs no Java or Kotlin: the APK is this crate's cdylib plus a manifest.
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }
+
 # Desktop only: global shortcuts (all desktops) and the tray icon (Windows and macOS here; Linux
 # and the BSDs speak D-Bus below, which needs no GTK).
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]

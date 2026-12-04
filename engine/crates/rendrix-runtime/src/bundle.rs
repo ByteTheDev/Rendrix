@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 pub const FORMAT: &str = "rendrix-app/1";
 /// Trailer magic for bundles appended to an executable: `[json][u64 LE length][RENDRAPP]`.
 pub const MAGIC: &[u8; 8] = b"RENDRAPP";
+/// File name of the bundle inside a mobile package (APK asset / .app resource).
+pub const BUNDLE_FILE: &str = "app.rdxapp";
 const MAX_BUNDLE: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +185,12 @@ impl AppBundle {
             }
             None => {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                // iOS: appending to a Mach-O breaks code signing, so the bundle ships as a file
+                // inside the .app, next to the executable.
+                if cfg!(target_os = "ios") {
+                    let sidecar = exe.with_file_name(BUNDLE_FILE);
+                    return AppBundle::load(Some(&sidecar));
+                }
                 let bytes = std::fs::read(&exe).map_err(|e| e.to_string())?;
                 let json = trailer(&bytes).ok_or("no application bundle is attached to this executable")?;
                 AppBundle::from_json(std::str::from_utf8(json).map_err(|e| e.to_string())?)

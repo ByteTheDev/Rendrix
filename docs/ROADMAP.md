@@ -82,9 +82,8 @@ Native file dialogs (`rfd`), multi-window, native file drag-and-drop, external l
 are implemented and tested (`tests/platform.rs`). 0.5.2 added notifications, global shortcuts and the tray
 (Windows, macOS, Linux; notifications also on the web and in the iOS backend), tested against a headless
 backend; hands-on checks per OS are still open.
-Mobile OS shells (Android NDK activity, iOS Metal shell) are not written; the platform-independent `Session`
-already handles touch, safe-area/keyboard insets, gamepads and soft-keyboard intent
-(`engine/crates/rendrix-runtime/tests/mobile.rs`).
+Android and iOS shells and packaging exist as an experimental first version ([MOBILE.md](MOBILE.md)); device
+testing, a composing Android IME, system clipboard and platform dialogs remain.
 
 ## Phase 3 — Rendering and web platform
 
@@ -169,7 +168,7 @@ sequence (the handoff to the video pipeline).
 | R6.2 3D rendering | Experimental scene API landed (R3.6); a full 3D engine is a separate effort |
 | R6.3 Media playback (`<video>`/`<audio>`) | Not started |
 | R6.4 Distribution | Signing, NSIS installer, manifest and update client are wired; no signed/macOS/Linux install runs are recorded |
-| R6.5 Mobile shells | Not started; `Session` scaffolding and tests are in place |
+| R6.5 Mobile shells | Experimental: Android and iOS runtimes and packaging, exercised on emulator/simulator in CI only |
 
 ## Task ordering (current)
 

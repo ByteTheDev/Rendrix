@@ -3,7 +3,7 @@
 // is shipped as a tarball. Using an in-process writer keeps cross-packaging working on a host
 // that has no `zip`/`tar` binary (notably Windows).
 
-import { deflateRawSync, gzipSync } from 'node:zlib';
+import { deflateSync, gzipSync } from 'node:zlib';
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -134,5 +134,5 @@ export function tarGz(entries) {
   return gzipSync(Buffer.concat(blocks), { mtime: 0 });
 }
 
-// Re-exported for the generated default icon (a PNG encoder needs raw DEFLATE + CRC).
-export { deflateRawSync };
+// Re-exported for the generated default icon (a PNG encoder needs zlib-wrapped DEFLATE + CRC).
+export { deflateSync };

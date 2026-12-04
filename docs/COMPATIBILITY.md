@@ -45,7 +45,7 @@ triple, but no Linux build of any architecture has been manually run with GPU-vi
 | Attributes, `classList`, `dataset`, `style` (live), `innerHTML`/`outerHTML`, `insertAdjacent*`, `cloneNode` | ✅ | HTML parser is tolerant, not the full HTML5 tree builder (no foster parenting) |
 | `querySelector(All)`, `matches`, `closest`, `getElementsBy*` | ✅ | Type/class/id/attribute selectors, all combinators, `:not :is :where :nth-* :first/last-child :empty :root :hover :active :focus :focus-visible :disabled :checked`, `:has()` (descendant/child/sibling combinators). `:focus-visible` follows input modality (keyboard/a11y/programmatic focus shows it, pointer focus does not) |
 | Events: capture/target/bubble, `once`, `passive`, `signal`, `on*` properties, `stopImmediatePropagation`, `CustomEvent` | ✅ | |
-| Mouse/Pointer/Wheel/Keyboard/Input/Focus/Submit events from the OS | ✅ | Touch (tap/pan/fling/long-press/multi-touch, `touch-action`) and desktop gamepads (`gilrs`) are forwarded into the same `Session`; pointer capture is a no-op. Mobile OS shells (Android NDK / iOS) do not exist yet |
+| Mouse/Pointer/Wheel/Keyboard/Input/Focus/Submit events from the OS | ✅ | Touch (tap/pan/fling/long-press/multi-touch, `touch-action`) and desktop gamepads (`gilrs`) are forwarded into the same `Session`; pointer capture is a no-op. Android and iOS shells are experimental (see below) |
 | Form controls: `input` (text-like, checkbox, radio, button), `textarea`, `select`, `button`, `label`, `form` | 🟡 | Typing, caret, selection, clipboard, `input`/`change`, label and submit activation work. Undo/redo via Ctrl+Z/Y (50-entry per-control history). Full constraint validation (`validity`, `checkValidity`/`reportValidity`/`setCustomValidity`, `required`/`pattern`/`minlength`/`maxlength`/`min`/`max`/`step`, email/url/number types, `invalid` events; `reportValidity` focuses the first invalid control — no visual bubble UI). `select` has keyboard navigation (arrows/Home/End) and `showPicker()` (renders an in-engine popup list). `stepUp`/`stepDown`/`valueAsDate` work. `input[type=file].showPicker()` opens the real OS file dialog (populates `files` with `File` objects carrying `path`, bytes still read via `rendrix.fs` with permission); `input[type=date].showPicker()` opens an in-engine calendar. Popups are engine-rendered, not OS widgets |
 | `<input type="range">` | 🟡 | Track and thumb rendering, pointer and touch drag along the track (`input` while dragging, one `change` at the end), arrows/PageUp/PageDown/Home/End, `min`/`max`/`step` sanitising, `value`/`valueAsNumber`, silent `stepUp`/`stepDown`, slider role and values in the accessibility tree. Vertical (`writing-mode: vertical-*`) and right-to-left (`direction: rtl` or `dir="rtl"`). No `list` tick marks or `::-webkit-slider-*` styling |
 | `getBoundingClientRect`, `offset*`, `client*`, `scroll*`, `scrollIntoView`, `elementFromPoint`, `getComputedStyle` | 🟡 | `getComputedStyle` implements a fixed list of properties (display, position, colour, size, margin/padding/border, font, opacity, overflow, z-index, transform, filter, backdrop-filter, clip-path, mask-image, text-shadow, text-overflow, custom properties); others return `""` |
@@ -181,18 +181,24 @@ wasm stub) and `rendrix-web`. Native-only code in `rendrix-js/src/host.rs` (`std
 | `rendrix.update` | ❌ | Rejects actionably (`app updates do not apply to the web target`) |
 | `matchMedia` refinement | 🟡 | `prefers-color-scheme` follows the page; `prefers-reduced-motion`/`prefers-contrast` still read the (absent on wasm) env overrides — pushing the browser settings through is follow-up work |
 
-## Mobile entry scaffolding (follow-up — no NDK/mac toolchain in this environment)
+## Android and iOS (experimental)
 
-`Session` is platform-independent: touch (tap/pan/fling/long-press/multi-touch/`touch-action`), safe-area
-and keyboard insets as `env()`, soft-keyboard intent and gamepads are driven through its public entry points
-and covered by `engine/crates/rendrix-runtime/tests/mobile.rs`, which runs on a desktop with no device or
-emulator. The OS shells that would drive `Session` on phones do not exist yet:
+Both platforms run the same engine and window shell as desktop. Usage and prerequisites are in
+[MOBILE.md](MOBILE.md). CI builds both runtimes, packages `examples/app-counter` and launches it on an
+Android emulator and an iOS simulator. **Nothing has been run on a physical device.**
 
-- Android: `rendrix-runtime/src/lib.rs` declares a `#[cfg(target_os = "android")] pub mod android;`
-  whose file is not present — the NDK shell (activity entry, `Session` driver, APK asset loading,
-  memory clipboard, gamepad routing) is unwritten. Nothing has been built for Android.
-- iOS: no Swift/ObjC shell (wgpu Metal surface + `Session` driver) exists. Nothing has been built for iOS;
-  the notification backend is type-checked for it but has no shell to run in.
-- The desktop-only backends already exclude these targets by cfg (`arboard`/`gilrs` are
-  `not(any(android, ios, wasm32))`; `Session` takes any `Clipboard`, e.g. the in-tree memory one), so the
-  shells above only need to supply platform plumbing, not engine changes.
+| Capability | Status | Notes |
+|---|---|---|
+| Android runtime and `.apk` (arm64, x86_64, armv7) | 🟡 | `NativeActivity`, no Java; Vulkan with GLES fallback; arm64 and x86_64 are built in CI, armv7 is not |
+| iOS runtime, `.app` and `.ipa` (device, simulator) | 🟡 | Metal; device signing needs your identity and provisioning profile and has not been exercised |
+| Touch, gestures, safe-area insets | 🟡 | `Session` behaviour is tested (`tests/mobile.rs`); documents are inset from system bars by default |
+| Surface loss on background/foreground (Android) | 🟡 | Surface is recreated; app state is kept while the process lives |
+| Back button (Android) | ✅ | Cancelable `keydown` with `key: "GoBack"`; otherwise the app exits (`tests/mobile.rs`) |
+| Soft keyboard | 🟡 | Shown while a text control has focus. Android's `NativeActivity` has no composing IME, so some keyboards deliver little or no text; `env(keyboard-inset-height)` is not fed |
+| Fonts | 🟡 | Inter is embedded as the default sans-serif; system fonts are scanned for other families and scripts |
+| `localStorage`, `fetch`, `WebSocket` | 🟡 | Same implementations as desktop; storage lives in the app's private directory |
+| Clipboard | ❌ | In-process only |
+| File dialogs, `openExternal`, self-update, `window.open`, gamepads | ❌ | Rejected or ignored |
+| Screen readers | ❌ Android / untested iOS | |
+| `rendrix dev` / `run` on a device | ❌ | Package, then install with `adb` or `simctl` |
+| Notifications | 🟡 iOS / ❌ Android | The iOS backend is type-checked but has not been exercised; Android refuses the API |
