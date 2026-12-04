@@ -63,7 +63,10 @@ export async function loadProject(dir) {
 
 function normalizePermissions(p = {}) {
   const list = v => (Array.isArray(v) ? v.map(String) : []);
-  return { network: p.network === true, fs_read: list(p.fs_read), fs_write: list(p.fs_write) };
+  return {
+    network: p.network === true, fs_read: list(p.fs_read), fs_write: list(p.fs_write),
+    notifications: p.notifications === true, shortcuts: p.shortcuts === true, tray: p.tray === true,
+  };
 }
 
 // ----- module resolution ----------------------------------------------------------------------

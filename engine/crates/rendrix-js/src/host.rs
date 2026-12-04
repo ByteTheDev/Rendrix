@@ -1,5 +1,7 @@
 //! Native operations behind `__native(op, ...args)`: DOM access, timers, storage, networking, console, window control.
 
+use std::collections::BTreeSet;
+use crate::desktop::{find_menu_item, Accelerator, DesktopBackend, DesktopEvent, HeadlessDesktop, NotificationEventKind, NotificationPermission, NotificationRequest, TrayMenuItem, TraySpec};
 use crate::engine_trait::{Host, Val};
 use rendrix_core::Engine;
 use rendrix_dom::{MutationKind, NodeId};
@@ -13,17 +15,52 @@ use web_time::Instant;
 // `crypto.subtle.digest` hash backends (pure Rust, available on native and wasm).
 use sha1::Digest as _;
 
+/// Menus nest at most this deep.
+const MAX_MENU_DEPTH: usize = 4;
+
+fn parse_tray_menu(value: &serde_json::Value, seen: &mut BTreeSet<String>, depth: usize) -> Result<Vec<TrayMenuItem>, String> {
+    let Some(items) = value.as_array() else { return Ok(Vec::new()) };
+    if depth >= MAX_MENU_DEPTH {
+        return Err(format!("tray menus nest at most {MAX_MENU_DEPTH} levels"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for i in items {
+        let kind = i["type"].as_str();
+        let submenu = parse_tray_menu(&i["submenu"], seen, depth + 1)?;
+        let item = TrayMenuItem {
+            id: i["id"].as_str().unwrap_or("").to_string(),
+            label: i["label"].as_str().unwrap_or("").to_string(),
+            enabled: i["enabled"].as_bool().unwrap_or(true),
+            separator: kind == Some("separator"),
+            checked: (kind == Some("checkbox") && submenu.is_empty()).then(|| i["checked"].as_bool().unwrap_or(false)),
+            submenu,
+        };
+        // Items that can be chosen are told apart by id; a submenu's parent needs none.
+        if !item.separator && (item.submenu.is_empty() || !item.id.is_empty()) && (item.id.is_empty() || !seen.insert(item.id.clone())) {
+            return Err("every tray menu item needs a unique, non-empty id".to_string());
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Permissions {
     pub network: bool,
     /// Directories scripts may read from / write to. Empty = no access.
     pub fs_read: Vec<PathBuf>,
     pub fs_write: Vec<PathBuf>,
+    /// Show OS notifications (`Notification`).
+    pub notifications: bool,
+    /// Register system-wide keyboard shortcuts (`rendrix.globalShortcut`).
+    pub shortcuts: bool,
+    /// Put an icon in the system tray / menu bar (`rendrix.tray`).
+    pub tray: bool,
 }
 
 impl Permissions {
     pub fn allow_all() -> Permissions {
-        Permissions { network: true, fs_read: vec![PathBuf::from("/")], fs_write: vec![] }
+        Permissions { network: true, fs_read: vec![PathBuf::from("/")], fs_write: vec![], notifications: true, shortcuts: true, tray: true }
     }
 }
 
@@ -231,6 +268,14 @@ pub struct DomHost {
     /// Test seam: when set, `dialog_open`/`dialog_save` resolve immediately with this value
     /// (`Some(paths)` = user picked, `None` = user cancelled) instead of showing OS UI.
     dialog_mock: Option<Option<Vec<String>>>,
+    /// The OS backend installed by a native shell; `None` keeps [`DomHost::headless_desktop`].
+    desktop: Option<Box<dyn DesktopBackend>>,
+    /// The default in-memory backend. Tests read what was requested and inject user actions here.
+    pub headless_desktop: HeadlessDesktop,
+    live_notifications: BTreeSet<u32>,
+    permission_pending: bool,
+    shortcuts: BTreeMap<String, Accelerator>,
+    tray: Option<TraySpec>,
     /// Overflow for WebSocket messages beyond `WS_MAX_PER_TICK`; oldest first.
     ws_overflow: VecDeque<FetchResult>,
     ws_cmds: HashMap<u32, Sender<WsCommand>>,
@@ -380,6 +425,12 @@ impl DomHost {
             quit_requested: false,
             app_name: app_name.to_string(),
             dialog_mock: None,
+            desktop: None,
+            headless_desktop: HeadlessDesktop::default(),
+            live_notifications: BTreeSet::new(),
+            permission_pending: false,
+            shortcuts: BTreeMap::new(),
+            tray: None,
             ws_overflow: VecDeque::new(),
             ws_cmds: HashMap::new(),
             cookie_jar: HashMap::new(),
@@ -392,6 +443,203 @@ impl DomHost {
     /// `clear` restores real OS dialogs.
     pub fn set_dialog_mock(&mut self, result: Option<Option<Vec<String>>>) {
         self.dialog_mock = result;
+    }
+
+    // ----- desktop shell services ---------------------------------------------------------
+
+    /// Install the OS backend (native window driver only).
+    pub fn set_desktop_backend(&mut self, backend: Box<dyn DesktopBackend>) {
+        self.desktop = Some(backend);
+    }
+
+    fn desktop(&mut self) -> &mut dyn DesktopBackend {
+        match self.desktop.as_mut() {
+            Some(b) => b.as_mut(),
+            None => &mut self.headless_desktop,
+        }
+    }
+
+    /// Hand the OS backend over to another runtime (hot reload), withdrawing this script's
+    /// shortcuts and tray icon. [`DomHost::adopt_desktop_backend`] restores them if it comes back.
+    pub fn release_desktop_backend(&mut self) -> Option<Box<dyn DesktopBackend>> {
+        let names: Vec<Accelerator> = self.shortcuts.values().cloned().collect();
+        let had_tray = self.tray.is_some();
+        for a in &names {
+            self.desktop().unregister_shortcut(a);
+        }
+        if had_tray {
+            self.desktop().remove_tray();
+        }
+        self.desktop.take()
+    }
+
+    pub fn adopt_desktop_backend(&mut self, backend: Option<Box<dyn DesktopBackend>>) {
+        let Some(backend) = backend else { return };
+        self.desktop = Some(backend);
+        let names: Vec<Accelerator> = self.shortcuts.values().cloned().collect();
+        let tray = self.tray.clone();
+        for a in &names {
+            if let Err(e) = self.desktop().register_shortcut(a) {
+                eprintln!("[rendrix] could not restore shortcut {}: {e}", a.canonical());
+            }
+        }
+        if let Some(t) = tray {
+            if let Err(e) = self.desktop().set_tray(&t) {
+                eprintln!("[rendrix] could not restore the tray icon: {e}");
+            }
+        }
+    }
+
+    /// An OS backend is installed and something can still call back, so the loop must poll it.
+    pub fn desktop_needs_poll(&self) -> bool {
+        self.desktop.as_ref().is_some_and(|d| d.needs_polling()) && (!self.shortcuts.is_empty() || self.tray.is_some() || !self.live_notifications.is_empty() || self.permission_pending)
+    }
+
+    pub fn desktop_events_queued(&self) -> bool {
+        self.desktop.is_none() && self.headless_desktop.has_events()
+    }
+
+    /// Events to deliver to script, filtered to registrations that are still live.
+    pub fn take_desktop_events(&mut self) -> Vec<DesktopEvent> {
+        let mut events = self.desktop().poll();
+        let reports_dismissal = self.desktop().reports_dismissal();
+        events.retain(|e| match e {
+            DesktopEvent::Notification { id, kind } => match kind {
+                NotificationEventKind::Close | NotificationEventKind::Error => self.live_notifications.remove(id),
+                NotificationEventKind::Show if !reports_dismissal => self.live_notifications.remove(id),
+                _ => self.live_notifications.contains(id),
+            },
+            DesktopEvent::Shortcut(name) => self.shortcuts.contains_key(name),
+            DesktopEvent::TrayClick => self.tray.is_some(),
+            DesktopEvent::TraySelect(id) => match self.tray.as_mut().and_then(|t| find_menu_item(&mut t.menu, id)) {
+                Some(item) => {
+                    // The backends flip a checkable item themselves; mirror it here.
+                    item.checked = item.checked.map(|c| !c);
+                    true
+                }
+                None => false,
+            },
+            DesktopEvent::PermissionChanged => std::mem::take(&mut self.permission_pending),
+        });
+        events
+    }
+
+    /// Platforms with no OS shell backend refuse these APIs rather than pretending.
+    const NO_SHELL_SERVICES: bool = cfg!(target_os = "android");
+
+    /// The checked state of a tray menu item, for checkable items.
+    pub(crate) fn tray_item_checked(&mut self, id: &str) -> Option<bool> {
+        self.tray.as_mut().and_then(|t| find_menu_item(&mut t.menu, id)).and_then(|i| i.checked)
+    }
+
+    /// `"denied"` unless the app declares the `notifications` permission, then whatever the
+    /// platform says (`"default"` until the user answers a browser's or iOS's prompt).
+    fn notification_permission(&self) -> &'static str {
+        if !self.permissions.notifications || Self::NO_SHELL_SERVICES {
+            return "denied";
+        }
+        self.desktop.as_ref().map_or_else(|| self.headless_desktop.permission(), |d| d.permission()).name()
+    }
+
+    /// Returns whether an answer is still to come.
+    fn request_notification_permission(&mut self) -> bool {
+        if self.notification_permission() != NotificationPermission::Default.name() {
+            return false;
+        }
+        if !self.permission_pending {
+            self.permission_pending = true;
+            self.desktop().request_permission();
+        }
+        true
+    }
+
+    fn require(allowed: bool, name: &str) -> Result<(), String> {
+        if Self::NO_SHELL_SERVICES {
+            return Err(format!("{name} is only available on desktop"));
+        }
+        if !allowed {
+            return Err(format!("not permitted: add \"{name}\": true to \"permissions\" in rendrix.json"));
+        }
+        Ok(())
+    }
+
+    /// Bytes behind an `icon` option: a `data:` URL or a bundled asset.
+    fn icon_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        if url.is_empty() {
+            return None;
+        }
+        if let Some(data) = url.strip_prefix("data:") {
+            let (meta, body) = data.split_once(',')?;
+            return meta.ends_with(";base64").then(|| base64_decode(body)).flatten();
+        }
+        let path = url.strip_prefix("rendrix://app/").unwrap_or(url).trim_start_matches("./").trim_start_matches('/');
+        self.engine.borrow().read_asset(path)
+    }
+
+    fn show_notification(&mut self, id: u32, opts_json: &str) -> Result<(), String> {
+        Self::require(self.permissions.notifications, "notifications")?;
+        if self.notification_permission() != "granted" {
+            return Err("notification permission has not been granted".to_string());
+        }
+        let o: serde_json::Value = serde_json::from_str(opts_json).map_err(|e| e.to_string())?;
+        let text = |k: &str| o[k].as_str().unwrap_or("").to_string();
+        let request = NotificationRequest {
+            id,
+            app_name: self.app_name.clone(),
+            title: text("title"),
+            body: text("body"),
+            tag: text("tag"),
+            silent: o["silent"].as_bool().unwrap_or(false),
+            icon: self.icon_bytes(&text("icon")),
+        };
+        self.desktop().notify(&request)?;
+        self.live_notifications.insert(id);
+        Ok(())
+    }
+
+    fn close_notification(&mut self, id: u32) {
+        if self.live_notifications.remove(&id) {
+            self.desktop().close_notification(id);
+        }
+    }
+
+    fn register_shortcut(&mut self, text: &str) -> Result<String, String> {
+        Self::require(self.permissions.shortcuts, "shortcuts")?;
+        let accelerator = Accelerator::parse(text)?;
+        let name = accelerator.canonical();
+        if self.shortcuts.contains_key(&name) {
+            return Err(format!("shortcut '{text}' is already registered"));
+        }
+        self.desktop().register_shortcut(&accelerator)?;
+        self.shortcuts.insert(name.clone(), accelerator);
+        Ok(name)
+    }
+
+    fn unregister_shortcut(&mut self, name: &str) {
+        if let Some(a) = self.shortcuts.remove(name) {
+            self.desktop().unregister_shortcut(&a);
+        }
+    }
+
+    fn set_tray(&mut self, spec_json: &str) -> Result<(), String> {
+        Self::require(self.permissions.tray, "tray")?;
+        let o: serde_json::Value = serde_json::from_str(spec_json).map_err(|e| e.to_string())?;
+        let icon_url = o["icon"].as_str().unwrap_or("");
+        let icon = self.icon_bytes(icon_url);
+        if !icon_url.is_empty() && icon.is_none() {
+            return Err(format!("tray icon '{icon_url}' is not a bundled asset or base64 data URL"));
+        }
+        let menu = parse_tray_menu(&o["menu"], &mut BTreeSet::new(), 0)?;
+        let spec = TraySpec { tooltip: o["tooltip"].as_str().unwrap_or("").to_string(), icon, menu };
+        self.desktop().set_tray(&spec)?;
+        self.tray = Some(spec);
+        Ok(())
+    }
+
+    fn remove_tray(&mut self) {
+        if self.tray.take().is_some() {
+            self.desktop().remove_tray();
+        }
     }
 
     /// Disable persistence of localStorage (tests).
@@ -1629,6 +1877,38 @@ impl Host for DomHost {
                 self.clipboard = s(a, 0);
                 Val::Undefined
             }
+            // ---- desktop shell services (permission-gated) ----
+            "notification_permission" => Val::Str(self.notification_permission().to_string()),
+            "notification_request" => Val::Bool(self.request_notification_permission()),
+            "notification_show" => {
+                self.show_notification(num(a, 0) as u32, &s(a, 1))?;
+                Val::Undefined
+            }
+            "notification_close" => {
+                self.close_notification(num(a, 0) as u32);
+                Val::Undefined
+            }
+            "shortcut_register" => Val::Str(self.register_shortcut(&s(a, 0))?),
+            "shortcut_unregister" => {
+                let name = Accelerator::parse(&s(a, 0))?.canonical();
+                self.unregister_shortcut(&name);
+                Val::Str(name)
+            }
+            "shortcut_unregister_all" => {
+                for name in self.shortcuts.keys().cloned().collect::<Vec<_>>() {
+                    self.unregister_shortcut(&name);
+                }
+                Val::Undefined
+            }
+            "shortcut_is_registered" => Val::Bool(Accelerator::parse(&s(a, 0)).is_ok_and(|x| self.shortcuts.contains_key(&x.canonical()))),
+            "tray_set" => {
+                self.set_tray(&s(a, 0))?;
+                Val::Undefined
+            }
+            "tray_remove" => {
+                self.remove_tray();
+                Val::Undefined
+            }
             // ---- native dialogs (A2): async, resolved through the completion pipe ----
             "dialog_open" => {
                 self.start_dialog(num(a, 0) as u32, false, &s(a, 1));
@@ -1831,7 +2111,8 @@ pub mod a11y {
                 "month" => R::MonthInput,
                 "week" => R::WeekInput,
                 "datetime-local" => R::DateTimeInput,
-                "file" | "color" | "range" | "hidden" => R::GenericContainer,
+                "range" => R::Slider,
+                "file" | "color" | "hidden" => R::GenericContainer,
                 _ => R::TextInput,
             },
             "textarea" => R::MultilineTextInput,
@@ -2043,6 +2324,30 @@ pub mod a11y {
                     node.set_placeholder(ph);
                 }
                 node.add_action(Action::SetValue);
+            }
+            if matches!(role, Role::Cell | Role::ColumnHeader | Role::RowHeader) {
+                let span = |name: &str| doc.get_attr(n, name).and_then(|v| v.trim().parse::<usize>().ok()).filter(|v| *v > 1);
+                if let Some(v) = span("colspan") {
+                    node.set_column_span(v);
+                }
+                if let Some(v) = span("rowspan") {
+                    node.set_row_span(v);
+                }
+            }
+            if let Some(r) = doc.range_state(n) {
+                node.set_numeric_value(r.value);
+                node.set_min_numeric_value(r.min);
+                node.set_max_numeric_value(r.max.max(r.min));
+                node.set_numeric_value_step(r.arrow_step());
+                node.set_numeric_value_jump(r.page_step());
+                if let Some(t) = doc.get_attr(n, "aria-valuetext") {
+                    node.set_value(t);
+                }
+                if !doc.has_attr(n, "disabled") {
+                    node.add_action(Action::Increment);
+                    node.add_action(Action::Decrement);
+                    node.add_action(Action::SetValue);
+                }
             }
             if tag == "a" {
                 if let Some(href) = doc.get_attr(n, "href") {

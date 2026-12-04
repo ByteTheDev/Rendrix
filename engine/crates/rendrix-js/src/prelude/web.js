@@ -1057,6 +1057,119 @@ function nativeUpdate(op, a, b) {
   });
 }
 
+// ----- notifications, global shortcuts, tray (OS shell services) -------------------------------
+
+let notificationSeq = 1;
+const liveNotifications = new Map();
+const permissionWaiters = [];
+class Notification extends EventTarget {
+  static get permission() { return N('notification_permission'); }
+  // Desktop systems have no prompt: rendrix.json declares the capability. Browsers and iOS ask.
+  static requestPermission(callback) {
+    const p = N('notification_request')
+      ? new Promise(resolve => permissionWaiters.push(resolve))
+      : Promise.resolve(Notification.permission);
+    if (typeof callback === 'function') p.then(callback);
+    return p;
+  }
+  static get maxActions() { return 0; }
+  constructor(title, options = {}) {
+    if (arguments.length === 0) throw new TypeError("Failed to construct 'Notification': 1 argument required");
+    super();
+    const o = options || {};
+    const fields = { title: String(title), body: String(o.body ?? ''), tag: String(o.tag ?? ''), icon: String(o.icon ?? ''), lang: String(o.lang ?? ''), dir: String(o.dir ?? 'auto'), data: o.data === undefined ? null : o.data, silent: !!o.silent };
+    for (const k of Object.keys(fields)) Object.defineProperty(this, k, { value: fields[k], enumerable: true });
+    const id = notificationSeq++;
+    Object.defineProperty(this, '_nid', { value: id });
+    // A new notification with the same tag replaces the old one.
+    if (fields.tag) for (const [other, n] of liveNotifications) if (n.tag === fields.tag) { liveNotifications.delete(other); N('notification_close', other); }
+    try {
+      N('notification_show', id, JSON.stringify(fields.data === null ? fields : { ...fields, data: null }));
+      liveNotifications.set(id, this);
+    } catch (e) {
+      if (Notification.permission !== 'granted') console.warn('Notification: ' + (e && e.message || e));
+      setTimeout(() => this.dispatchEvent(new Event('error')), 0);
+    }
+  }
+  close() {
+    if (!liveNotifications.delete(this._nid)) return;
+    N('notification_close', this._nid);
+    setTimeout(() => this.dispatchEvent(new Event('close')), 0);
+  }
+}
+for (const type of ['show', 'click', 'close', 'error']) {
+  const slot = Symbol('on' + type);
+  Object.defineProperty(Notification.prototype, 'on' + type, {
+    configurable: true,
+    get() { return this[slot] ? this[slot].fn : null; },
+    set(fn) {
+      if (this[slot]) this.removeEventListener(type, this[slot].listener);
+      if (typeof fn !== 'function') { this[slot] = null; return; }
+      const listener = ev => fn.call(this, ev);
+      this[slot] = { fn, listener };
+      this.addEventListener(type, listener);
+    },
+  });
+}
+global.Notification = Notification;
+
+const shortcutHandlers = new Map();
+const globalShortcut = Object.freeze({
+  register: (accelerator, callback) => new Promise((resolve, reject) => {
+    if (typeof callback !== 'function') return reject(new TypeError('globalShortcut.register needs a callback'));
+    try { shortcutHandlers.set(N('shortcut_register', String(accelerator)), { callback, accelerator: String(accelerator) }); resolve(); } catch (e) { reject(e); }
+  }),
+  unregister: accelerator => new Promise((resolve, reject) => {
+    try { shortcutHandlers.delete(N('shortcut_unregister', String(accelerator))); resolve(); } catch (e) { reject(e); }
+  }),
+  unregisterAll: () => { N('shortcut_unregister_all'); shortcutHandlers.clear(); return Promise.resolve(); },
+  isRegistered: accelerator => N('shortcut_is_registered', String(accelerator)),
+});
+
+let currentTray = null;
+// The tray keeps its own copy: checkable items change under it when chosen.
+const copyMenu = menu => Array.isArray(menu) ? menu.map(i => ({ ...i, submenu: copyMenu(i.submenu) })) : undefined;
+const copyTray = options => ({ ...options, menu: copyMenu(options.menu) });
+function setChecked(menu, id, checked) {
+  for (const i of menu || []) { if (i.id === id) i.checked = checked; setChecked(i.submenu, id, checked); }
+}
+class Tray extends EventTarget {
+  constructor(options) { super(); this._options = options; }
+  update(options) {
+    return new Promise((resolve, reject) => {
+      if (currentTray !== this) return reject(new Error('this tray icon has been destroyed'));
+      const next = copyTray({ ...this._options, ...options });
+      try { N('tray_set', JSON.stringify(next)); this._options = next; resolve(); } catch (e) { reject(e); }
+    });
+  }
+  destroy() { if (currentTray === this) { currentTray = null; N('tray_remove'); } }
+}
+const trayApi = Object.freeze({
+  // One tray icon per window: creating another replaces it.
+  create: (options = {}) => new Promise((resolve, reject) => {
+    const copy = copyTray(options);
+    try { N('tray_set', JSON.stringify(copy)); currentTray = new Tray(copy); resolve(currentTray); } catch (e) { reject(e); }
+  }),
+});
+
+function desktopEvent(kind, id, detail) {
+  if (kind === 'notification') {
+    const n = liveNotifications.get(id); if (!n) return;
+    if (detail === 'close' || detail === 'error') liveNotifications.delete(id);
+    n.dispatchEvent(new Event(detail, { cancelable: detail === 'click' }));
+  } else if (kind === 'shortcut') {
+    const h = shortcutHandlers.get(detail); if (h) h.callback(h.accelerator);
+  } else if (kind === 'permission') {
+    for (const resolve of permissionWaiters.splice(0)) resolve(Notification.permission);
+  } else if (currentTray) {
+    if (kind === 'tray-click') { currentTray.dispatchEvent(new Event('click')); return; }
+    // `id` is 0 for a plain item, 1 or 2 for an unchecked or checked one.
+    const chosen = { id: detail };
+    if (id) { chosen.checked = id === 2; setChecked(currentTray._options.menu, detail, chosen.checked); }
+    currentTray.dispatchEvent(new CustomEvent('select', { detail: chosen }));
+  }
+}
+
 // ----- window / navigator / location ----------------------------------------------------------
 
 const mediaLists = new Set();
@@ -1332,12 +1445,13 @@ for (const type of ON_EVENTS) {
 const rendrixApi = { dispatch: rendrixDispatch, timer: runTimer, raf: runRaf, afterTask, fetchDone, viewportChanged, boot, unhandledRejection,
   focus: id => setFocus(id === null ? null : wrap(id)), fireInput: (id, type, data) => fireInputEvents(wrap(id), type, data),
   checkResize, checkIntersections, checkObservers,
+  desktopEvent,
   submitForm: id => { const f = wrap(id).closest('form'); if (f) f.requestSubmit(); } };
 for (const [k, v] of Object.entries(rendrixApi)) Object.defineProperty(global, '__rendrix_' + k, { value: v, configurable: true, enumerable: false, writable: false });
 
 // Public application API (also importable as the `rendrix` module).
 const rendrixPublic = Object.freeze({
-  version: '0.5.1', engine: 'rendrix',
+  version: '0.5.2', engine: 'rendrix',
   quit: () => N('quit'),
   window: Object.freeze({ setTitle: t => { document.title = String(t); }, close: () => N('window_close'), resize: (w, h) => N('window_resize', +w, +h), open: (url, target, features) => openWindow(url, target, features) }),
   clipboard: navigatorObj.clipboard,
@@ -1345,6 +1459,8 @@ const rendrixPublic = Object.freeze({
     showOpenDialog: (opts) => nativeDialog(false, opts),
     showSaveDialog: (opts) => nativeDialog(true, opts),
   }),
+  globalShortcut,
+  tray: trayApi,
   shell: Object.freeze({ openExternal: url => { N('open_external', String(url)); return Promise.resolve(); } }),
   update: Object.freeze({
     check: (feedUrl, currentVersion) => nativeUpdate('update_check', String(feedUrl), String(currentVersion === undefined ? rendrixPublic.version : currentVersion)),
