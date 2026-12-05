@@ -36,6 +36,8 @@ Options (any command that takes [dir] defaults to the current directory):
                                                      armv7-unknown-linux-gnueabihf / linux-armv7,
                                                      riscv64gc-unknown-linux-gnu / linux-riscv64);
                                                      needs --runtime or RENDRIX_HOME
+                                                     Mobile: android-arm64, android-x64, android-armv7 (.apk),
+                                                     ios-arm64 (.app/.ipa), ios-sim-arm64, ios-sim-x64
   --icon FILE                                        square .png or .icns used for the macOS/Linux app icon
   --headless / --screenshot <png> / --script <json>   passed through to the runtime by \`run\`
 `;

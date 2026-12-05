@@ -44,7 +44,9 @@ impl GpuContext {
         // WebGL2 (the fallback where WebGPU is unavailable) cannot honour the desktop defaults.
         #[cfg(target_arch = "wasm32")]
         let required_limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let required_limits = mobile_limits(&adapter);
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
         let required_limits = wgpu::Limits::default();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -70,13 +72,31 @@ impl GpuContext {
     }
 }
 
+/// Phone GPUs routinely miss the desktop default limits; older GLES devices also lack storage
+/// buffers, in which case the renderer takes its compatibility shader.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn mobile_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let have = adapter.limits();
+    let base = if have.max_storage_buffers_per_shader_stage == 0 || adapter.get_info().backend == wgpu::Backend::Gl {
+        wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        wgpu::Limits::downlevel_defaults()
+    };
+    base.using_resolution(have)
+}
+
 /// Native: the platform's primary APIs. Web: WebGPU where the browser has it, otherwise WebGL2.
 pub fn default_backends() -> wgpu::Backends {
     #[cfg(target_arch = "wasm32")]
     {
         wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    // Android: Vulkan, with GLES for older devices and emulators.
+    #[cfg(target_os = "android")]
+    {
+        wgpu::Backends::VULKAN | wgpu::Backends::GL
+    }
+    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     {
         wgpu::Backends::PRIMARY
     }

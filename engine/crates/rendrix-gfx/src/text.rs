@@ -203,7 +203,33 @@ fn scan_font_db() -> fontdb::Database {
     db.set_monospace_family("Noto Sans Mono");
     db.set_sans_serif_family("Open Sans");
     db.set_serif_family("DejaVu Serif");
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    install_mobile_fonts(&mut db);
     db
+}
+
+/// `fontdb` knows no system font directories for Android or iOS, and neither platform has the
+/// desktop generic families. Scan the platform directories (for script coverage) and ship Inter so
+/// the default family always resolves.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn install_mobile_fonts(db: &mut fontdb::Database) {
+    #[cfg(target_os = "android")]
+    let (dirs, serif, mono): (&[&str], &str, &str) = (&["/system/fonts", "/product/fonts"], "Noto Serif", "Droid Sans Mono");
+    #[cfg(target_os = "ios")]
+    let (dirs, serif, mono): (&[&str], &str, &str) = (&["/System/Library/Fonts"], "Times New Roman", "Menlo");
+    for dir in dirs {
+        db.load_fonts_dir(dir);
+    }
+    db.load_font_data(include_bytes!("../fonts/Inter_400Regular.ttf").to_vec());
+    db.load_font_data(include_bytes!("../fonts/Inter_700Bold.ttf").to_vec());
+    let has = |db: &fontdb::Database, name: &str| db.faces().any(|f| f.families.iter().any(|(n, _)| n == name));
+    let serif = if has(db, serif) { serif } else { "Inter" };
+    let mono = if has(db, mono) { mono } else { "Inter" };
+    db.set_sans_serif_family("Inter");
+    db.set_serif_family(serif);
+    db.set_monospace_family(mono);
+    db.set_cursive_family("Inter");
+    db.set_fantasy_family("Inter");
 }
 
 /// Cache hit or full scan, in either case producing the same database `FontSystem::new()`
@@ -1062,7 +1088,8 @@ fn save_font_db_cache(locale: &str, db: &fontdb::Database) {
 /// corruption, font change (size/mtime) or key mismatch: the caller falls back
 /// to a full system scan.
 fn load_font_db_cache(locale: &str) -> Option<fontdb::Database> {
-    if std::env::var_os("RENDRIX_NO_FONT_CACHE").is_some() {
+    // Mobile builds mix embedded faces with system ones, which the path-based cache cannot express.
+    if cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("RENDRIX_NO_FONT_CACHE").is_some() {
         return None;
     }
     let data = std::fs::read(font_cache_path()).ok()?;
