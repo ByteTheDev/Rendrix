@@ -1,14 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.3 — Desktop services, mobile support, range input, table spans and container units
 
+### Added
 - **Android and iOS (experimental):** the runtime now builds for both; `rendrix package --target
   android-arm64|android-x64|android-armv7` produces a signed APK and `--target
   ios-arm64|ios-sim-arm64|ios-sim-x64` an `.app` (plus `.ipa` for devices). See `docs/MOBILE.md`.
-
-## 0.5.2 — Desktop services, range input, table spans and container units
-
-### Added
 - `Notification` (web-standard constructor, `permission`, `requestPermission`, `title`/`body`/`icon`/`tag`/
   `silent`, `show`/`click`/`close`/`error` events), gated by `permissions.notifications`.
 - `rendrix.globalShortcut` and `rendrix.tray` (desktop only), gated by `permissions.shortcuts` and
@@ -31,7 +28,11 @@
 ### Changed
 - Table columns are no longer equal by default; they follow their content.
 - `@container` conditions and container units take effect in the same frame as the layout that changes them.
-- Engine/CLI/types packages now report version `0.5.2`.
+- Engine/CLI/types packages now report version `0.5.3`.
+
+## 0.5.2 — npm scope move
+
+- The CLI is published as `@renasine-studios/rendrix` (moved from `@bytethedeveloper/rendrix`).
 
 ## 0.5.1 — Startup, animation layout and architecture targets
 

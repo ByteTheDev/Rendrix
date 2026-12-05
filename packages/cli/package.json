@@ -1,6 +1,6 @@
 {
   "name": "@renasine-studios/rendrix",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "The Rendrix command line: build and run TypeScript applications on Rendrix's own rendering engine",
   "type": "module",
   "license": "MIT",
