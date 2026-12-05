@@ -114,7 +114,7 @@ claim.
 | `packages/react-adapter/` | Experimental `react-reconciler` adapter; its real-runtime integration test is not green |
 | `examples/app-counter/` | The milestone application and its scripted end-to-end test |
 | `examples/app-3d/` | 3D scene example |
-| `website/` | Marketing site and in-page documentation tabs (synced from `docs/`) |
+| `website/` | Marketing site, in-page documentation tabs (synced from `docs/`) and the full documentation page (`documentation.html`, built from `packages/cli/docs/` by `node website/build-docs.mjs`) |
 | `video/` | Optional Remotion project that renders launch videos from the Render/frame-sequence pipeline (not part of the engine) |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [mobile](docs/MOBILE.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
 

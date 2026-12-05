@@ -1,0 +1,32 @@
+# Rendrix
+
+> A rendering engine and application runtime: TypeScript, DOM and CSS drawn natively on the GPU, without a browser engine. Status: early.
+
+Everything in one response: [documentation.html](documentation.html). Machine-readable index: [reference/index.json](reference/index.json). Install and MCP server: [reference/install.md](reference/install.md).
+
+## Start
+
+- [Overview](reference/overview.md): What Rendrix is, the system in one picture, and rules that surprise people.
+- [Install](reference/install.md): One-command install, the MCP server, and reading everything with curl.
+- [Quickstart](reference/quickstart.md): Build the runtime, create an app, ship it.
+- [Project format](reference/project.md): Project layout, rendrix.json, tsconfig and assets.
+
+## How it works
+
+- [Build pipeline](reference/pipeline.md): TypeScript to bundle to executable, and hot reload.
+- [Frame loop and input](reference/frame-loop.md): Input, events, one frame, and runtime limits.
+- [Engine internals](reference/engine.md): Crates, DOM, CSS, layout, text and the GPU renderer.
+- [JavaScript runtime and JSX](reference/javascript.md): QuickJS, the JSX runtime and which Web APIs exist.
+
+## Reference
+
+- [Native API: the rendrix module](reference/native-api.md): The rendrix module: window, files, dialogs, tray, updates, 3D.
+- [CLI reference](reference/cli.md): Commands, flags, targets, exit codes and environment variables.
+- [Headless testing and screenshots](reference/headless.md): Screenshots, scripted tests and the inspector.
+- [Compatibility matrix](reference/compatibility.md): Exactly what is supported, partial and missing.
+- [Safety and permissions](reference/safety.md): Permissions and what is not enforced.
+- [Android and iOS](reference/mobile.md): Experimental Android and iOS.
+
+## Agents
+
+- [Working with agents](reference/agents.md): MCP server, CLI and HTTP access for AI agents.
