@@ -198,6 +198,10 @@ pub fn apply_module_update(
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
+            // The scratch session runs on the headless backend, so granting these shows nothing.
+            notifications: perms.notifications,
+            shortcuts: perms.shortcuts,
+            tray: perms.tray,
         },
     };
     // Constructing the scratch session runs the updated entries against a copy of the live
@@ -224,6 +228,9 @@ pub fn apply_module_update(
     .map_err(|e| format!("hot reload: runtime reset failed: {e}"))?;
     fresh.host.borrow_mut().echo_console = echo;
     std::mem::swap(&mut session.js, &mut fresh);
+    // The OS shell backend moves to the new runtime; old shortcuts and the tray are withdrawn.
+    let desktop = fresh.host.borrow_mut().release_desktop_backend();
+    session.js.host.borrow_mut().adopt_desktop_backend(desktop);
     match run_entries(session, &changed) {
         Ok(ran) => {
             drop(fresh);
@@ -233,7 +240,9 @@ pub fn apply_module_update(
         Err(e) => {
             // Restore the previous runtime: script state is last-good. DOM mutations the failed
             // entries made before throwing may persist (documented limitation).
+            let desktop = session.js.host.borrow_mut().release_desktop_backend();
             std::mem::swap(&mut session.js, &mut fresh);
+            session.js.host.borrow_mut().adopt_desktop_backend(desktop);
             drop(fresh);
             Err(format!(
                 "hot reload commit failed (previous scripts restored): {e}"

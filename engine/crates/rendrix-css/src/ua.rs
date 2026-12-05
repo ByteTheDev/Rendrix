@@ -1,5 +1,12 @@
 //! The user-agent stylesheet: default presentation for HTML elements.
 
+/// Appended on Android/iOS, where the surface extends under status bars, notches and home
+/// indicators: keep documents clear of them by default. `html { padding: 0 }` opts into
+/// edge-to-edge, after which `env(safe-area-inset-*)` is the author's to apply.
+pub const MOBILE_USER_AGENT_CSS: &str = r#"
+html { box-sizing: border-box; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+"#;
+
 pub const USER_AGENT_CSS: &str = r#"
 html, body, div, section, article, aside, header, footer, main, nav, p, h1, h2, h3, h4, h5, h6,
 ul, ol, dl, dt, dd, li, form, fieldset, legend, figure, figcaption, blockquote, pre, hr, address,
@@ -54,7 +61,10 @@ select { width: auto; min-width: 6em; padding-right: 1.4em; }
 input[type="button"], input[type="submit"], input[type="reset"] { width: auto; }
 input[type="checkbox"], input[type="radio"] { min-height: 0; }
 input[type="radio"] { border-radius: 50%; }
+input[type="range"], input[type="range"]:disabled { width: auto; height: auto; inline-size: 129px; block-size: 16px; min-height: 0; padding: 0; margin: 2px; border: 0; background-color: transparent; cursor: default; }
 ul, ol, menu { list-style: disc; }
 label { cursor: default; }
+[dir="rtl" i] { direction: rtl; }
+[dir="ltr" i] { direction: ltr; }
 [hidden] { display: none; }
 "#;

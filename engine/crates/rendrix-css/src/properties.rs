@@ -16,7 +16,23 @@ pub struct StyleContext {
     pub keyboard_h: f32,
     /// Sizes of query containers from the last layout, keyed by element id. Populated by
     /// `rendrix-core` before restyle; empty in isolated CSS tests.
-    pub container_sizes: std::sync::Arc<std::collections::HashMap<u64, (String, f32, f32)>>,
+    pub container_sizes: std::sync::Arc<std::collections::HashMap<u64, ContainerInfo>>,
+    /// Basis for container units of the element being computed, as (width, height). `None`
+    /// means "no container", so the units fall back to the viewport.
+    pub container_basis: (Option<f32>, Option<f32>),
+}
+
+/// The query container an element sits in (or is), as measured by the last layout.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContainerInfo {
+    /// Nearest container, as matched by `@container`.
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+    /// Content width of the nearest container.
+    pub unit_width: Option<f32>,
+    /// Content height of the nearest `container-type: size` container.
+    pub unit_height: Option<f32>,
 }
 
 impl Default for StyleContext {
@@ -28,6 +44,7 @@ impl Default for StyleContext {
             safe_area: [0.0; 4],
             keyboard_h: 0.0,
             container_sizes: std::sync::Arc::new(std::collections::HashMap::new()),
+            container_basis: (None, None),
         }
     }
 }
@@ -35,6 +52,11 @@ impl Default for StyleContext {
 /// Properties whose values are resolved first because other lengths (`em`) depend on them.
 pub fn is_font_size_property(name: &str) -> bool {
     matches!(name, "font-size" | "font")
+}
+
+/// Properties the cascade applies before all others: later values are computed against them.
+pub fn is_early_property(name: &str) -> bool {
+    is_font_size_property(name) || matches!(name, "color" | "writing-mode" | "direction")
 }
 
 pub fn is_inherited_property(name: &str) -> bool {
@@ -49,6 +71,8 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "letter-spacing"
             | "word-spacing"
             | "text-align"
+            | "writing-mode"
+            | "direction"
             | "text-transform"
             | "white-space"
             | "text-shadow"
@@ -80,8 +104,11 @@ pub fn apply_declaration(style: &mut ComputedStyle, parent: &ComputedStyle, name
     }
     // Lengths on font-size resolve against the parent's font size; everything else against our own.
     let own_fs = style.font_size;
-    let lcx_own = LengthContext::new(own_fs, sc.root_font_size, sc.viewport_w, sc.viewport_h);
-    let lcx_parent = LengthContext::new(parent.font_size, sc.root_font_size, sc.viewport_w, sc.viewport_h);
+    let mut lcx_own = LengthContext::new(own_fs, sc.root_font_size, sc.viewport_w, sc.viewport_h);
+    lcx_own.container_w = sc.container_basis.0.unwrap_or(sc.viewport_w);
+    lcx_own.container_h = sc.container_basis.1.unwrap_or(sc.viewport_h);
+    lcx_own.vertical = style.writing_mode.is_vertical();
+    let lcx_parent = LengthContext { font_size: parent.font_size, ..lcx_own };
     apply_inner(style, parent, name, value, &lcx_own, &lcx_parent).is_some()
 }
 
@@ -174,6 +201,24 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "letter-spacing" => cp!(letter_spacing),
         "word-spacing" => cp!(word_spacing),
         "text-align" => cp!(text_align),
+        "writing-mode" => cp!(writing_mode),
+        "direction" => cp!(direction),
+        "inline-size" => {
+            if dst.writing_mode.is_vertical() {
+                dst.height = src.height;
+            } else {
+                dst.width = src.width;
+            }
+            true
+        }
+        "block-size" => {
+            if dst.writing_mode.is_vertical() {
+                dst.width = src.width;
+            } else {
+                dst.height = src.height;
+            }
+            true
+        }
         "text-decoration" | "text-decoration-line" => cp!(text_decoration),
         "text-transform" => cp!(text_transform),
         "white-space" => cp!(white_space),
@@ -751,6 +796,25 @@ fn apply_inner(
         "letter-spacing" => st.letter_spacing = if v.eq_ignore_ascii_case("normal") { 0.0 } else { parse_px(v, cx)? },
         "word-spacing" => st.word_spacing = if v.eq_ignore_ascii_case("normal") { 0.0 } else { parse_px(v, cx)? },
         "text-align" => st.text_align = TextAlign::parse(v)?,
+        "writing-mode" => {
+            st.writing_mode = match v.to_ascii_lowercase().as_str() {
+                "horizontal-tb" => WritingMode::HorizontalTb,
+                "vertical-rl" | "sideways-rl" => WritingMode::VerticalRl,
+                "vertical-lr" | "sideways-lr" => WritingMode::VerticalLr,
+                _ => return None,
+            }
+        }
+        "direction" => {
+            st.direction = match v.to_ascii_lowercase().as_str() {
+                "ltr" => Direction::Ltr,
+                "rtl" => Direction::Rtl,
+                _ => return None,
+            }
+        }
+        "inline-size" | "block-size" => {
+            let physical = if (name == "inline-size") != st.writing_mode.is_vertical() { "width" } else { "height" };
+            return apply_inner(st, parent, physical, v, cx, pcx);
+        }
         "text-decoration" | "text-decoration-line" => {
             let mut d = TextDecoration::default();
             for t in split_ws(v) {

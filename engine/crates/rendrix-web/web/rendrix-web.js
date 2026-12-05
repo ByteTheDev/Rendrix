@@ -212,6 +212,43 @@ export async function mount(target, bundle, options = {}) {
   on(window, 'gamepadconnected', () => { if (!padLoop) padLoop = requestAnimationFrame(pollPads); });
   if (navigator.getGamepads && [...navigator.getGamepads()].some(Boolean)) padLoop = requestAnimationFrame(pollPads);
 
+  // ---- notifications (the page owns the browser's Notification API) --------------------------
+  const notes = new Map();
+  const permission = () => (typeof Notification === 'function' ? Notification.permission : 'denied');
+  const iconUrls = new Map();
+  const forget = (id) => {
+    notes.delete(id);
+    const url = iconUrls.get(id);
+    if (url) { iconUrls.delete(id); URL.revokeObjectURL(url); }
+  };
+  const notify = (c) => {
+    if (c.op === 'request') {
+      const done = () => send({ t: 'permission', v: permission() });
+      if (typeof Notification !== 'function') done();
+      else Promise.resolve(Notification.requestPermission()).then(done, done);
+    } else if (c.op === 'close') {
+      const n = notes.get(c.id);
+      if (n) { forget(c.id); n.close(); }
+    } else {
+      const report = (k) => send({ t: 'notification', id: c.id, k });
+      try {
+        let icon;
+        if (c.icon) { icon = URL.createObjectURL(new Blob([new Uint8Array(c.icon)])); iconUrls.set(c.id, icon); }
+        const n = new Notification(c.title, { body: c.body, tag: c.tag || undefined, silent: c.silent, icon });
+        notes.set(c.id, n);
+        n.onshow = () => report('show');
+        n.onclick = () => { window.focus(); report('click'); };
+        n.onclose = () => { forget(c.id); report('close'); };
+        n.onerror = () => { forget(c.id); report('error'); };
+      } catch (_) {
+        // Some mobile browsers only allow notifications from a service worker.
+        forget(c.id);
+        report('error');
+      }
+    }
+  };
+  cleanup.push(() => { for (const [id, n] of [...notes]) { forget(id); n.close(); } });
+
   // ---- messages from the engine ----------------------------------------------------------------
   const evalWaiters = new Map();
   let evalSeq = 0;
@@ -235,6 +272,7 @@ export async function mount(target, bundle, options = {}) {
         if (m.caret) { input.style.left = Math.max(0, m.caret[0]) + 'px'; input.style.top = Math.max(0, m.caret[1]) + 'px'; }
         if (m.textInput !== undefined) { wantsText = m.textInput; applyTextInput(); }
         if (m.clipboard != null && navigator.clipboard) navigator.clipboard.writeText(m.clipboard).catch(() => {});
+        if (m.notifications) for (const c of m.notifications) notify(c);
         if (m.external) for (const url of m.external) window.open(url, '_blank', 'noopener,noreferrer');
         if (m.quit) { events.dispatchEvent(new Event('quit')); }
         if (m.painted) {
@@ -291,6 +329,6 @@ export async function mount(target, bundle, options = {}) {
 
   const s = sizeNow();
   const offscreen = canvas.transferControlToOffscreen();
-  send({ t: 'init', canvas: offscreen, bundle: json, w: s.w, h: s.h, dpr: s.dpr }, [offscreen]);
+  send({ t: 'init', canvas: offscreen, bundle: json, w: s.w, h: s.h, dpr: s.dpr, permission: permission() }, [offscreen]);
   return result;
 }

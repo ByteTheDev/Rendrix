@@ -1,9 +1,9 @@
-// `rendrix` commands for application projects: init, check, build, run, dev, package, doctor, render.
+// `rendrix` commands for application projects: init, check, build, run, dev, package, clean, doctor, render.
 
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, watch, statSync } from 'node:fs';
+import { existsSync, readdirSync, watch, statSync } from 'node:fs';
 import { readFile, writeFile, mkdir, mkdtemp, readdir, copyFile, rm, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { buildApp, writeBundle, bundleStats, typeCheck, loadProject, BuildError, BUNDLE_FORMAT } from './build.mjs';
@@ -12,6 +12,7 @@ import { packExecutable, MAGIC, writeMacApp, zipDirectory, writeLinuxRoot, tarDi
 import { resolveIcon, icnsFromIcon, pngFromIcon } from './icon.mjs';
 import { writeManifest, resolveSignCommand, signArtifact, notarizeArtifact, findSigntool, findCodesign } from '../signing.mjs';
 import { buildNsis } from '../installer/nsis.mjs';
+import { mobileConfig, writeApk, writeIosApp, signIosApp, writeIpa, androidSdkRoot } from './mobile.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cliRoot = path.resolve(here, '..', '..');
@@ -32,6 +33,7 @@ const fail = s => console.error(color(31, '✗'), s);
  * an explicit RENDRIX_RUNTIME / --runtime path or a RENDRIX_HOME distribution is considered.
  */
 export function findRuntime(target = currentTarget()) {
+  if (target.platform === 'android' || target.platform === 'ios') return findMobileRuntime(target);
   const binary = 'rendrix-runtime' + target.exe;
   const cross = isCrossTarget(target);
   const candidates = [
@@ -43,9 +45,25 @@ export function findRuntime(target = currentTarget()) {
   return candidates.find(p => existsSync(p)) || null;
 }
 
+/**
+ * Mobile runtimes are never the host's, so RENDRIX_RUNTIME (the desktop override) is ignored;
+ * a local `engine/target/<triple>/release` build is unambiguous and may be used.
+ */
+function findMobileRuntime(target) {
+  const binary = target.platform === 'android' ? 'librendrix_runtime.so' : 'rendrix-runtime';
+  const candidates = [
+    process.env.RENDRIX_HOME && path.join(process.env.RENDRIX_HOME, 'runtime', target.key, binary),
+    path.join(repoRoot, 'engine', 'target', target.triple, 'release', binary),
+  ].filter(Boolean);
+  return candidates.find(p => existsSync(p)) || null;
+}
+
 function needRuntime(target) {
   const rt = findRuntime(target);
   if (!rt) {
+    if (target.platform === 'android' || target.platform === 'ios') {
+      throw new BuildError(`No runtime for ${target.key} was found. Build it with \`node scripts/build-mobile-runtime.mjs ${target.key}\` (in the Rendrix repository), set RENDRIX_HOME, or pass --runtime.`);
+    }
     const hint = target && isCrossTarget(target)
       ? `No runtime for ${target.key} was found. Set RENDRIX_HOME to a distribution containing runtime/${target.key}/, or pass --runtime /path/to/rendrix-runtime${target.exe}. Local engine/target builds are host-only.`
       : 'The Rendrix runtime is not built. Run `cargo build --release -p rendrix-runtime --manifest-path engine/Cargo.toml`, or set RENDRIX_RUNTIME to a rendrix-runtime executable. `rendrix doctor` shows what was searched.';
@@ -87,6 +105,10 @@ export async function pack(dir, opts = {}) {
   const version = await appVersion(project.dir, opts);
   const icon = await resolveIcon(project.dir, opts.icon);
   const dist = path.join(project.dir, 'dist');
+
+  if (target.platform === 'android' || target.platform === 'ios') {
+    return packMobile({ target, project, bundle, runtime: rt, version, icon, dist }, opts);
+  }
 
   if (target.platform === 'darwin') {
     // A complete .app bundle with Resources, icon and metadata, zipped for distribution and
@@ -146,6 +168,37 @@ export async function pack(dir, opts = {}) {
     artifacts.push(installer);
   }
   return finishPack({ project, version, artifacts, signFiles: [out, installer].filter(Boolean), out, installer }, opts);
+}
+
+async function packMobile({ target, project, bundle, runtime, version, icon, dist }, opts) {
+  if (opts.installer && opts.installer !== 'none') throw new BuildError(`installer '${opts.installer}' does not apply to ${target.key}`);
+  if (opts.sign) throw new BuildError(`--sign does not apply to ${target.key}: set RENDRIX_ANDROID_KEYSTORE (Android) or RENDRIX_IOS_IDENTITY and RENDRIX_IOS_PROFILE (iOS)`);
+  const config = await mobileConfig(project);
+  const png = pngFromIcon(icon, warn);
+  const base = `${project.name}-${version}-${target.key}`;
+
+  if (target.platform === 'android') {
+    const out = path.resolve(opts.out || path.join(dist, `${base}.apk`));
+    if (!out.endsWith('.apk')) throw new BuildError(`--out for Android must name an .apk (got '${out}')`);
+    const { debugSigned } = await writeApk({ out, project, version, runtime, bundle, target, png, config });
+    ok(`packaged ${path.relative(process.cwd(), out)} (${(statSync(out).size / 1048576).toFixed(1)} MB, ${target.abi})`);
+    if (debugSigned) warn('signed with a debug key: set RENDRIX_ANDROID_KEYSTORE and RENDRIX_ANDROID_KEYSTORE_PASSWORD for releases');
+    info(`install with: adb install -r "${out}"`);
+    return finishPack({ project, version, out, artifacts: [out], signFiles: [] }, opts);
+  }
+
+  const appDir = path.resolve(opts.out || path.join(dist, target.key, `${project.name}.app`));
+  if (!appDir.endsWith('.app')) throw new BuildError(`--out for iOS must name a .app bundle (got '${appDir}')`);
+  await writeIosApp({ appDir, project, version, runtime, bundle, target, png, config });
+  const signed = await signIosApp(appDir, target);
+  ok(`packaged ${path.relative(process.cwd(), appDir)} (${target.key}, ${signed === 'adhoc' ? 'ad-hoc signed' : signed === 'identity' ? 'signed' : 'unsigned'})`);
+  if (target.simulator) {
+    info(`install with: xcrun simctl install booted "${appDir}" && xcrun simctl launch booted ${config.id}`);
+    return finishPack({ project, version, out: appDir, artifacts: [], signFiles: [] }, opts);
+  }
+  const ipa = await writeIpa(appDir, path.join(path.dirname(appDir), `${base}.ipa`));
+  if (signed === 'unsigned') warn('unsigned: devices will refuse it until RENDRIX_IOS_IDENTITY and RENDRIX_IOS_PROFILE are set (on macOS)');
+  return finishPack({ project, version, out: appDir, artifacts: [ipa], signFiles: [] }, opts);
 }
 
 async function appVersion(projectDir, opts) {
@@ -283,11 +336,17 @@ export async function writeHotUpdate(dir, bundle) {
 
 // ----- init -----------------------------------------------------------------------------------
 
+export function templateNames() {
+  return readdirSync(path.join(cliRoot, 'templates'), { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+}
+
 export async function init(target, opts = {}) {
   const dir = path.resolve(target);
-  const name = (opts.name || path.basename(dir)).replace(/[^A-Za-z0-9_-]/g, '-').replace(/^[^A-Za-z]+/, 'app-') || 'app';
-  const template = path.join(cliRoot, 'templates', opts.template || 'app');
-  if (!existsSync(template)) throw new BuildError(`unknown template '${opts.template || 'app'}'`);
+  const name = (opts.name || path.basename(dir)).replace(/[^A-Za-z0-9_-]/g, '-').replace(/^(?=[^A-Za-z])/, 'app-') || 'app';
+  const chosen = opts.template || 'app';
+  const available = templateNames();
+  if (!available.includes(chosen)) throw new BuildError(`unknown template '${chosen}' (available: ${available.join(', ')})`);
+  const template = path.join(cliRoot, 'templates', chosen);
   if (existsSync(dir) && (await readdir(dir)).length) throw new BuildError(`${dir} already exists and is not empty`);
   const typesDir = path.join(repoRoot, 'packages', 'types');
   const typesRel = existsSync(path.join(typesDir, 'index.d.ts')) ? path.relative(dir, typesDir).split(path.sep).join('/') : null;
@@ -304,8 +363,26 @@ export async function init(target, opts = {}) {
     }
   }
   await copyDir(template, dir);
-  ok(`created ${path.relative(process.cwd(), dir) || '.'} from the '${opts.template || 'app'}' template`);
+  ok(`created ${path.relative(process.cwd(), dir) || '.'} from the '${chosen}' template`);
   console.log(`\n  cd ${path.relative(process.cwd(), dir) || '.'}\n  rendrix dev      # build, run and rebuild on change\n  rendrix package  # produce a standalone executable\n`);
+}
+
+// ----- clean ----------------------------------------------------------------------------------
+
+/** Remove what `build`, `package` and `dev` generate: `dist/` and `.rendrix/` inside a project. */
+export async function clean(dir) {
+  dir = path.resolve(dir);
+  // Only inside a project, so a mistyped path never deletes somebody else's `dist`.
+  if (!existsSync(path.join(dir, 'rendrix.json'))) throw new BuildError(`${dir} has no rendrix.json; \`rendrix clean\` only runs inside a Rendrix project`);
+  const removed = [];
+  for (const name of ['dist', '.rendrix']) {
+    const target = path.join(dir, name);
+    if (!existsSync(target)) continue;
+    await rm(target, { recursive: true, force: true });
+    removed.push(name);
+  }
+  ok(removed.length ? `removed ${removed.join(', ')}` : 'nothing to clean');
+  return removed;
 }
 
 // ----- doctor ---------------------------------------------------------------------------------
@@ -325,6 +402,8 @@ export async function doctor(dir) {
     if (r.status === 0) for (const line of r.stdout.trim().split('\n')) row(!/no suitable|error|failed/i.test(line), line.split(':')[0].trim(), line.split(':').slice(1).join(':').trim());
     else row(false, 'runtime self-check', (r.stderr || r.stdout || 'failed to start').trim());
   }
+  const sdk = androidSdkRoot();
+  console.log(color(90, `· Android SDK  ${sdk || 'not found (only needed for --target android-*)'}`));
   // S1: report the signing/installer toolchain so `package --sign --installer nsis` failures
   // are diagnosed here instead of at release time.
   if (process.platform === 'win32') {

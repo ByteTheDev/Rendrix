@@ -130,6 +130,8 @@ struct InputState {
     last_click: Option<ClickState>,
     /// Text-control drag selection: (control, anchor byte offset).
     drag: Option<(NodeId, usize)>,
+    /// Range input being dragged: (control, value when the drag started).
+    range_drag: Option<(NodeId, String)>,
     /// A text control with edits not yet announced with a `change` event.
     edit_dirty: Option<NodeId>,
     space_down_on: Option<NodeId>,
@@ -166,6 +168,10 @@ struct TouchPoint {
     long_press_fired: bool,
     /// Pan allowed by `touch-action` at the touch target: bit 1 = x, 2 = y.
     pan_mask: u8,
+    /// Value at touch start when the target is a range input.
+    range_start: Option<String>,
+    /// The finger is dragging the range thumb (it can no longer pan).
+    sliding: bool,
 }
 
 struct Fling {
@@ -208,6 +214,18 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(bundle: &AppBundle, clipboard: Box<dyn Clipboard>, viewport: (f32, f32, f32)) -> Result<Session, String> {
         Self::new_with_engine(bundle, clipboard, viewport, |host| Ok(Box::new(rendrix_js::quickjs::QuickJsEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>))
+    }
+
+    /// Like [`Session::new`] with an OS shell backend (notifications, shortcuts, tray) installed
+    /// before any application script runs. Without one, the session stays headless.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_native(bundle: &AppBundle, clipboard: Box<dyn Clipboard>, viewport: (f32, f32, f32), desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>>) -> Result<Session, String> {
+        Self::new_with_engine(bundle, clipboard, viewport, move |host| {
+            if let Some(d) = desktop {
+                host.borrow_mut().set_desktop_backend(d);
+            }
+            Ok(Box::new(rendrix_js::quickjs::QuickJsEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
+        })
     }
 
     /// Like [`Session::new`] on a caller-supplied JavaScript engine (the web driver passes the
@@ -366,12 +384,57 @@ impl Session {
             }
             self.dispatch("mousemove", Some(t), json!({}));
         }
+        if let Some(id) = self.input.range_drag.as_ref().map(|d| d.0) {
+            self.slide_range(id, x, y);
+        }
         if let Some((c, anchor)) = self.input.drag {
             let off = self.engine.borrow().text_offset_at(c, x, y);
             if let Some(off) = off {
                 self.engine.borrow_mut().doc.set_selection(c, anchor, off);
                 self.engine.borrow_mut().reset_caret();
             }
+        }
+    }
+
+    /// Move a range input to the pointer position, announcing `input` if the value changed.
+    fn slide_range(&mut self, id: NodeId, x: f32, y: f32) {
+        let v = self.engine.borrow().range_value_at(id, x, y);
+        if let Some(v) = v {
+            self.input_range(id, v);
+        }
+    }
+
+    fn input_range(&mut self, id: NodeId, v: f64) -> bool {
+        let changed = self.engine.borrow_mut().doc.set_range_value(id, v);
+        if changed {
+            self.js.fire_input(id, "insertReplacementText", None);
+        }
+        changed
+    }
+
+    /// Fire `change` if a finished range interaction left a different value.
+    fn commit_range(&mut self, id: NodeId, start: &str) {
+        if self.engine.borrow().doc.value(id) != start {
+            self.js.fire_change(id);
+        }
+    }
+
+    /// A discrete user adjustment of a range input (keyboard or assistive technology):
+    /// `input` and `change` fire together. No-op on disabled controls.
+    pub fn adjust_range(&mut self, id: NodeId, v: f64) {
+        if self.engine.borrow().doc.has_attr(id, "disabled") {
+            return;
+        }
+        if self.input_range(id, v) {
+            self.js.fire_change(id);
+        }
+    }
+
+    /// Assistive-technology increment (`steps > 0`) or decrement of a range input.
+    pub fn nudge_range(&mut self, id: NodeId, steps: f64) {
+        let state = self.engine.borrow().doc.range_state(id);
+        if let Some(r) = state {
+            self.adjust_range(id, r.value + steps * r.arrow_step());
         }
     }
 
@@ -442,6 +505,11 @@ impl Session {
         let f = self.focus_target(t);
         self.move_focus(f);
         if let Some(f) = f {
+            if f == t && self.engine.borrow().doc.is_range_input(f) {
+                let start = self.engine.borrow().doc.value(f);
+                self.input.range_drag = Some((f, start));
+                self.slide_range(f, x, y);
+            }
             let is_text = self.engine.borrow().doc.is_text_control(f);
             if is_text {
                 let off = self.engine.borrow().text_offset_at(f, x, y).unwrap_or(0);
@@ -480,6 +548,9 @@ impl Session {
             self.dispatch("mouseup", Some(t), json!({ "button": button }));
         }
         if button == 0 {
+            if let Some((id, start)) = self.input.range_drag.take() {
+                self.commit_range(id, &start);
+            }
             self.engine.borrow_mut().doc.set_active_chain(None);
             let pressed = self.input.pressed.take();
             if let (Some(p), Some(t)) = (pressed, target) {
@@ -576,8 +647,16 @@ impl Session {
             self.set_hover(target);
         }
         let now = Instant::now();
-        let pan_mask = self.pan_mask_at(target);
-        self.input.touches.push(TouchPoint { id, start: (x, y), pos: (x, y), target, t0: now, last_t: now, vel: (0.0, 0.0), panning: false, pointer_cancelled: false, prevented: false, long_press_fired: false, pan_mask });
+        let mut pan_mask = self.pan_mask_at(target);
+        let range_start = target.and_then(|t| {
+            let e = self.engine.borrow();
+            (e.doc.is_range_input(t) && !e.doc.has_attr(t, "disabled")).then(|| e.doc.value(t))
+        });
+        if let (Some(_), Some(t)) = (&range_start, target) {
+            // Movement along the track drags the thumb; the other axis may still pan.
+            pan_mask &= if self.engine.borrow().range_orientation(t).0 { 1 } else { 2 };
+        }
+        self.input.touches.push(TouchPoint { id, start: (x, y), pos: (x, y), target, t0: now, last_t: now, vel: (0.0, 0.0), panning: false, pointer_cancelled: false, prevented: false, long_press_fired: false, pan_mask, range_start, sliding: false });
         self.input.buttons |= 1;
         if let Some(t) = target {
             if primary {
@@ -623,6 +702,22 @@ impl Session {
             }
             if !self.dispatch_touch("touchmove", Some(t), &[id], None) {
                 self.input.touches[i].prevented = true;
+            }
+        }
+        let slide = {
+            let tp = &mut self.input.touches[i];
+            let (dx, dy) = ((x - tp.start.0).abs(), (y - tp.start.1).abs());
+            let vertical = target.is_some_and(|t| self.engine.borrow().range_orientation(t).0);
+            let (along, across) = if vertical { (dy, dx) } else { (dx, dy) };
+            if tp.range_start.is_some() && !tp.panning && !tp.prevented && along > 4.0 && along > across {
+                tp.sliding = true;
+                tp.pan_mask = 0;
+            }
+            tp.sliding
+        };
+        if slide {
+            if let Some(t) = target {
+                self.slide_range(t, x, y);
             }
         }
         let (prevented, start, pan_mask) = {
@@ -681,6 +776,9 @@ impl Session {
             Some(t) => self.dispatch_touch(if cancelled { "touchcancel" } else { "touchend" }, Some(t), &[], Some(&tp)),
             None => true,
         };
+        if let (true, Some(t), Some(start)) = (tp.sliding, tp.target, tp.range_start.as_deref()) {
+            self.commit_range(t, start);
+        }
         let last = self.input.touches.is_empty();
         let moved = ((x - tp.start.0).powi(2) + (y - tp.start.1).powi(2)).sqrt() > TOUCH_SLOP;
         if last {
@@ -846,6 +944,17 @@ impl Session {
         self.default_key_action(&k, target);
     }
 
+    /// The platform's "back" gesture (Android Back). Pages see a cancelable `keydown`/`keyup` with
+    /// `key: "GoBack"`; returns true when nothing cancelled it and the shell should leave the app.
+    pub fn back_requested(&mut self) -> bool {
+        let k = KeyInput { key: "GoBack".into(), code: "BrowserBack".into(), text: None, repeat: false, mods: self.input.mods };
+        let target = self.key_target();
+        let init = self.key_init(&k);
+        let allowed = self.js.dispatch("keydown", target, &init);
+        self.js.dispatch("keyup", target, &init);
+        allowed
+    }
+
     pub fn key_up(&mut self, k: KeyInput) {
         self.input.mods = k.mods;
         let target = self.key_target();
@@ -974,6 +1083,36 @@ impl Session {
                     self.js.fire_change(t);
                 }
                 if k.key == "ArrowDown" || k.key == "ArrowUp" || k.key == "Home" || k.key == "End" {
+                    return;
+                }
+            }
+        }
+        if !m.ctrl && !m.alt && !m.meta {
+            let state = self.engine.borrow().doc.range_state(t);
+            if let Some(r) = state {
+                // Arrows move the thumb the way they point along the track; across it, up and
+                // right increase.
+                let (vertical, reversed) = self.engine.borrow().range_orientation(t);
+                let (right_up, down_increases) = match (vertical, reversed) {
+                    (false, false) => (true, false),
+                    (false, true) => (false, false),
+                    (true, false) => (true, true),
+                    (true, true) => (true, false),
+                };
+                let step = |forward: bool| Some(r.value + if forward { r.arrow_step() } else { -r.arrow_step() });
+                let next = match k.key.as_str() {
+                    "ArrowRight" => step(right_up),
+                    "ArrowLeft" => step(!right_up),
+                    "ArrowDown" => step(down_increases),
+                    "ArrowUp" => step(!down_increases),
+                    "PageUp" => Some(r.value + r.page_step()),
+                    "PageDown" => Some(r.value - r.page_step()),
+                    "Home" => Some(r.min),
+                    "End" => Some(r.max),
+                    _ => None,
+                };
+                if let Some(v) = next {
+                    self.adjust_range(t, v);
                     return;
                 }
             }

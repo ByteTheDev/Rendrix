@@ -317,6 +317,16 @@ impl Headless {
                         self.click(step["x"].as_f64().unwrap_or(0.0) as f32, step["y"].as_f64().unwrap_or(0.0) as f32);
                     }
                 }
+                "down" => {
+                    let (x, y) = self.target(step).map_err(&fail)?;
+                    self.session.pointer_move(x, y);
+                    self.session.pointer_down(x, y, 0);
+                }
+                "up" => {
+                    let (x, y) = self.target(step).map_err(&fail)?;
+                    self.session.pointer_move(x, y);
+                    self.session.pointer_up(x, y, 0);
+                }
                 "type" => self.type_text(step["text"].as_str().unwrap_or("")),
                 "key" => {
                     let m = Mods { ctrl: step["ctrl"].as_bool().unwrap_or(false), shift: step["shift"].as_bool().unwrap_or(false), alt: step["alt"].as_bool().unwrap_or(false), meta: false };

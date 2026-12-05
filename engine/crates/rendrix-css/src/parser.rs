@@ -109,7 +109,14 @@ pub fn parse_cached(source: &str) -> Arc<Stylesheet> {
 /// The user-agent stylesheet, parsed once per thread instead of on every style refresh.
 pub fn ua_sheet() -> Arc<Stylesheet> {
     static UA: OnceLock<Arc<Stylesheet>> = OnceLock::new();
-    UA.get_or_init(|| Arc::new(Stylesheet::parse(crate::ua::USER_AGENT_CSS))).clone()
+    UA.get_or_init(|| {
+        let mut css = String::from(crate::ua::USER_AGENT_CSS);
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            css.push_str(crate::ua::MOBILE_USER_AGENT_CSS);
+        }
+        Arc::new(Stylesheet::parse(&css))
+    })
+    .clone()
 }
 
 pub fn strip_comments(s: &str) -> String {

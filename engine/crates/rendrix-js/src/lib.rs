@@ -1,6 +1,7 @@
 //! Rendrix JavaScript runtime: an engine-neutral host interface, a QuickJS backend, the DOM and
 //! Web API prelude, and the event-loop glue the platform layer drives.
 
+pub mod desktop;
 pub mod engine_trait;
 pub mod host;
 #[cfg(not(target_arch = "wasm32"))]

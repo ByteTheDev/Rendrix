@@ -744,6 +744,26 @@ impl<'a> Painter<'a> {
                     return;
                 }
                 let id = node.id as NodeId;
+                // Range track and thumb.
+                if let Some(range) = engine.doc.range_state(id) {
+                    let disabled = engine.doc.has_attr(id, "disabled");
+                    let accent = if disabled { Color::rgba(0.68, 0.68, 0.68, 1.0) } else { Color::rgba(0.102, 0.451, 0.91, 1.0) };
+                    let rest = Color::rgba(0.82, 0.82, 0.84, 1.0);
+                    let axis = RangeAxis::of(&node.style, [content_x, content_y, content_w, content_h]);
+                    let (thumb, near) = axis.thumb(range.fraction() as f32);
+                    let track = 4.0f32.min(axis.cross);
+                    let mid = axis.cross_start + axis.cross / 2.0;
+                    // A rectangle given along the track (position, length) and across it (thickness).
+                    let rect = |at: f32, len: f32, thick: f32| if axis.vertical { [mid - thick / 2.0, at, thick, len] } else { [at, mid - thick / 2.0, len, thick] };
+                    let bar = |at: f32, len: f32, fill: Color| Item::Rect(RectItem { rect: rect(at, len, track), radii: [track / 2.0; 4], fill: Fill::Solid(fill), border: None });
+                    self.list.push(bar(axis.start, axis.length, rest));
+                    let centre = near + thumb / 2.0;
+                    // The filled part runs from the minimum end to the thumb.
+                    let (from, len) = if axis.reversed { (centre, axis.start + axis.length - centre) } else { (axis.start, centre - axis.start) };
+                    self.list.push(bar(from, len, accent));
+                    self.list.push(Item::Rect(RectItem { rect: rect(near, thumb, thumb), radii: [thumb / 2.0; 4], fill: Fill::Solid(accent), border: None }));
+                    return;
+                }
                 // Checkbox / radio marks.
                 if engine.doc.tag(id) == Some("input") && engine.doc.is_checked(id) {
                     let ty = engine.doc.get_attr(id, "type").unwrap_or("").to_ascii_lowercase();
@@ -833,6 +853,51 @@ impl<'a> Painter<'a> {
             self.list.push(Item::PopClip);
             self.clips.pop();
         }
+    }
+}
+
+/// The track of a range input within its content box, along the axis its writing mode selects.
+pub(crate) struct RangeAxis {
+    pub vertical: bool,
+    /// The minimum sits at the far (right or bottom) end.
+    pub reversed: bool,
+    pub start: f32,
+    pub length: f32,
+    pub cross_start: f32,
+    pub cross: f32,
+}
+
+impl RangeAxis {
+    pub fn of(style: &ComputedStyle, [x, y, w, h]: [f32; 4]) -> RangeAxis {
+        let vertical = style.writing_mode.is_vertical();
+        let reversed = style.direction == rendrix_css::Direction::Rtl;
+        if vertical {
+            RangeAxis { vertical, reversed, start: y, length: h, cross_start: x, cross: w }
+        } else {
+            RangeAxis { vertical, reversed, start: x, length: w, cross_start: y, cross: h }
+        }
+    }
+
+    pub fn thumb_size(&self) -> f32 {
+        self.cross.min(16.0).min(self.length).max(0.0)
+    }
+
+    /// Thumb diameter and its leading edge along the axis.
+    pub fn thumb(&self, fraction: f32) -> (f32, f32) {
+        let thumb = self.thumb_size();
+        let fraction = if self.reversed { 1.0 - fraction } else { fraction };
+        (thumb, self.start + (self.length - thumb) * fraction)
+    }
+
+    /// The fraction of the range under a pointer at `at` along the axis.
+    pub fn fraction_at(&self, at: f32) -> Option<f32> {
+        let thumb = self.thumb_size();
+        let travel = self.length - thumb;
+        if travel <= 0.0 {
+            return None;
+        }
+        let f = ((at - self.start - thumb / 2.0) / travel).clamp(0.0, 1.0);
+        Some(if self.reversed { 1.0 - f } else { f })
     }
 }
 

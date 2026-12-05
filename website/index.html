@@ -15,7 +15,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=Archivo:ital,wdth,wght@0,62..125,100..900;1,62..125,100..900&family=JetBrains+Mono:wght@400;500&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
     />
     <link rel="stylesheet" href="styles.css" />
   </head>
@@ -35,133 +35,80 @@
           <span class="brand-name">Rendrix</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
-          <a href="#compare">What ships</a>
-          <a href="#demo">Demo</a>
-          <a href="#how-it-works">How it works</a>
-          <a href="#architecture">Architecture</a>
+          <a href="#files">Source</a>
+          <a href="#ship">Packaging</a>
+          <a href="#engine">Engine</a>
+          <a href="#quick-start">Quick start</a>
           <a href="#docs">Docs</a>
           <a href="#status">Status</a>
         </nav>
         <a class="nav-github" href="https://github.com/ByteTheDev/Rendrix" target="_blank" rel="noopener">GitHub</a>
-        <a class="btn btn-primary btn-small" href="#quick-start"><span>Quick start</span></a>
+        <a class="btn btn-solid btn-small" href="#quick-start">Install</a>
       </div>
     </header>
 
     <main id="main">
-      <!-- Hero -->
-      <section id="top" class="hero">
-        <div class="hero-bg" aria-hidden="true"></div>
-        <div class="wrap hero-inner">
-          <h1 class="reveal">TypeScript in.<br />Native pixels out.</h1>
-          <div class="hero-grid">
-          <div class="hero-copy">
-            <p class="lede reveal" style="--d: 1">
-              If you can build it with TypeScript, you should be able to build it with Rendrix.
-              Your TSX and CSS run in an embedded QuickJS engine, build a real DOM, get styled
-              and laid out, and are drawn directly on the GPU with wgpu. No Chromium, no
-              Electron, no WebView, no system browser.
-            </p>
-            <div class="actions reveal" style="--d: 2">
-              <a class="btn btn-primary" href="#quick-start"><span>Start building</span></a>
-              <a class="btn btn-ghost" href="#demo"><span>See the demo</span></a>
-              <a class="btn btn-ghost" href="https://www.npmjs.com/package/@renasine-studios/rendrix" target="_blank" rel="noopener"><span>Install from npm</span></a>
-            </div>
-            <div class="codeblock hero-cmd reveal" style="--d: 3">
-              <button type="button" class="copy" data-copy-text="bun install -g @renasine-studios/rendrix&#10;rendrix init my-app&#10;cd my-app &amp;&amp; rendrix dev" aria-label="Copy install commands">Copy</button>
-              <pre><code>bun install -g @renasine-studios/rendrix
-rendrix init my-app
-cd my-app &amp;&amp; rendrix dev</code></pre>
-            </div>
-            <p class="hero-note reveal" style="--d: 4">
-              Early alpha. Verified by hand on Windows 11 / NVIDIA RTX 3060 with Vulkan.
-              macOS and Linux share the code and are built in CI, but have not been run by hand here.
-            </p>
-          </div>
-
-          <div class="hero-visual reveal" style="--d: 2">
-            <div class="hero-stage">
-              <div class="pixel-r" aria-hidden="true">
-                <canvas data-pixel-r></canvas>
-                <svg class="mark pixel-r-final" aria-hidden="true" focusable="false"><use href="#rendrix-mark" width="100%" height="100%"></use></svg>
-              </div>
-              <div class="hero-window">
-            <div class="app app-hero" data-counter data-ui>
-              <div class="app-titlebar">
-                <span class="app-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span>Hello, Rendrix</span>
-              </div>
-              <div class="app-body">
-                <div class="app-card">
-                  <span class="app-badge">RENDRIX NATIVE RENDERING</span>
-                  <h3 class="app-title">Hello, Rendrix</h3>
-                  <p class="app-sub">TypeScript in. Native pixels out.</p>
-                  <div class="app-panel">
-                    <span class="app-eyebrow">CLICK ME</span>
-                    <span class="app-count" data-count aria-live="polite">0</span>
-                    <span class="app-hint">No clicks yet.</span>
-                  </div>
-                  <div class="app-buttons">
-                    <button type="button" class="app-btn app-btn-secondary" data-action="decrement">− Decrease</button>
-                    <button type="button" class="app-btn app-btn-primary" data-action="increment">Click me</button>
-                    <button type="button" class="app-btn app-btn-ghost" data-action="reset">Reset</button>
-                  </div>
-                  <p class="app-foot">TSX and CSS run in QuickJS; Rendrix draws the window on the GPU.</p>
-                </div>
+      <section id="top" class="film" data-film>
+        <div class="film-stage">
+          <canvas aria-hidden="true"></canvas>
+          <svg class="mark film-fallback" aria-hidden="true" focusable="false"><use href="#rendrix-mark" width="100%" height="100%"></use></svg>
+          <div class="wrap shots">
+            <div class="shot shot-title is-on" data-shot>
+              <h1>TypeScript in.<br />Native pixels out.</h1>
+              <p>A rendering engine and app runtime that draws your TSX and CSS directly on the GPU. No Chromium, Electron or WebView. Early alpha.</p>
+              <div class="actions">
+                <a class="btn btn-solid" href="#quick-start">Start building</a>
+                <a class="btn btn-line" href="https://www.npmjs.com/package/@renasine-studios/rendrix" target="_blank" rel="noopener">Install from npm</a>
               </div>
             </div>
-              </div>
+            <div class="shot" data-shot>
+              <h2>It starts as your source.</h2>
+              <p>TypeScript is compiled to ES modules and run in embedded QuickJS, where JSX builds a real DOM.</p>
             </div>
-            <p class="visual-caption">
-              A simulation of the counter example. These buttons run in this browser page;
-              the real window is drawn by the Rendrix runtime from a compiled <code>.rdxapp</code> bundle.
-            </p>
-          </div>
+            <div class="shot" data-shot>
+              <h2>Then it takes shape.</h2>
+              <p>Rendrix resolves the CSS cascade and lays out the boxes with flexbox, grid and block.</p>
+            </div>
+            <div class="shot" data-shot>
+              <h2>Then it hits the GPU.</h2>
+              <p>The display list is drawn straight into a native window with wgpu. When idle, the engine does no work.</p>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- What ships -->
-      <section id="compare" class="section">
-        <div class="wrap">
+      <section id="files" class="section">
+        <div class="wrap two">
           <header class="section-head">
-            <h2>What ships with your app.</h2>
-            <p class="section-lede">
-              A typical Electron app carries a browser and a Node.js runtime. A Rendrix app
-              carries your compiled bundle and the Rendrix engine — DOM, CSS, layout, GPU and
-              QuickJS — and nothing else.
-            </p>
-          </header>
-          <div class="stacks">
-            <figure class="stack stack-electron">
-              <figcaption>Typical Electron app</figcaption>
-              <div class="layer layer-app">Your code (HTML, CSS, JavaScript)</div>
-              <div class="layer layer-node">Node.js</div>
-              <div class="layer layer-chromium">Chromium</div>
-            </figure>
-            <figure class="stack stack-rendrix">
-              <figcaption>Rendrix app</figcaption>
-              <div class="layer layer-app">Your compiled bundle (<code>.rdxapp</code>)</div>
-              <div class="layer layer-host">Rendrix engine: DOM · CSS · layout · GPU · QuickJS</div>
-            </figure>
+            <h2>An ordinary web project, with no browser under it.</h2>
+            <p class="section-lede">An <code>index.html</code>, a <code>styles.css</code> and TSX that builds DOM nodes directly.</p>
+            <div class="rows">
+            <article class="row">
+              <h3>TypeScript/TSX and CSS</h3>
+              <p>
+                A normal web-style project is type-checked and transpiled to ES modules. JSX
+                from <code>rendrix/jsx-runtime</code> builds real DOM nodes directly — there is
+                no virtual DOM and no compile-time markup subset.
+              </p>
+            </article>
+            <article class="row">
+              <h3>QuickJS and a real DOM</h3>
+              <p>
+                The modules run in embedded QuickJS against a real DOM. Click, key and wheel
+                input from a winit window drives capture and bubble events back into JS, so
+                observers, forms and editing work the way you expect.
+              </p>
+            </article>
+            <article class="row">
+              <h3>GPU drawing</h3>
+              <p>
+                Rendrix resolves the CSS cascade, lays out a box tree with flexbox, grid and
+                block, builds a display list, and draws it directly to the window with wgpu.
+              </p>
+            </article>
           </div>
-          <p class="stack-note">These are layers, not file sizes. The only measured artifact is a single ~13.8 MB Windows executable; no size, memory or startup comparison has been measured.</p>
-        </div>
-      </section>
-
-      <!-- Demo -->
-      <section id="demo" class="section">
-        <div class="wrap">
-          <header class="section-head">
-            <h2>Source on the left. Native window on the right.</h2>
-            <p class="section-lede">
-              A normal web-style project: an <code>index.html</code>, a <code>styles.css</code>,
-              and TSX that builds DOM nodes directly. Switch tabs to read each file, then use
-              the simulation to see what it describes.
-            </p>
           </header>
-
-          <div class="demo-grid">
-            <div class="editor">
+          <div class="editor">
               <div class="editor-bar">
                 <div class="tabs" role="tablist" aria-label="Source files">
                   <button type="button" role="tab" id="tab-html" aria-controls="panel-html" aria-selected="true" tabindex="0">index.html</button>
@@ -199,83 +146,37 @@ render(
   document.getElementById("root")!,
 );</code></pre></div>
             </div>
-
-            <div class="demo-preview">
-            <div class="app app-demo" data-counter data-ui>
-              <div class="app-titlebar">
-                <span class="app-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span>Hello, Rendrix — 900 × 600</span>
-              </div>
-              <div class="app-body">
-                <div class="app-card">
-                  <span class="app-badge">RENDRIX NATIVE RENDERING</span>
-                  <h3 class="app-title">Hello, Rendrix</h3>
-                  <p class="app-sub">TypeScript in. Native pixels out.</p>
-                  <div class="app-panel">
-                    <span class="app-eyebrow">CLICK ME</span>
-                    <span class="app-count" data-count aria-live="polite">0</span>
-                    <span class="app-hint">No clicks yet.</span>
-                  </div>
-                  <div class="app-buttons">
-                    <button type="button" class="app-btn app-btn-secondary" data-action="decrement">− Decrease</button>
-                    <button type="button" class="app-btn app-btn-primary" data-action="increment">Click me</button>
-                    <button type="button" class="app-btn app-btn-ghost" data-action="reset">Reset</button>
-                  </div>
-                  <p class="app-foot">TSX and CSS run in QuickJS; Rendrix draws the window on the GPU.</p>
-                </div>
-              </div>
-            </div>
-              <p class="visual-caption">
-                An interactive simulation of the counter. The real window is drawn by the
-                Rendrix runtime from a compiled <code>.rdxapp</code> bundle — no browser engine involved.
-              </p>
-            </div>
-          </div>
         </div>
       </section>
 
-      <!-- Three parts -->
-      <section id="how-it-works" class="section">
-        <div class="wrap split">
-          <header class="section-head sticky">
-            <h2>Three parts, one job each.</h2>
+      <section id="ship" class="section section-ink">
+        <div class="wrap">
+          <header class="section-head">
+            <h2>What ships with your app.</h2>
             <p class="section-lede">
-              TypeScript/TSX and CSS are compiled to ES modules, a small QuickJS engine runs
-              them against a real DOM with a real event loop, and Rendrix's own CSS, layout and
-              GPU pipeline draws the result into the window. No browser engine is in the process.
+              A typical Electron app carries a browser and a Node.js runtime. A Rendrix app
+              carries your compiled bundle and the Rendrix engine — DOM, CSS, layout, GPU and
+              QuickJS — and nothing else.
             </p>
           </header>
-
-          <div class="rows">
-            <article class="row">
-              <h3>TypeScript/TSX and CSS</h3>
-              <p>
-                A normal web-style project is type-checked and transpiled to ES modules. JSX
-                from <code>rendrix/jsx-runtime</code> builds real DOM nodes directly — there is
-                no virtual DOM and no compile-time markup subset.
-              </p>
-            </article>
-            <article class="row">
-              <h3>QuickJS and a real DOM</h3>
-              <p>
-                The modules run in embedded QuickJS against a real DOM. Click, key and wheel
-                input from a winit window drives capture and bubble events back into JS, so
-                observers, forms and editing work the way you expect.
-              </p>
-            </article>
-            <article class="row">
-              <h3>GPU drawing</h3>
-              <p>
-                Rendrix resolves the CSS cascade, lays out a box tree with flexbox, grid and
-                block, builds a display list, and draws it directly to the window with wgpu.
-              </p>
-            </article>
+          <div class="stacks">
+            <figure class="stack stack-electron">
+              <figcaption>Typical Electron app</figcaption>
+              <div class="layer layer-app">Your code (HTML, CSS, JavaScript)</div>
+              <div class="layer layer-node">Node.js</div>
+              <div class="layer layer-chromium">Chromium</div>
+            </figure>
+            <figure class="stack stack-rendrix">
+              <figcaption>Rendrix app</figcaption>
+              <div class="layer layer-app">Your compiled bundle (<code>.rdxapp</code>)</div>
+              <div class="layer layer-host">Rendrix engine: DOM · CSS · layout · GPU · QuickJS</div>
+            </figure>
           </div>
+          <p class="stack-note">These are layers, not file sizes. The measured artifacts are a bare Windows runtime of roughly 15–16 MB under the current release profile and, historically, a ~13.8 MB packaged app under an older profile; no like-for-like size, memory or startup comparison has been measured.</p>
         </div>
       </section>
 
-      <!-- Pipeline: a real sequence, so it animates in order. -->
-      <section id="pipeline" class="section">
+      <section id="pipeline" class="section section-ink section-join">
         <div class="wrap">
           <header class="section-head">
             <h2>From source files to one native executable.</h2>
@@ -285,8 +186,8 @@ render(
             </p>
           </header>
 
-          <div class="pipeline" data-pipeline>
-            <div class="stage" style="--s: 0">
+          <div class="pipeline">
+            <div class="stage">
               <h3>Your project</h3>
               <ul class="file-list">
                 <li><code>index.html</code></li>
@@ -299,7 +200,7 @@ render(
 
             <div class="link" aria-hidden="true"><span></span></div>
 
-            <div class="stage" style="--s: 1">
+            <div class="stage">
               <h3><code>rendrix build</code></h3>
               <p>Type-checks and transpiles the project to ES modules, then bundles them as <code>rendrix-app/1</code>: a <code>.rdxapp</code> file that is plain JSON with modules and source maps.</p>
               <pre class="rdx" aria-label="Excerpt of a compiled Rendrix app bundle"><code>{
@@ -314,35 +215,36 @@ render(
 
             <div class="link" aria-hidden="true"><span></span></div>
 
-            <div class="stage" style="--s: 2">
+            <div class="stage">
               <h3><code>rendrix package</code></h3>
-              <p>Appends the bundle to the runtime executable with a <code>RENDRI01</code> trailer, producing one standalone file.</p>
+              <p>Appends the bundle to the runtime executable with a <code>RENDRAPP</code> trailer, producing one standalone file.</p>
               <div class="layout-bar" role="img" aria-label="Executable layout: runtime, bundle, length, marker">
                 <span class="seg seg-host">host</span>
                 <span class="seg seg-bundle">bundle</span>
                 <span class="seg seg-len">len</span>
-                <span class="seg seg-magic">RENDRI01</span>
+                <span class="seg seg-magic">RENDRAPP</span>
               </div>
               <p class="layout-caption">
                 Runtime executable, the <code>.rdxapp</code> JSON, an 8-byte little-endian length, then the
-                <code>RENDRI01</code> marker.
+                <code>RENDRAPP</code> marker.
               </p>
-              <p class="stage-result">Writes <code>dist/my-app.exe</code> (~13.8 MB on Windows).</p>
+              <p class="stage-result">Writes <code>dist/my-app.exe</code> (bare Windows runtime roughly 15–16 MB under the current release profile).</p>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Architecture -->
-      <section id="architecture" class="section">
+      <section id="engine" class="section">
         <div class="wrap">
           <header class="section-head">
-            <h2>A small, native backend.</h2>
+            <h2>What the engine covers.</h2>
             <p class="section-lede">
               The engine is a single process with capability checks, not a browser and not a
-              sandbox for hostile code. These are the layers it is built from.
+              sandbox for hostile code. These are the layers it is built from, in drawing order.
             </p>
           </header>
+
+          
 
           <ol class="layers">
             <li><span class="layer-name">DOM</span><p>TSX builds a real DOM. Capture and bubble events come from OS input, with forms, editing, observers, Shadow DOM, custom elements, Range/Selection and contenteditable.</p></li>
@@ -352,21 +254,20 @@ render(
             <li><span class="layer-name">wgpu</span><p>The display list is drawn straight to the native window. QuickJS and layout are replaceable backends; when idle, the engine does no work.</p></li>
           </ol>
 
-          <div class="facts">
-            <div class="fact"><h3>Real DOM, real events</h3><p>Click, key and wheel input from a winit window drives DOM capture/bubble events back into JS, with a real event loop.</p></div>
-            <div class="fact"><h3>CSS without a browser</h3><p>Selectors including <code>:has()</code> and <code>:focus-visible</code>, container queries, nesting, gradients, shadows, filters, backdrop-filter and clip-path.</p></div>
-            <div class="fact"><h3>GPU-first drawing</h3><p>One-draw-call SDF shapes, images (PNG/JPEG/GIF/WebP/SVG), Canvas 2D, SVG painting and experimental 3D scenes (<code>RendrixScene</code>).</p></div>
-            <div class="fact"><h3>Web APIs, native window</h3><p>fetch/cookies, WebSocket, Workers, localStorage, crypto and clipboard, plus DPI-aware and multi-window support, OS file dialogs, drag-and-drop and an AccessKit accessibility bridge.</p></div>
-            <div class="fact"><h3>Replaceable backends</h3><p>QuickJS and layout are swappable. The engine runs in one process and idles at zero work.</p></div>
-            <div class="fact"><h3>Capability checks, not a sandbox</h3><p>App code runs with the user's privileges behind <code>permissions.network</code>, <code>fs_read</code> and <code>fs_write</code>, with a 5 s/task execution-budget interrupt on native. Not a security boundary.</p></div>
-          </div>
+          <dl class="facts">
+            <div class="fact"><dt>Real DOM, real events</dt><dd>Click, key and wheel input from a winit window drives DOM capture/bubble events back into JS, with a real event loop.</dd></div>
+            <div class="fact"><dt>CSS without a browser</dt><dd>Selectors including <code>:has()</code> and <code>:focus-visible</code>, container queries, nesting, gradients, shadows, filters, backdrop-filter and clip-path.</dd></div>
+            <div class="fact"><dt>GPU-first drawing</dt><dd>One-draw-call SDF shapes, images (PNG/JPEG/GIF/WebP/SVG), Canvas 2D, SVG painting and experimental 3D scenes (<code>RendrixScene</code>).</dd></div>
+            <div class="fact"><dt>Web APIs, native window</dt><dd>fetch/cookies, WebSocket, Workers, localStorage, crypto and clipboard, plus DPI-aware and multi-window support, OS file dialogs, drag-and-drop and an AccessKit accessibility bridge.</dd></div>
+            <div class="fact"><dt>Replaceable backends</dt><dd>QuickJS and layout are swappable. The engine runs in one process and idles at zero work.</dd></div>
+            <div class="fact"><dt>Capability checks, not a sandbox</dt><dd>App code runs with the user's privileges behind <code>permissions.network</code>, <code>fs_read</code> and <code>fs_write</code>, with a 5 s/task execution-budget interrupt on native. Not a security boundary.</dd></div>
+          </dl>
         </div>
       </section>
 
-      <!-- Quick start -->
       <section id="quick-start" class="section">
-        <div class="wrap split">
-          <header class="section-head sticky">
+        <div class="wrap two two-quick">
+          <header class="section-head">
             <h2>Build the counter from a checkout.</h2>
             <p class="section-lede">
               Install the CLI with Bun or npm, author a web-style project, run
@@ -421,8 +322,9 @@ rendrix run</code></pre>
               </div>
               <p>
                 <code>rendrix build</code> type-checks and writes a <code>.rdxapp</code> bundle;
-                <code>rendrix package</code> writes one standalone executable (~13.8 MB on
-                Windows), with optional <code>--sign</code> and <code>--installer nsis</code>;
+                <code>rendrix package</code> writes one standalone executable (bare Windows runtime
+                roughly 15–16 MB under the current release profile), with optional <code>--sign</code>
+                and <code>--installer nsis</code>;
                 <code>rendrix run</code> launches it.
               </p>
             </div>
@@ -459,7 +361,6 @@ rendrix help</code></pre>
         </div>
       </section>
 
-      <!-- Docs -->
       <section id="docs" class="section">
         <div class="wrap">
           <header class="section-head">
@@ -480,7 +381,6 @@ rendrix help</code></pre>
         </div>
       </section>
 
-      <!-- Status -->
       <section id="status" class="section">
         <div class="wrap">
           <header class="section-head">
@@ -488,8 +388,8 @@ rendrix help</code></pre>
             <p class="section-lede">
               Rendrix is early alpha, not a production-ready GUI SDK. Verified by hand on
               Windows 11 / NVIDIA RTX 3060 with Vulkan only. macOS and Linux share the code and
-              are built and tested in CI, but no manual hardware pass is recorded. Around 360
-              Rust tests pass, along with the CLI and adapter tests.
+              are built and tested in CI, but no manual hardware pass is recorded. A 2026-11-24 run
+              passed 410 Rust tests, 44 CLI tests and 2 Solid adapter tests.
             </p>
           </header>
 
@@ -516,32 +416,28 @@ rendrix help</code></pre>
               <li>Full browser parity — Rendrix is not a browser and makes no browser-compatibility claim</li>
               <li>A manual screen-reader pass (the AccessKit bridge exists, but Narrator/NVDA/VoiceOver/Orca have not been run)</li>
               <li>macOS and Linux hardware validation — CI builds and tests them, but no manual pass is recorded</li>
-              <li>A WebGL2 fallback for browsers without WebGPU; browser-backed WebSocket, Worker and localStorage on the web target</li>
+              <li>Browser verification of the WebGL2 fallback; browser-backed WebSocket, Worker and localStorage on the web target</li>
               <li>Service Workers, XHR/IndexedDB, video/audio playback and canvas WebGPU</li>
-              <li>A React adapter, full table/float fidelity, writing-mode, WOFF2 and complex masks</li>
+              <li>A working React adapter (an experimental one exists but its integration test fails), full table/float fidelity, writing-mode, WOFF2 and complex masks</li>
               <li>A security sandbox for hostile code — capability checks and the 5 s/task interrupt are not a boundary</li>
-              <li>A re-measured cold start after the new font database cache (first frame was ≈0.7 s before it)</li>
+              <li>A quiet-machine cold-start measurement (a 2026-11-22 concurrent-load run reported an 81 ms first frame)</li>
               </ul>
             </div>
           </div>
 
           <div class="notice"><p>Only run code you trust: app code runs with your privileges behind small capability checks, and the execution-budget interrupt is not a sandbox. Early alpha, verified by hand on Windows 11 with Vulkan; macOS and Linux are CI-built but not manually validated.
-            The bundle format is a prototype. No size, memory or startup comparison has been measured beyond the single ~13.8 MB Windows executable.</p></div>
+            The bundle format is a prototype. No like-for-like size, memory or startup comparison has been measured beyond single-machine observations of the bare Windows runtime and a historical ~13.8 MB packaged app.</p></div>
         </div>
       </section>
 
-      <!-- Closing -->
       <section id="start" class="closing">
-        <svg class="mark closing-mark" aria-hidden="true" focusable="false"><use href="#rendrix-mark" width="100%" height="100%"></use></svg>
         <div class="wrap closing-inner">
+          <svg class="mark closing-mark" aria-hidden="true" focusable="false"><use href="#rendrix-mark" width="100%" height="100%"></use></svg>
           <h2>Start with the counter.</h2>
-          <p class="section-lede">
-            Install the CLI, scaffold a project and run <code>rendrix dev</code>. The counter
-            above is the app you'll have.
-          </p>
+          <p class="section-lede">Install the CLI, scaffold a project and run <code>rendrix dev</code>.</p>
           <div class="actions">
-            <a class="btn btn-primary" href="#quick-start"><span>Read the quick start</span></a>
-            <a class="btn btn-ghost" href="https://github.com/ByteTheDev/Rendrix" target="_blank" rel="noopener"><span>View on GitHub</span></a>
+            <a class="btn btn-solid" href="#quick-start">Read the quick start</a>
+            <a class="btn btn-line" href="https://github.com/ByteTheDev/Rendrix" target="_blank" rel="noopener">View on GitHub</a>
           </div>
         </div>
       </section>
@@ -567,5 +463,6 @@ rendrix help</code></pre>
     <script src="script.js"></script>
     <script src="docs-content.js"></script>
     <script src="docs.js"></script>
+    <script src="film.js"></script>
   </body>
 </html>

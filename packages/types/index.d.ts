@@ -13,7 +13,52 @@ export const fs: {
   exists(path: string): Promise<boolean>;
   readDir(path: string): Promise<string[]>;
 };
-declare const rendrix: { version: string; engine: "rendrix"; quit: typeof quit; window: typeof window; clipboard: typeof clipboard; fs: typeof fs };
+export interface RendrixFileFilter {
+  name: string;
+  extensions: string[];
+}
+export const dialog: {
+  showOpenDialog(options?: { title?: string; filters?: RendrixFileFilter[]; multiple?: boolean; properties?: string[] }): Promise<string[] | null>;
+  showSaveDialog(options?: { title?: string; defaultPath?: string; filters?: RendrixFileFilter[] }): Promise<string[] | null>;
+};
+export const shell: { openExternal(url: string): Promise<void> };
+export const update: {
+  check(feedUrl: string, version?: string): Promise<{ version: string; url: string; sha256: string } | null>;
+  download(url: string, sha256: string): Promise<string>;
+  install(path: string): Promise<void>;
+};
+
+/** System-wide keyboard shortcuts. Desktop only; needs `permissions.shortcuts`. */
+export const globalShortcut: {
+  /** e.g. `"CommandOrControl+Shift+K"`. Needs Control, Alt or Meta unless the key is a function key. */
+  register(accelerator: string, callback: (accelerator: string) => void): Promise<void>;
+  unregister(accelerator: string): Promise<void>;
+  unregisterAll(): Promise<void>;
+  isRegistered(accelerator: string): boolean;
+};
+
+export type RendrixTrayMenuItem =
+  | { id: string; label: string; enabled?: boolean }
+  /** Choosing it flips `checked`; the `select` event carries the new state. */
+  | { type: "checkbox"; id: string; label: string; checked?: boolean; enabled?: boolean }
+  /** Opens a submenu; menus nest at most 4 levels. */
+  | { label: string; submenu: RendrixTrayMenuItem[]; id?: string; enabled?: boolean }
+  | { type: "separator" };
+export interface RendrixTrayOptions {
+  tooltip?: string;
+  /** A bundled asset path or a base64 `data:` URL. */
+  icon?: string;
+  menu?: RendrixTrayMenuItem[];
+}
+/** Emits `click`, and `select` (a `CustomEvent<{ id: string; checked?: boolean }>`) for menu items. */
+export interface RendrixTray extends EventTarget {
+  update(options: RendrixTrayOptions): Promise<void>;
+  destroy(): void;
+}
+/** One tray icon per window. Desktop only (Linux needs a StatusNotifier host); needs `permissions.tray`. */
+export const tray: { create(options?: RendrixTrayOptions): Promise<RendrixTray> };
+
+declare const rendrix: { version: string; engine: "rendrix"; quit: typeof quit; window: typeof window; clipboard: typeof clipboard; fs: typeof fs; dialog: typeof dialog; shell: typeof shell; update: typeof update; globalShortcut: typeof globalShortcut; tray: typeof tray };
 export default rendrix;
 
 /* ------------------------------------------------------------------ */

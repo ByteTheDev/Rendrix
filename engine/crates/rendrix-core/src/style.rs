@@ -3,7 +3,7 @@
 use crate::Engine;
 use rendrix_css::animation::{interpolate_property, property_differs, sample_animation, ANIMATABLE};
 use rendrix_css::parser::{MediaQueryList, Rule};
-use rendrix_css::{compute_style, ComputedStyle, ContainerType, MediaContext, Origin, PseudoElement, RuleSet, StyleContext, TimingFunction};
+use rendrix_css::{compute_style, with_container_basis, ComputedStyle, ContainerInfo, ContainerType, MediaContext, Origin, PseudoElement, RuleSet, StyleContext, TimingFunction};
 use rendrix_dom::{ElRef, NodeId, NodeKind};
 use std::sync::Arc;
 
@@ -39,29 +39,36 @@ impl Engine {
     pub fn refresh_container_sizes(&mut self) {
         use rendrix_layout::{BoxLayout, LayoutNode};
         let mut map = std::collections::HashMap::new();
-        fn fill(n: &LayoutNode, map: &mut std::collections::HashMap<u64, (String, f32, f32)>, name: &str, size: (f32, f32)) {
-            map.insert(n.id, (name.to_string(), size.0, size.1));
-            for c in &n.children {
-                fill(c, map, name, size);
-            }
-        }
         fn walk(
             n: &LayoutNode,
             boxes: &std::collections::HashMap<u64, BoxLayout>,
-            map: &mut std::collections::HashMap<u64, (String, f32, f32)>,
+            map: &mut std::collections::HashMap<u64, ContainerInfo>,
+            outer: Option<&ContainerInfo>,
         ) {
-            if !matches!(n.style.container_type, ContainerType::Normal) {
-                if let Some(b) = boxes.get(&n.id) {
-                    let name = n.style.container_name.as_deref().unwrap_or("");
-                    fill(n, map, name, (b.width, b.height));
+            let own = match (n.style.container_type, boxes.get(&n.id)) {
+                (ContainerType::Normal, _) | (_, None) => None,
+                (kind, Some(b)) => {
+                    let content_w = (b.width - b.border[1] - b.border[3] - b.padding[1] - b.padding[3]).max(0.0);
+                    let content_h = (b.height - b.border[0] - b.border[2] - b.padding[0] - b.padding[2]).max(0.0);
+                    Some(ContainerInfo {
+                        name: n.style.container_name.as_deref().unwrap_or("").to_string(),
+                        width: b.width,
+                        height: b.height,
+                        unit_width: Some(content_w),
+                        unit_height: if matches!(kind, ContainerType::Size) { Some(content_h) } else { outer.and_then(|o| o.unit_height) },
+                    })
                 }
+            };
+            let current = own.as_ref().or(outer);
+            if let Some(info) = current {
+                map.insert(n.id, info.clone());
             }
             for c in &n.children {
-                walk(c, boxes, map);
+                walk(c, boxes, map, current);
             }
         }
         if let Some(tree) = &self.layout_tree {
-            walk(tree, &self.layout_result.boxes, &mut map);
+            walk(tree, &self.layout_result.boxes, &mut map, None);
         }
         self.container_sizes = Arc::new(map);
     }
@@ -74,6 +81,7 @@ impl Engine {
             safe_area: self.safe_area,
             keyboard_h: self.keyboard_h,
             container_sizes: self.container_sizes.clone(),
+            container_basis: (None, None),
         }
     }
 
@@ -393,7 +401,10 @@ impl Engine {
         }
         let parent_style = self.doc.parent(id).and_then(|p| self.styles.get(p as usize).cloned().flatten());
         let default_parent = ComputedStyle::default();
-        let sc = self.style_context();
+        let mut sc = self.style_context();
+        if !sc.container_sizes.is_empty() {
+            sc = with_container_basis(&ElRef::new(&self.doc, id), &sc, false);
+        }
         for a in &state.animations {
             let (Some(kf), Some(spec)) = (self.rules.keyframes.get(&a.name), base.animations.get(a.spec_index)) else { continue };
             let elapsed = (now - a.start) as f32;

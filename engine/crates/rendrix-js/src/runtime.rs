@@ -1,5 +1,11 @@
 //! The JavaScript runtime: prelude installation, module loading, and the task/event loop glue.
 
+use crate::desktop::DesktopEvent;
+
+/// How often an idle window looks for OS shell events while a shortcut, tray icon or
+/// notification is live.
+const DESKTOP_POLL_MS: f64 = 100.0;
+
 use crate::engine_trait::{JsEngine, JsError, Val};
 use crate::host::{base64_encode, DomHost, Permissions, WindowCommand};
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,7 +80,7 @@ impl JsRuntime {
         let mut js: Box<dyn JsEngine> = make_engine(host.clone())?;
         let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n}})(globalThis);");
         js.eval_script("rendrix:prelude", &prelude)?;
-        js.add_module("rendrix", "export default globalThis.rendrix; export const { version, quit, window, fs, clipboard } = globalThis.rendrix;".to_string());
+        js.add_module("rendrix", "export default globalThis.rendrix; export const { version, quit, window, fs, clipboard, dialog, shell, update, globalShortcut, tray } = globalThis.rendrix;".to_string());
         js.add_module("rendrix/jsx-runtime", JSX_RUNTIME_JS.to_string());
         js.add_module("rendrix/jsx-dev-runtime", JSX_RUNTIME_JS.to_string());
         Ok(JsRuntime { engine, host, js, errors: Vec::new(), task_budget: DEFAULT_TASK_BUDGET, maps: HashMap::new(), workers: WorkerRegistry::new() })
@@ -282,15 +288,36 @@ impl JsRuntime {
             );
             self.finish_task();
         }
+        let events = self.host.borrow_mut().take_desktop_events();
+        for event in events {
+            let (kind, id, detail) = match event {
+                DesktopEvent::Notification { id, kind } => ("notification", id, kind.name().to_string()),
+                DesktopEvent::Shortcut(name) => ("shortcut", 0, name),
+                DesktopEvent::TrayClick => ("tray-click", 0, String::new()),
+                DesktopEvent::TraySelect(item) => {
+                    // `id` carries the state of a checkable item: 0 plain, 1 unchecked, 2 checked.
+                    let state = self.host.borrow_mut().tray_item_checked(&item).map_or(0, |c| 1 + u32::from(c));
+                    ("tray-select", state, item)
+                }
+                DesktopEvent::PermissionChanged => ("permission", 0, String::new()),
+            };
+            self.call("__rendrix_desktopEvent", vec![Val::Str(kind.into()), Val::Num(id as f64), Val::Str(detail)]);
+            self.finish_task();
+        }
         self.tick_info()
     }
 
     pub fn tick_info(&self) -> TickInfo {
         let h = self.host.borrow();
+        let mut next_timer_ms = h.next_timer_ms();
+        if h.desktop_needs_poll() {
+            let poll = h.now_ms() + DESKTOP_POLL_MS;
+            next_timer_ms = Some(next_timer_ms.map_or(poll, |t| t.min(poll)));
+        }
         TickInfo {
             wants_frame: h.raf_requested,
-            next_timer_ms: h.next_timer_ms(),
-            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty(),
+            next_timer_ms,
+            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || h.desktop_events_queued(),
         }
     }
 

@@ -604,6 +604,10 @@ function reflectNum(P, prop, attr = prop.toLowerCase(), def = 0) {
   Object.defineProperty(P, prop, { get() { const v = parseFloat(this.getAttribute(attr)); return Number.isNaN(v) ? def : v; }, set(v) { this.setAttribute(attr, String(v)); }, configurable: true, enumerable: true });
 }
 
+for (const [P, prop] of [['colSpan', 'colspan'], ['rowSpan', 'rowspan']]) {
+  Object.defineProperty(global.HTMLTableCellElement.prototype, P, { get() { const v = parseInt(this.getAttribute(prop), 10); return Number.isNaN(v) || v < (P === 'colSpan' ? 1 : 0) ? 1 : v; }, set(v) { this.setAttribute(prop, String(v)); }, configurable: true, enumerable: true });
+}
+
 function formOf(el) { return el.closest('form'); }
 
 // ----- constraint validation ---------------------------------------------------------------
@@ -850,9 +854,8 @@ class HTMLInputElement extends HTMLElement {
     let v = next;
     if (min !== null && min !== '' && Number.isFinite(Number(min))) v = Math.max(v, Number(min));
     if (max !== null && max !== '' && Number.isFinite(Number(max))) v = Math.min(v, Number(max));
+    // Like browsers, stepping from script fires no `input` or `change`.
     this.value = String(v);
-    try { this.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) {}
-    try { this.dispatchEvent(new Event('change', { bubbles: true })); } catch (_) {}
   }
   showPicker() {
     const t = (this.type || '').toLowerCase();
