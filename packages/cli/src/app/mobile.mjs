@@ -84,12 +84,13 @@ const versionOrder = (a, b) => a.localeCompare(b, 'en', { numeric: true });
 const newest = dir => (existsSync(dir) ? readdirSync(dir).sort(versionOrder).reverse() : []);
 
 export function androidSdkRoot(env = process.env) {
-  const home = os.homedir();
+  // Only `env` decides where to look, so callers can point the search elsewhere.
+  const home = env.HOME || env.USERPROFILE;
   const candidates = [
     env.ANDROID_HOME, env.ANDROID_SDK_ROOT,
     env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Android', 'Sdk'),
-    path.join(home, 'Library', 'Android', 'sdk'),
-    path.join(home, 'Android', 'Sdk'),
+    home && path.join(home, 'Library', 'Android', 'sdk'),
+    home && path.join(home, 'Android', 'Sdk'),
   ].filter(Boolean);
   return candidates.find(p => existsSync(path.join(p, 'build-tools'))) || null;
 }
