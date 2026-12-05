@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2 — npm scope move
+
+Patch release on top of 0.5.1.
+
+- **Packaging:** the CLI is published as `@renasine-studios/rendrix` (moved from `@bytethedeveloper/rendrix`).
+  Install commands, npm links and the legacy update hint point at the new scope.
+- Workspace, CLI, types and runtime packages now report version `0.5.2`.
+
 ## 0.5.1 — Startup, animation layout and architecture targets
 
 Patch release on top of 0.5.0. Full details are in the 0.5.0 sections below; the changes since the
