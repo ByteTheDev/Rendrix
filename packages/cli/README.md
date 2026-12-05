@@ -12,6 +12,9 @@ rendrix check           # type-check only
 rendrix package         # standalone executable (needs a built runtime; see below)
 rendrix clean           # delete the project's dist/ and .rendrix/ folders
 rendrix doctor          # toolchain, GPU adapter and project checks
+rendrix docs            # read the documentation (--search words, --json)
+rendrix mcp             # serve the documentation to AI agents (MCP over stdio)
+rendrix setup           # asks whether to add that MCP server to Claude Code or Cursor
 ```
 
 The CLI drives the Rust runtime (`rendrix-runtime`). It looks for it in `RENDRIX_RUNTIME`, then

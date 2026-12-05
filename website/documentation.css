@@ -1,0 +1,26 @@
+/* The standalone documentation page. Colours and type come from styles.css. */
+.ref { display: grid; grid-template-columns: 15rem minmax(0, 1fr) 13rem; gap: 2.5rem; max-width: 1380px; margin-inline: auto; padding: calc(var(--nav-h) + 1.5rem) clamp(1rem, 3vw, 2rem) 4rem; align-items: start; }
+.ref-side, .ref-toc { position: sticky; top: calc(var(--nav-h) + 1.5rem); max-height: calc(100vh - var(--nav-h) - 3rem); overflow: auto; font-size: .92rem; }
+.ref-side input { width: 100%; padding: .6rem .8rem; border: 1px solid var(--line-2); border-radius: 8px; background: var(--s1); color: var(--fg); font: inherit; }
+.ref-side h2, .ref-toc h2 { margin: 1.4rem 0 .5rem; font-size: .72rem; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+.ref-side a, .ref-toc a { display: block; padding: .28rem .6rem; border-radius: 6px; color: var(--muted); text-decoration: none; }
+.ref-side a:hover, .ref-toc a:hover { color: #fff; }
+.ref-side a[aria-current] { background: var(--s2); color: #fff; }
+.ref-toc h2 { margin-top: 0; }
+.ref-main { min-width: 0; }
+.ref-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin-bottom: 1.5rem; }
+.ref-tools button { color: var(--fg); font-family: var(--body); cursor: pointer; }
+.ref .ref-body { max-height: none; overflow: visible; background: none; padding: 0; }
+.ref-body h1 { margin: 0; font-size: clamp(2.2rem, 4vw, 3.2rem); }
+.ref-body h2, .ref-body h3 { scroll-margin-top: calc(var(--nav-h) + 1rem); }
+.ref-step { display: flex; justify-content: space-between; gap: 1rem; margin-top: 3.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line-2); }
+.ref-step a { color: var(--ice); text-decoration: none; }
+.ref-step a:last-child { margin-left: auto; }
+@media (max-width: 1100px) {
+  .ref { grid-template-columns: 14rem minmax(0, 1fr); }
+  .ref-toc { display: none; }
+}
+@media (max-width: 760px) {
+  .ref { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .ref-side { position: static; max-height: 18rem; border-bottom: 1px solid var(--line-2); }
+}

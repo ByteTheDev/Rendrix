@@ -1,0 +1,201 @@
+{
+  "name": "Rendrix documentation",
+  "pages": [
+    {
+      "id": "overview",
+      "title": "Overview",
+      "group": "Start",
+      "summary": "What Rendrix is, the system in one picture, and rules that surprise people.",
+      "sections": [
+        "The whole system in one picture",
+        "Where to read next",
+        "Rules that surprise people"
+      ],
+      "file": "overview.md"
+    },
+    {
+      "id": "install",
+      "title": "Install",
+      "group": "Start",
+      "summary": "One-command install, the MCP server, and reading everything with curl.",
+      "sections": [
+        "One command",
+        "MCP server",
+        "Read everything without installing"
+      ],
+      "file": "install.md"
+    },
+    {
+      "id": "quickstart",
+      "title": "Quickstart",
+      "group": "Start",
+      "summary": "Build the runtime, create an app, ship it.",
+      "sections": [
+        "Requirements",
+        "Build the runtime (from a repository checkout)",
+        "Create an app",
+        "A complete app",
+        "Check, build, ship"
+      ],
+      "file": "quickstart.md"
+    },
+    {
+      "id": "project",
+      "title": "Project format",
+      "group": "Start",
+      "summary": "Project layout, rendrix.json, tsconfig and assets.",
+      "sections": [
+        "rendrix.json",
+        "tsconfig.json",
+        "Assets"
+      ],
+      "file": "project.md"
+    },
+    {
+      "id": "pipeline",
+      "title": "Build pipeline",
+      "group": "How it works",
+      "summary": "TypeScript to bundle to executable, and hot reload.",
+      "sections": [
+        "The bundle format: rendrix-app/1",
+        "Standalone executables",
+        "Hot reload"
+      ],
+      "file": "pipeline.md"
+    },
+    {
+      "id": "frame-loop",
+      "title": "Frame loop and input",
+      "group": "How it works",
+      "summary": "Input, events, one frame, and runtime limits.",
+      "sections": [
+        "One frame",
+        "Limits that protect the loop",
+        "Input details"
+      ],
+      "file": "frame-loop.md"
+    },
+    {
+      "id": "engine",
+      "title": "Engine internals",
+      "group": "How it works",
+      "summary": "Crates, DOM, CSS, layout, text and the GPU renderer.",
+      "sections": [
+        "DOM",
+        "CSS",
+        "Boxes and layout",
+        "Text",
+        "Display list and renderer",
+        "Replaceable parts",
+        "Known limits"
+      ],
+      "file": "engine.md"
+    },
+    {
+      "id": "javascript",
+      "title": "JavaScript runtime and JSX",
+      "group": "How it works",
+      "summary": "QuickJS, the JSX runtime and which Web APIs exist.",
+      "sections": [
+        "Engine",
+        "JSX builds DOM directly",
+        "Updating the UI",
+        "Web APIs",
+        "Permissions at run time"
+      ],
+      "file": "javascript.md"
+    },
+    {
+      "id": "native-api",
+      "title": "Native API: the rendrix module",
+      "group": "Reference",
+      "summary": "The rendrix module: window, files, dialogs, tray, updates, 3D.",
+      "sections": [
+        "Example",
+        "3D scenes"
+      ],
+      "file": "native-api.md"
+    },
+    {
+      "id": "cli",
+      "title": "CLI reference",
+      "group": "Reference",
+      "summary": "Commands, flags, targets, exit codes and environment variables.",
+      "sections": [
+        "Targets",
+        "Exit codes",
+        "Environment variables"
+      ],
+      "file": "cli.md"
+    },
+    {
+      "id": "headless",
+      "title": "Headless testing and screenshots",
+      "group": "Reference",
+      "summary": "Screenshots, scripted tests and the inspector.",
+      "sections": [
+        "Screenshot",
+        "Scripted run",
+        "Inspector snapshot"
+      ],
+      "file": "headless.md"
+    },
+    {
+      "id": "compatibility",
+      "title": "Compatibility matrix",
+      "group": "Reference",
+      "summary": "Exactly what is supported, partial and missing.",
+      "sections": [
+        "JavaScript and modules",
+        "DOM",
+        "CSS",
+        "Web platform APIs",
+        "Measured performance (M0 harness)",
+        "Conformance (WPT subset)",
+        "Application platform",
+        "Web target (wasm32-unknown-unknown, `rendrix-web`)",
+        "Android and iOS (experimental)"
+      ],
+      "file": "compatibility.md"
+    },
+    {
+      "id": "safety",
+      "title": "Safety and permissions",
+      "group": "Reference",
+      "summary": "Permissions and what is not enforced.",
+      "sections": [
+        "What is enforced",
+        "What is not enforced",
+        "Reporting"
+      ],
+      "file": "safety.md"
+    },
+    {
+      "id": "mobile",
+      "title": "Android and iOS",
+      "group": "Reference",
+      "summary": "Experimental Android and iOS.",
+      "sections": [
+        "Android",
+        "iOS",
+        "Project settings",
+        "Writing for phones"
+      ],
+      "file": "mobile.md"
+    },
+    {
+      "id": "agents",
+      "title": "Working with agents",
+      "group": "Agents",
+      "summary": "MCP server, CLI and HTTP access for AI agents.",
+      "sections": [
+        "MCP server",
+        "Command line",
+        "Over HTTP",
+        "A reliable loop for building an app",
+        "Mistakes to avoid"
+      ],
+      "file": "agents.md"
+    }
+  ]
+}

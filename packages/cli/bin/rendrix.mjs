@@ -5,6 +5,9 @@
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { BuildError } from '../src/app/build.mjs';
+import { index as docsIndex, readDoc, search } from '../src/docs.mjs';
+import { serve } from '../src/mcp.mjs';
+import { setup } from '../src/setup.mjs';
 import { build, check, clean, dev, doctor, init, pack, render, run, templateNames } from '../src/app/commands.mjs';
 
 const require = createRequire(import.meta.url);
@@ -24,6 +27,9 @@ Usage:
   render a page headlessly (PNG, PDF, or a PNG frame sequence for the /video pipeline)
   rendrix clean [dir]                               delete the project's dist/ and .rendrix/ folders
   rendrix doctor [dir]                              verify the toolchain, GPU and runtime
+  rendrix docs [page] [--search words] [--json]     read the documentation
+  rendrix mcp                                       serve the documentation to agents (MCP over stdio)
+  rendrix setup | mcp install [--client claude|cursor] [--yes]  add the MCP server to an AI client
   rendrix help | version                            (also --help, -h, --version)
 
 Permissions (rendrix.json "permissions"): network, fs_read, fs_write, notifications,
@@ -60,6 +66,10 @@ function parse(argv) {
     else if (a === '--icon') opts.icon = argv[++i];
     else if (a === '--installer') opts.installer = argv[++i];
     else if (a === '--sign') opts.sign = true;
+    else if (a === '--json') opts.json = true;
+    else if (a === '--yes') opts.yes = true;
+    else if (a === '--client') opts.client = argv[++i] ?? '';
+    else if (a === '--search') opts.search = argv[++i] ?? '';
     else if (a === '--manifest') opts.manifest = argv[++i];
     else if (a === '--manifest-key') opts.manifestKey = argv[++i];
     else if (a === '--publish-url') opts.publishUrl = argv[++i];
@@ -76,6 +86,22 @@ function parse(argv) {
     else opts._.push(a);
   }
   return opts;
+}
+
+function docs(opts) {
+  const page = opts._[0];
+  if (opts.search !== undefined) {
+    const hits = search(opts.search);
+    console.log(opts.json ? JSON.stringify(hits, null, 2) : hits.map(h => `[${h.page}]\n${h.text}`).join('\n\n') || 'No matches.');
+  } else if (page) {
+    let markdown;
+    try { markdown = readDoc(page); } catch (e) { throw new BuildError(e.message); }
+    console.log(opts.json ? JSON.stringify({ id: page, markdown }) : markdown);
+  } else {
+    const pages = docsIndex();
+    console.log(opts.json ? JSON.stringify(pages, null, 2) : pages.map(p => `${p.id.padEnd(14)} ${p.summary}`).join('\n'));
+  }
+  return 0;
 }
 
 async function main() {
@@ -95,12 +121,22 @@ async function main() {
     case 'render': if (!opts._[0]) throw new BuildError('usage: rendrix render <page.html|dir> -o out.png|out.pdf|frames/'); await render(opts._[0], opts); return 0;
     case 'clean': await clean(dir); return 0;
     case 'doctor': return doctor(dir);
+    case 'docs': return docs(opts);
+    case 'setup': return setup(opts);
+    case 'mcp':
+      if (opts._[0] === 'install') return setup(opts);
+      if (opts._[0]) throw new BuildError('usage: rendrix mcp [install]');
+      await serve(VERSION); return 0;
     case 'version': console.log(VERSION); return 0;
     case 'help': default: console.log(HELP); return cmd === 'help' ? 0 : 2;
   }
 }
 
-main().then(code => process.exit(code || 0), e => {
+main().then(code => {
+  // `docs` and `mcp` write to pipes that may still be draining, so let Node exit by itself.
+  if (['docs', 'mcp'].includes(process.argv[2])) process.exitCode = code || 0;
+  else process.exit(code || 0);
+}, e => {
   console.error(e instanceof BuildError ? `error: ${e.message}` : e.stack || String(e));
   process.exit(1);
 });

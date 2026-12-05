@@ -1,0 +1,42 @@
+# CLI reference
+
+`[dir]` defaults to the current directory.
+
+| Command | Does |
+|---|---|
+| `rendrix init <dir> [--name N] [--template T]` | New project. Templates: `app`, `form`, `list-detail`, `3d`. The folder must be empty or new. |
+| `rendrix dev [dir] [--no-hot]` | Build, open a window, rebuild on change. Runs until Ctrl+C. |
+| `rendrix build [dir] [--out file] [--no-typecheck] [--check-js]` | Write `dist/<name>.rdxapp`. |
+| `rendrix check [dir] [--check-js]` | Type-check only. |
+| `rendrix run [dir] [--headless] [--screenshot png] [--script json] [--size WxH] [--scale S]` | Build and run once. |
+| `rendrix render <page.html\|dir> -o out.png\|out.pdf\|frames/` | Headless render of a page. Also `--size`, `--scale`, `--frames`, `--frame-ms`, `--script`. Default size 1280x720. No type-check. |
+| `rendrix package [dir]` | Standalone app. Options: `--out`, `--runtime`, `--target`, `--icon`, `--installer none\|nsis\|zip\|tarball`, `--sign`, `--manifest`, `--manifest-key`, `--publish-url`, `--app-version`. |
+| `rendrix clean [dir]` | Delete `dist/` and `.rendrix/` (only inside a project). |
+| `rendrix doctor [dir]` | Check Node, TypeScript, runtime, GPU and project. Non-zero exit on problems. |
+| `rendrix docs [page] [--search words] [--json]` | Read these docs in the terminal. |
+| `rendrix mcp` | Serve these docs to agents over the Model Context Protocol (stdio). |
+| `rendrix setup` | Ask whether to add the MCP server to Claude Code or Cursor. `--yes` adds it to every one found. |
+| `rendrix mcp install [--client claude\|cursor] [--yes]` | The same; `--client` installs into that one without asking. |
+| `rendrix version`, `rendrix help` | |
+
+## Targets
+
+`win32-x64`, `win32-arm64`, `win32-x86`, `darwin-x64`, `darwin-arm64`, `linux-x64`, `linux-x86`,
+`linux-arm64`, `linux-armv7`, `linux-riscv64`, plus `android-arm64`, `android-x64`, `android-armv7`,
+`ios-arm64`, `ios-sim-arm64`, `ios-sim-x64`. Rust triples also work. Cross-packaging needs `--runtime` or
+`RENDRIX_HOME`; a local `engine/target` build is used only for the host. Only Windows x64 is verified on
+hardware.
+
+## Exit codes
+
+`0` success. `1` build, type or runtime error, printed to stderr. `2` unknown command.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `RENDRIX_RUNTIME` | Path to the runtime executable |
+| `RENDRIX_HOME` | Directory holding `runtime/<platform>-<arch>/` |
+| `RENDRIX_DUMP_FRAME=file.png` | Write the frame the window presents |
+| `RENDRIX_TRACE_EVENTS=1` | Log window events |
+| `RENDRIX_REDUCED_MOTION=1`, `RENDRIX_CONTRAST_MORE=1` | Answer those media queries |

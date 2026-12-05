@@ -14,7 +14,7 @@
   "bin": {
     "rendrix": "bin/rendrix.mjs"
   },
-  "files": ["bin", "src", "templates", "README.md"],
+  "files": ["bin", "src", "docs", "templates", "README.md"],
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },
