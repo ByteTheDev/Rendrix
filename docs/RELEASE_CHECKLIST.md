@@ -10,6 +10,18 @@ What CI does **not** do is run the app on macOS/Linux hardware with GPU-visible 
 compatibility matrix keeps describing those platforms as CI-tested but not manually verified until the
 steps below are executed and recorded. Nothing here has been run yet.
 
+## Publishing the CLI with its runtimes
+
+Before `npm publish` in `packages/cli`, stage the release binaries for every desktop target
+(see [BUILDING.md](BUILDING.md#shipping-the-runtime-with-the-cli)):
+
+1. Build `rendrix-runtime` in release mode on each platform (Windows x64/x86/arm64, macOS x64/arm64,
+   Linux x64/x86/arm64/armv7/riscv64) and collect the binaries.
+2. `node scripts/stage-cli-runtime.mjs <key>=<path> ...` for each one, then `node scripts/stage-cli-runtime.mjs --check`
+   must list all ten desktop keys with no warning.
+3. `npm pack --dry-run` in `packages/cli` lists `runtime/<key>/rendrix-runtime[.exe]` for each key.
+4. Publish. `postpack` removes the staged copies.
+
 ## macOS manual run
 
 Prerequisites: a Mac with Xcode command-line tools and Rust stable.

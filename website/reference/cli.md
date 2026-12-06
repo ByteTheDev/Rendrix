@@ -23,9 +23,11 @@
 
 `win32-x64`, `win32-arm64`, `win32-x86`, `darwin-x64`, `darwin-arm64`, `linux-x64`, `linux-x86`,
 `linux-arm64`, `linux-armv7`, `linux-riscv64`, plus `android-arm64`, `android-x64`, `android-armv7`,
-`ios-arm64`, `ios-sim-arm64`, `ios-sim-x64`. Rust triples also work. Cross-packaging needs `--runtime` or
-`RENDRIX_HOME`; a local `engine/target` build is used only for the host. Only Windows x64 is verified on
-hardware.
+`ios-arm64`, `ios-sim-arm64`, `ios-sim-x64`. Rust triples also work. The npm package ships the desktop runtimes
+(`runtime/<key>/`), so desktop cross-packaging needs no extra flags when the target is among them. Otherwise
+cross-packaging needs `--runtime` or `RENDRIX_HOME`; a local `engine/target` build is used only for the host.
+Mobile runtimes are never shipped and always come from `RENDRIX_HOME` or a local build. Only Windows x64 is verified
+on hardware.
 
 ## Exit codes
 
@@ -35,7 +37,7 @@ hardware.
 
 | Variable | Effect |
 |---|---|
-| `RENDRIX_RUNTIME` | Path to the runtime executable |
+| `RENDRIX_RUNTIME` | Path to the runtime executable (overrides the shipped runtime) |
 | `RENDRIX_HOME` | Directory holding `runtime/<platform>-<arch>/` |
 | `RENDRIX_DUMP_FRAME=file.png` | Write the frame the window presents |
 | `RENDRIX_TRACE_EVENTS=1` | Log window events |

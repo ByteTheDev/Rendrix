@@ -15,8 +15,9 @@ irm https://rendrix.pages.dev/install.ps1 | iex
 ```
 
 Both install the CLI with npm (`npm install -g @renasine-studios/rendrix`, Node.js 18 or newer) and then ask:
-**Do you want to install the MCP server?** Nothing is configured unless you answer yes. The native runtime is
-built separately; see [Quickstart](quickstart.md).
+**Do you want to install the MCP server?** Nothing is configured unless you answer yes. The package ships the
+native runtime for each desktop platform it is published for, so no Rust toolchain is needed to build or run apps.
+Building the runtime is only required when working from a repository checkout; see [Quickstart](quickstart.md).
 
 ## MCP server
 

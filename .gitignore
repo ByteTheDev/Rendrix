@@ -14,6 +14,9 @@ release/
 # Copied into the CLI package by prepack
 packages/cli/native/
 
+# Desktop runtimes staged into the CLI package for a publish (scripts/stage-cli-runtime.mjs)
+packages/cli/runtime/
+
 # Release archive built by `bun run release:archive`
 packages/cli/release/
 smoke-report.json

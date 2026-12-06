@@ -16,8 +16,8 @@ npm run runtime                                  # cargo build --release -p rend
 node packages/cli/bin/rendrix.mjs doctor
 ```
 
-The CLI looks for the runtime in `RENDRIX_RUNTIME`, then `engine/target/{release,debug}`, then
-`$RENDRIX_HOME/runtime/<platform>-<arch>/`.
+The CLI looks for the runtime in `RENDRIX_RUNTIME`, then the copy shipped in the npm package
+(`runtime/<platform>-<arch>/`), then `engine/target/{release,debug}`, then `$RENDRIX_HOME/runtime/<platform>-<arch>/`.
 
 ## Create an app
 

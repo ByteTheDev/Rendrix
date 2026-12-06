@@ -14,8 +14,10 @@
   "bin": {
     "rendrix": "bin/rendrix.mjs"
   },
-  "files": ["bin", "src", "docs", "templates", "README.md"],
+  "files": ["bin", "src", "docs", "templates", "runtime", "README.md"],
   "scripts": {
+    "prepack": "node ../../scripts/stage-cli-runtime.mjs --prepack",
+    "postpack": "node ../../scripts/stage-cli-runtime.mjs --clean",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

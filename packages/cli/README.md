@@ -17,8 +17,9 @@ rendrix mcp             # serve the documentation to AI agents (MCP over stdio)
 rendrix setup           # asks whether to add that MCP server to Claude Code or Cursor
 ```
 
-The CLI drives the Rust runtime (`rendrix-runtime`). It looks for it in `RENDRIX_RUNTIME`, then
-`engine/target/{release,debug}`, then `$RENDRIX_HOME/runtime/<platform>-<arch>/`. Build it with
+The CLI drives the Rust runtime (`rendrix-runtime`). The published package ships it under
+`runtime/<platform>-<arch>/`; the CLI looks there after `RENDRIX_RUNTIME`, and before `engine/target/{release,debug}`
+and `$RENDRIX_HOME/runtime/<platform>-<arch>/`. In a repository checkout, build it with
 `cargo build --release -p rendrix-runtime --manifest-path engine/Cargo.toml`.
 
 `rendrix build` compiles every module to ES2022 JavaScript (the runtime never sees TypeScript), resolves

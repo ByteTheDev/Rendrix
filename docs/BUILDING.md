@@ -21,8 +21,26 @@ cargo test --workspace                      # 410 Rust tests / 2 ignored in the 
 cargo build --release -p rendrix-runtime    # engine/target/release/rendrix-runtime[.exe]
 ```
 
-The CLI finds the runtime through `RENDRIX_RUNTIME`, then `engine/target/{release,debug}`, then
+The CLI finds the runtime through `RENDRIX_RUNTIME`, then the copy shipped in the npm package
+(`packages/cli/runtime/<platform>-<arch>/` in a publish build), then `engine/target/{release,debug}`, then
 `$RENDRIX_HOME/runtime/<platform>-<arch>/`.
+
+### Shipping the runtime with the CLI
+
+`@renasine-studios/rendrix` ships the desktop runtimes so that an npm install runs apps without Rust. Before
+`npm publish` (or `npm pack`) in `packages/cli`, stage one binary per desktop target:
+
+```sh
+# on each build machine, after `cargo build --release -p rendrix-runtime`:
+node scripts/stage-cli-runtime.mjs                                  # host build → runtime/<host key>/
+# on the release machine, gather every desktop binary and stage them by key:
+node scripts/stage-cli-runtime.mjs win32-x64=dl/win32-x64/rendrix-runtime.exe linux-x64=dl/linux-x64/rendrix-runtime ...
+node scripts/stage-cli-runtime.mjs --check                          # what is staged, and what is missing
+```
+
+`packages/cli`'s `prepack` runs `--prepack`: it stages the host build only when nothing is staged yet, then fails
+if no desktop runtime is present, so a publish never silently ships an app-less CLI. `postpack` removes the staged
+copies again. Mobile runtimes are not shipped; they are built with `scripts/build-mobile-runtime.mjs`.
 
 Android and iOS runtimes are cross-built separately; see [MOBILE.md](MOBILE.md).
 

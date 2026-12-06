@@ -17,6 +17,8 @@ import { mobileConfig, writeApk, writeIosApp, signIosApp, writeIpa, androidSdkRo
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cliRoot = path.resolve(here, '..', '..');
 const repoRoot = path.resolve(cliRoot, '..', '..');
+/** Desktop runtimes shipped inside the CLI package: `runtime/<target key>/rendrix-runtime[.exe]`. */
+export const bundledRuntimeDir = path.join(cliRoot, 'runtime');
 
 // Keep the original public imports working for consumers of this module.
 export { MAGIC, packExecutable };
@@ -28,16 +30,21 @@ const warn = s => console.warn(color(33, '!'), s);
 const fail = s => console.error(color(31, '✗'), s);
 
 /**
- * Locate a prebuilt runtime for `target`. Local `engine/target` builds are host-only: when
- * cross-packaging we must not silently embed a binary for the wrong OS/architecture, so only
- * an explicit RENDRIX_RUNTIME / --runtime path or a RENDRIX_HOME distribution is considered.
+ * Locate a runtime for `target`, in this order:
+ *   1. RENDRIX_RUNTIME (desktop override, also set by --runtime),
+ *   2. the runtime shipped with the CLI package (`bundleDir/<target key>/`), which is keyed by
+ *      target so it is correct for cross-packaging too,
+ *   3. local `engine/target` builds, host-only: when cross-packaging we must not silently embed a
+ *      binary for the wrong OS/architecture,
+ *   4. a RENDRIX_HOME distribution.
  */
-export function findRuntime(target = currentTarget()) {
+export function findRuntime(target = currentTarget(), { bundleDir = bundledRuntimeDir } = {}) {
   if (target.platform === 'android' || target.platform === 'ios') return findMobileRuntime(target);
   const binary = 'rendrix-runtime' + target.exe;
   const cross = isCrossTarget(target);
   const candidates = [
     process.env.RENDRIX_RUNTIME,
+    path.join(bundleDir, target.key, binary),
     !cross && path.join(repoRoot, 'engine', 'target', 'release', binary),
     !cross && path.join(repoRoot, 'engine', 'target', 'debug', binary),
     process.env.RENDRIX_HOME && path.join(process.env.RENDRIX_HOME, 'runtime', target.key, binary),
@@ -66,7 +73,7 @@ function needRuntime(target) {
     }
     const hint = target && isCrossTarget(target)
       ? `No runtime for ${target.key} was found. Set RENDRIX_HOME to a distribution containing runtime/${target.key}/, or pass --runtime /path/to/rendrix-runtime${target.exe}. Local engine/target builds are host-only.`
-      : 'The Rendrix runtime is not built. Run `cargo build --release -p rendrix-runtime --manifest-path engine/Cargo.toml`, or set RENDRIX_RUNTIME to a rendrix-runtime executable. `rendrix doctor` shows what was searched.';
+      : `No Rendrix runtime was found for ${target.key}. The npm package ships one under runtime/${target.key}/ (reinstall with npm i -g @renasine-studios/rendrix); from a repository checkout, run \`npm run runtime\`, or set RENDRIX_RUNTIME to a rendrix-runtime executable. \`rendrix doctor\` shows what was searched.`;
     throw new BuildError(hint);
   }
   return rt;
@@ -395,7 +402,7 @@ export async function doctor(dir) {
   try { tsv = (await import('typescript')).default.version; } catch { /* reported below */ }
   row(!!tsv, 'TypeScript compiler', tsv || 'not installed (npm i -D typescript)');
   const rt = findRuntime();
-  row(!!rt, 'Rendrix runtime', rt || 'not found. Build with: cargo build --release -p rendrix-runtime --manifest-path engine/Cargo.toml (or set RENDRIX_RUNTIME)');
+  row(!!rt, 'Rendrix runtime', rt || 'not found. Reinstall the CLI (npm i -g @renasine-studios/rendrix), or from a checkout run: npm run runtime (or set RENDRIX_RUNTIME)');
   row(true, 'release targets', `${currentTarget().key} (host); packaging: ${supportedTargets().join(', ')}`);
   if (rt) {
     const r = spawnSync(rt, ['doctor'], { encoding: 'utf8' });

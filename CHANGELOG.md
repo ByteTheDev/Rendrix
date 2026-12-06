@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **The CLI ships with the runtime.** `@renasine-studios/rendrix` includes the desktop `rendrix-runtime` for every
+  desktop target under `runtime/<platform>-<arch>/`, so `npm install -g` runs and packages apps without a Rust
+  toolchain. The CLI looks there after `RENDRIX_RUNTIME`. Staging is done by `scripts/stage-cli-runtime.mjs`
+  (run on `prepack`, removed on `postpack`); see `docs/BUILDING.md`.
+
 ## 0.5.3 — Desktop services, mobile support, range input, table spans and container units
 
 ### Added
