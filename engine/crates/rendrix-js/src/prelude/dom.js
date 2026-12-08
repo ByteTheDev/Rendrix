@@ -704,6 +704,51 @@ function validityStateFor(el) {
   }
   return { valid: true, valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false, rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false, customError: false };
 }
+// The message a browser shows for the first failing constraint, in its own wording.
+function validationMessageFor(el) {
+  const custom = customValidityMsg.get(el);
+  if (custom) return custom;
+  const v = validityStateFor(el);
+  if (v.valid) return '';
+  const len = [...(el.value || '')].length;
+  const attr = n => el.getAttribute(n);
+  if (v.valueMissing) return el.localName === 'select' ? 'Please select an item in the list.' : 'Please fill out this field.';
+  if (v.typeMismatch) {
+    const t = (el.type || '').toLowerCase();
+    if (t === 'email') return 'Please enter an email address.';
+    if (t === 'url') return 'Please enter a URL.';
+    return 'Please enter a valid value.';
+  }
+  if (v.badInput) return 'Please enter a number.';
+  if (v.patternMismatch) return `Please match the requested format${attr('pattern') ? `: ${attr('pattern')}` : ''}.`;
+  if (v.tooLong) {
+    const max = attr('maxlength');
+    return `Please shorten this text to ${max} characters or less (you are currently using ${len} characters).`;
+  }
+  if (v.tooShort) {
+    const min = attr('minlength');
+    return `Please lengthen this text to ${min} characters or more (you are currently using ${len} characters).`;
+  }
+  if (v.rangeUnderflow) return `Value must be greater than or equal to ${attr('min')}.`;
+  if (v.rangeOverflow) return `Value must be less than or equal to ${attr('max')}.`;
+  if (v.stepMismatch) return 'Please enter a valid value.';
+  return 'Please enter a valid value.';
+}
+
+// Show the engine-painted bubble and hide it again on the first `input` or `blur`, as browsers do.
+function showValidationBubble(el) {
+  const message = validationMessageFor(el);
+  if (!message) return;
+  try { N('show_validation', el[ID], message); } catch (_) { return; }
+  const hide = () => {
+    try { N('dismiss_validation', el[ID]); } catch (_) {}
+    el.removeEventListener('input', hide);
+    el.removeEventListener('blur', hide);
+  };
+  el.addEventListener('input', hide);
+  el.addEventListener('blur', hide);
+}
+
 function checkValidityOf(el) {
   const v = validityStateFor(el);
   if (v.valid) return true;
@@ -712,7 +757,10 @@ function checkValidityOf(el) {
 }
 function reportValidityOf(el) {
   const ok = checkValidityOf(el);
-  if (!ok) { try { if (el.focus) el.focus(); } catch (_) {} }
+  if (!ok) {
+    try { if (el.focus) el.focus(); } catch (_) {}
+    showValidationBubble(el);
+  }
   return ok;
 }
 
@@ -878,7 +926,7 @@ class HTMLInputElement extends HTMLElement {
   set files(v) { this._files = v; }
   get labels() { return NodeList.from([]); }
   get validity() { return validityStateFor(this); }
-  get validationMessage() { return customValidityMsg.get(this) || ''; }
+  get validationMessage() { return validationMessageFor(this); }
   get willValidate() { const t = (this.type || '').toLowerCase(); return !this.disabled && !['hidden', 'button', 'reset', 'submit', 'image'].includes(t); }
   checkValidity() { return checkValidityOf(this); }
   reportValidity() { return reportValidityOf(this); }
@@ -970,7 +1018,7 @@ class HTMLFormElement extends HTMLElement {
   get length() { return this.elements.length; }
   submit() { /* no navigation in Rendrix */ }
   requestSubmit(submitter) {
-    if (!this.hasAttribute('novalidate') && !this.checkValidity()) return;
+    if (!this.hasAttribute('novalidate') && !this.reportValidity()) return;
     const ev = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null });
     this.dispatchEvent(ev);
   }
@@ -994,7 +1042,11 @@ class HTMLFormElement extends HTMLElement {
     const ok = this.checkValidity();
     if (!ok) {
       for (const c of this.elements) {
-        if (c.validity && !c.validity.valid) { try { c.focus(); } catch (_) {} break; }
+        if (c.validity && !c.validity.valid) {
+          try { c.focus(); } catch (_) {}
+          showValidationBubble(c);
+          break;
+        }
       }
     }
     return ok;

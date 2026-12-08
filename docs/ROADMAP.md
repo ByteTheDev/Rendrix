@@ -30,7 +30,7 @@ concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the perf
 4. Web-target gaps: browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage, import cycles, runaway-script interrupt.
 5. Scale measurement: 50k+ nodes and a second machine/GPU.
 6. Compatibility gaps with high web value: `writing-mode`, spatially-varying masks, automatic table
-   column sizing, float text wrap, validation bubble UI.
+   column sizing.
 7. Ecosystem: make the experimental React adapter's integration test green, and build an overlay inspector on top of the existing `--inspect` snapshot.
 
 ## Phase 0 — Stabilize and measure
@@ -98,7 +98,7 @@ Thresholds, `rootMargin` and per-frame delivery, with observer tests in `rendrix
 ### R3.3 Form controls — partial
 Undo/redo, full constraint validation API, select popup and keyboard navigation, file and date pickers,
 `stepUp`/`stepDown`/`valueAsDate`, native file drops and the range input (0.5.2) are in. Open: visual
-validation bubble UI, script-synthesized draggable-element DnD.
+script-synthesized draggable-element DnD.
 
 ### R3.4 CSS gaps — partial
 Landed: `:has()`, `@supports` (real evaluation), `@layer` (reversed for `!important`), `@container` size
