@@ -27,12 +27,45 @@ pub struct InlineRun {
     pub is_break: bool,
 }
 
+/// One horizontal band where a float narrows a paragraph's line boxes: the vertical extent
+/// (`top`..`bottom`, paragraph-local) and the insets a float occupies on each side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatBand {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+}
+
+/// The floats a paragraph flows around, as bands sorted by `top` and non-overlapping.
+///
+/// The engine builds this after floats are placed; a paragraph without floats carries `None` and
+/// pays nothing, so the common text path is unchanged.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FloatWrap {
+    pub bands: Vec<FloatBand>,
+}
+
+impl FloatWrap {
+    /// Insets `(left, right)` at a paragraph-local y.
+    pub fn insets_at(&self, y: f32) -> (f32, f32) {
+        self.bands.iter().find(|b| y >= b.top && y < b.bottom).map(|b| (b.left, b.right)).unwrap_or((0.0, 0.0))
+    }
+
+    /// Paragraph-local bottom of the band covering `y`, if any.
+    pub fn bottom_at(&self, y: f32) -> Option<f32> {
+        self.bands.iter().find(|b| y >= b.top && y < b.bottom).map(|b| b.bottom)
+    }
+}
+
 /// The inline content of a block: runs flowed and wrapped as one paragraph.
 #[derive(Debug, Clone)]
 pub struct InlineContent {
     pub runs: Vec<InlineRun>,
     /// The block's own style: text-align, white-space, line-height strut.
     pub container: Arc<ComputedStyle>,
+    /// Floats these lines have to flow around, when the block sits beside one.
+    pub float_wrap: Option<Arc<FloatWrap>>,
     /// Memoized [`InlineContent::key`]. Content is built once per change and never
     /// mutated in place (edits construct a fresh `InlineContent`), so hashing once
     /// per object caps full-content hashing at one per text item per frame max:
@@ -58,7 +91,12 @@ fn hash_line_height(h: &LineHeight, state: &mut impl Hasher) {
 impl InlineContent {
     /// Build inline content with an empty key cache.
     pub fn new(runs: Vec<InlineRun>, container: Arc<ComputedStyle>) -> Self {
-        InlineContent { runs, container, key_cache: std::sync::OnceLock::new() }
+        InlineContent { runs, container, float_wrap: None, key_cache: std::sync::OnceLock::new() }
+    }
+
+    /// The same content with the floats its lines have to flow around.
+    pub fn with_float_wrap(self, wrap: Arc<FloatWrap>) -> Self {
+        InlineContent { float_wrap: Some(wrap), key_cache: std::sync::OnceLock::new(), ..self }
     }
 
     /// A hash over everything that affects measurement. Equal keys ⇒ equal measurements.
@@ -71,6 +109,14 @@ impl InlineContent {
 
     fn compute_key(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(w) = &self.float_wrap {
+            for b in &w.bands {
+                b.top.to_bits().hash(&mut h);
+                b.bottom.to_bits().hash(&mut h);
+                b.left.to_bits().hash(&mut h);
+                b.right.to_bits().hash(&mut h);
+            }
+        }
         for r in &self.runs {
             r.text.hash(&mut h);
             r.is_break.hash(&mut h);

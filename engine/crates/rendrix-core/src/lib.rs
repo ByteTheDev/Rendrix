@@ -572,7 +572,9 @@ impl Engine {
                         self.stats.last_taffy_layout_micros +=
                             t1.elapsed().saturating_sub(box_elapsed).as_micros() as u64;
                         self.layout_tree = Some(tree);
-                        self.apply_float_clear();
+                        if self.apply_float_clear() {
+                            self.relayout_after_float_wrap();
+                        }
                     }
                     // else: `tree` may have been partially drained into the reuse pool, so it
                     // is dropped here and the full rebuild below replaces it.
@@ -605,7 +607,9 @@ impl Engine {
                     self.layout_result = self.layout.layout(&tree, self.viewport, &mut Measurer(&self.text));
                     self.stats.last_taffy_layout_micros += t_taffy.elapsed().as_micros() as u64;
                     self.layout_tree = Some(tree);
-                    self.apply_float_clear();
+                    if self.apply_float_clear() {
+                        self.relayout_after_float_wrap();
+                    }
                 } else {
                     self.layout_tree = None;
                     self.layout_result = LayoutResult::default();
@@ -777,9 +781,19 @@ impl Engine {
     /// width (auto-width floats size like blocks), containers do not auto-expand around
     /// floats, floats never interact across containing blocks, and inline content does not
     /// wrap around a float.
-    pub(crate) fn apply_float_clear(&mut self) {
-        if let Some(tree) = self.layout_tree.as_ref() {
-            apply_float_clear(tree, &mut self.layout_result);
+    pub(crate) fn apply_float_clear(&mut self) -> bool {
+        match self.layout_tree.as_mut() {
+            Some(tree) => apply_float_clear(tree, &mut self.layout_result),
+            None => false,
+        }
+    }
+
+    /// Re-run layout once after floats changed a text block's wrap: line widths moved, so the
+    /// heights Taffy computed are stale. Only reached when a float actually overlaps text.
+    fn relayout_after_float_wrap(&mut self) {
+        if let Some(tree) = self.layout_tree.as_mut() {
+            self.layout_result = self.layout.layout(tree, self.viewport, &mut Measurer(&self.text));
+            self.apply_float_clear();
         }
     }
 
@@ -1367,10 +1381,13 @@ impl Engine {
 
 /// One containing block of the float/clear post-pass; see
 /// [`Engine::apply_float_clear`].
-fn apply_float_clear(tree: &LayoutNode, out: &mut LayoutResult) {
+///
+/// Returns whether a text block's float wrap changed, in which case the caller has to lay the
+/// tree out once more (the wrap changes line widths, so heights and positions depend on it).
+fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
     use rendrix_css::{Clear, Float};
 
-    fn adjust(parent: &LayoutNode, out: &mut LayoutResult) {
+    fn adjust(parent: &mut LayoutNode, out: &mut LayoutResult) -> bool {
         // Floats and clears only re-arrange a container's own children. When none of this
         // parent's children float or clear, the pass is a no-op for it: skip the child
         // collect + sort entirely (the per-parent sort was a whole-tree cost on every
@@ -1379,10 +1396,7 @@ fn apply_float_clear(tree: &LayoutNode, out: &mut LayoutResult) {
             c.style.float != Float::None || c.style.clear != Clear::None
         });
         if !relevant {
-            for c in &parent.children {
-                adjust(c, out);
-            }
-            return;
+            return parent.children.iter_mut().fold(false, |changed, c| adjust(c, out) || changed);
         }
         if let Some(pbox) = out.boxes.get(&parent.id).copied() {
             let cx = pbox.border[3] + pbox.padding[3];
@@ -1398,11 +1412,15 @@ fn apply_float_clear(tree: &LayoutNode, out: &mut LayoutResult) {
                 .collect();
             kids.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.2.partial_cmp(&b.2).unwrap()));
             let mut push = 0.0f32;
+            // Floats are out of flow: their space is handed back to the siblings after them, which
+            // is what lets text start at the top of the block and flow *beside* the float.
+            let mut pull = 0.0f32;
             let (mut left_bottom, mut right_bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
             for (id, _, _) in kids {
                 let Some(st) = parent.children.iter().find(|c| c.id == id).map(|c| c.style.clone()) else { continue };
+                let floating = st.float != Float::None;
                 let Some(b) = out.boxes.get_mut(&id) else { continue };
-                b.y += push;
+                b.y += push - if floating { 0.0 } else { pull };
                 let req = match st.clear {
                     Clear::Left => left_bottom,
                     Clear::Right => right_bottom,
@@ -1418,21 +1436,135 @@ fn apply_float_clear(tree: &LayoutNode, out: &mut LayoutResult) {
                     Float::Left => {
                         b.x = cx;
                         left_bottom = left_bottom.max(b.y + b.height);
+                        pull += b.height;
                     }
                     Float::Right => {
                         b.x = cx + cw - b.width;
                         right_bottom = right_bottom.max(b.y + b.height);
+                        pull += b.height;
                     }
                     Float::None => {}
                 }
             }
         }
-        for c in &parent.children {
-            adjust(c, out);
+        let mut changed = wrap_text_around_floats(parent, out);
+        // A block that only wrapped floats keeps the content height its in-flow children need,
+        // even though the floats now sit beside them (browsers exclude floats from auto height).
+        {
+            if let Some(pb) = out.boxes.get(&parent.id).copied() {
+                if matches!(parent.style.height, rendrix_css::Dim::Auto) {
+                    let mut bottom = 0.0f32;
+                    for c in &parent.children {
+                        if c.style.float != Float::None {
+                            continue;
+                        }
+                        if let Some(b) = out.boxes.get(&c.id) {
+                            bottom = bottom.max(b.y + b.height);
+                        }
+                    }
+                    if bottom > 0.0 {
+                        let height = bottom + pb.padding[2] + pb.border[2];
+                        if let Some(b) = out.boxes.get_mut(&parent.id) {
+                            b.height = height;
+                        }
+                    }
+                }
+            }
         }
+        for c in &mut parent.children {
+            changed |= adjust(c, out);
+        }
+        changed
     }
 
-    adjust(tree, out);
+    adjust(tree, out)
+}
+
+/// Give the text inside a block that sits next to floats the exclusion bands its lines flow
+/// around, in paragraph coordinates. Only the `float: left | right` boxes of this block are
+/// considered (floats never reach across containing blocks), which is the common case: text after
+/// a floated image or callout in the same block.
+fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult) -> bool {
+    use rendrix_css::Float;
+
+    let floats: Vec<([f32; 2], f32, f32, Float)> = parent
+        .children
+        .iter()
+        .filter(|c| c.style.float != Float::None)
+        .filter_map(|c| out.boxes.get(&c.id).map(|b| ([b.x, b.y], b.width, b.height, c.style.float)))
+        .collect();
+    if floats.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for child in &mut parent.children {
+        changed |= wrap_subtree(child, &floats, out);
+    }
+    changed
+}
+
+/// Apply the bands to every text node under `node`, accumulating offsets so the bands land in the
+/// text node's own paragraph coordinates.
+fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_css::Float)], out: &LayoutResult) -> bool {
+    use rendrix_css::Float;
+    use rendrix_layout::{FloatBand, FloatWrap};
+
+    let Some(b) = out.boxes.get(&node.id).copied() else { return false };
+    let content_x = b.x + b.border[3] + b.padding[3];
+    let content_y = b.y + b.border[0] + b.padding[0];
+    let mut changed = false;
+    match &mut node.kind {
+        rendrix_layout::LayoutKind::Text(content) => {
+            let mut bands: Vec<FloatBand> = Vec::new();
+            for &([fx, fy], fw, fh, side) in floats {
+                let top = fy - content_y;
+                let bottom = top + fh;
+                if bottom <= 0.0 {
+                    continue;
+                }
+                let left = if side == Float::Left { (fx + fw - content_x).max(0.0) } else { 0.0 };
+                let right = if side == Float::Right { (content_x + b.width - fx).max(0.0) } else { 0.0 };
+                if left > 0.0 || right > 0.0 {
+                    bands.push(FloatBand { top: top.max(0.0), bottom, left, right });
+                }
+            }
+            if bands.is_empty() {
+                return false;
+            }
+            bands.sort_by(|a, b| a.top.total_cmp(&b.top));
+            // Merge overlapping floats into non-overlapping bands: a line beside two floats gets the
+            // wider of the two insets on each side.
+            let mut merged: Vec<FloatBand> = Vec::with_capacity(bands.len());
+            for band in bands {
+                match merged.last_mut() {
+                    Some(last) if band.top < last.bottom => {
+                        let old_bottom = last.bottom;
+                        last.bottom = last.bottom.max(band.bottom);
+                        last.left = last.left.max(band.left);
+                        last.right = last.right.max(band.right);
+                        if band.bottom > old_bottom {
+                            last.bottom = band.bottom;
+                        }
+                    }
+                    _ => merged.push(band),
+                }
+            }
+            let previous = content.float_wrap.as_deref().cloned().unwrap_or_default();
+            if previous.bands != merged {
+                let wrap = std::sync::Arc::new(FloatWrap { bands: merged });
+                if let rendrix_layout::LayoutKind::Text(slot) = &mut node.kind {
+                    *slot = std::sync::Arc::new((**slot).clone().with_float_wrap(wrap));
+                }
+                changed = true;
+            }
+        }
+        _ => {
+            for child in &mut node.children {
+                changed |= wrap_subtree(child, floats, out);
+            }
+        }
+    }
+    changed
 }
 
 fn serialize_filter(ops: &[rendrix_css::FilterOp]) -> String {

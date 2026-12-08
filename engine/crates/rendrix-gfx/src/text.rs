@@ -6,7 +6,7 @@
 use cosmic_text::{Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight, Wrap};
 use cosmic_text::fontdb;
 use rendrix_css::{FontStyle, TextAlign, TextTransform, WhiteSpace, WordBreak};
-use rendrix_layout::{InlineContent, TextMeasurer};
+use rendrix_layout::{FloatWrap, InlineContent, InlineRun, TextMeasurer};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,7 +39,11 @@ pub struct Paragraph {
     pub glyphs: Vec<GlyphInfo>,
     pub segments: Vec<Segment>,
     pub text: String,
-    buffer: Buffer,
+    buffer: Option<Buffer>,
+    /// True when the lines flow around floats. Such a paragraph carries no single shaped buffer:
+    /// every glyph has its final position and an absolute byte offset, so caret, hit testing and
+    /// selection are answered from the glyphs themselves.
+    pub float_wrapped: bool,
     /// Byte offset in `text` where each cosmic line (split on '\n') starts.
     line_starts: Vec<usize>,
     /// Width constraint the buffer was shaped with (`None` = unconstrained).
@@ -382,6 +386,144 @@ fn content_text(content: &InlineContent) -> String {
         .collect()
 }
 
+/// Caret `(x, top, height)` for a byte offset in a float-wrapped paragraph.
+fn caret_in_glyphs(p: &Paragraph, byte: usize, fallback_h: f32) -> (f32, f32, f32) {
+    let mut best: Option<(f32, f32, f32)> = None;
+    for g in &p.glyphs {
+        if g.glyph.start <= byte && byte <= g.glyph.end {
+            let (top, height) = line_box(p, g.line_y, fallback_h);
+            let x = if byte >= g.glyph.end { g.glyph.x + g.glyph.w } else { g.glyph.x };
+            best = Some((x, top, height));
+            if byte < g.glyph.end {
+                break;
+            }
+        }
+    }
+    best.unwrap_or_else(|| (0.0, 0.0, fallback_h))
+}
+
+/// Line box `(top, height)` for a baseline y, from the segments shaped on that line.
+fn line_box(p: &Paragraph, line_y: f32, fallback_h: f32) -> (f32, f32) {
+    p.segments
+        .iter()
+        .find(|s| (s.line_y - line_y).abs() < 0.01)
+        .map(|s| (s.line_top, s.line_height))
+        .unwrap_or((line_y, fallback_h))
+}
+
+/// Byte offset nearest a point in a float-wrapped paragraph.
+fn hit_glyphs(p: &Paragraph, x: f32, y: f32) -> usize {
+    let mut first = usize::MAX;
+    let mut last = 0usize;
+    for g in &p.glyphs {
+        let (top, height) = line_box(p, g.line_y, 0.0);
+        if y >= top && y < top + height {
+            first = first.min(g.glyph.start);
+            last = last.max(g.glyph.end);
+            if x < g.glyph.x + g.glyph.w / 2.0 {
+                return g.glyph.start;
+            }
+        } else if y < top && first != usize::MAX {
+            return first;
+        }
+    }
+    if first == usize::MAX {
+        if y < 0.0 {
+            0
+        } else {
+            p.text.len()
+        }
+    } else if x >= 0.0 {
+        last
+    } else {
+        first
+    }
+}
+
+/// Selection rectangles `(x, top, w, height)` for a byte range in a float-wrapped paragraph.
+fn selection_rects_glyphs(p: &Paragraph, start: usize, end: usize) -> Vec<[f32; 4]> {
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    for line in float_lines(p) {
+        let (mut x0, mut x1): (Option<f32>, f32) = (None, 0.0);
+        for g in &p.glyphs[line.first..] {
+            if g.line_y != line.line_y {
+                break;
+            }
+            let (gs, ge) = (g.glyph.start, g.glyph.end);
+            if ge > start && gs < end {
+                x0.get_or_insert(g.glyph.x);
+                x1 = g.glyph.x + g.glyph.w;
+            }
+        }
+        if let Some(x0) = x0 {
+            if x1 > x0 {
+                out.push([x0, line.top, x1 - x0, line.height]);
+            }
+        }
+    }
+    out
+}
+
+/// One visual line of a shaped paragraph, in paragraph-local coordinates.
+struct FloatLine {
+    /// Index of the line's first glyph.
+    first: usize,
+    /// Baseline y of the line.
+    line_y: f32,
+    top: f32,
+    height: f32,
+}
+
+/// Group a paragraph's glyphs into visual lines (glyphs are emitted line by line), taking the
+/// line box from the first segment on each line.
+fn float_lines(p: &Paragraph) -> Vec<FloatLine> {
+    let mut lines: Vec<FloatLine> = Vec::new();
+    for (i, g) in p.glyphs.iter().enumerate() {
+        match lines.last() {
+            Some(l) if (l.line_y - g.line_y).abs() < 0.01 => {}
+            _ => lines.push(FloatLine { first: i, line_y: g.line_y, top: g.line_y, height: 0.0 }),
+        }
+    }
+    let mut seen = 0usize;
+    for s in &p.segments {
+        if seen >= lines.len() {
+            break;
+        }
+        if (lines[seen].line_y - s.line_y).abs() < 0.01 {
+            lines[seen].top = s.line_top;
+            lines[seen].height = s.line_height;
+            seen += 1;
+            while seen < lines.len() && (lines[seen].line_y - s.line_y).abs() < 0.01 {
+                // A line with several runs: only the first sets its box.
+                seen += 1;
+            }
+        }
+    }
+    lines
+}
+
+/// The content from `offset` bytes into its text, without any float profile. Line boundaries are
+/// byte boundaries of the run text, so slicing runs there never splits a character.
+fn slice_content(content: &InlineContent, offset: usize) -> InlineContent {
+    let mut runs = Vec::new();
+    let mut seen = 0usize;
+    for r in &content.runs {
+        let len = if r.is_break { 1 } else { r.text.len() };
+        if seen + len <= offset {
+            seen += len;
+            continue;
+        }
+        if seen >= offset {
+            runs.push(r.clone());
+        } else {
+            let cut = offset - seen;
+            runs.push(InlineRun { text: r.text[cut..].to_string(), style: r.style.clone(), node: r.node, is_break: false });
+        }
+        seen += len;
+    }
+    InlineContent::new(runs, content.container.clone())
+}
+
 /// Map a CSS font-family list onto a cosmic-text family, given the set of family names
 /// installed in the font DB. Free-standing so worker threads (no `TextSystem`) resolve
 /// families identically to the owning thread.
@@ -526,7 +668,7 @@ fn finish_paragraph(buffer: Buffer, text: &str, width: Option<f32>) -> Paragraph
         }
     }
     // Empty content has no height; an explicit trailing newline still occupies a line.
-    Paragraph { width: max_w, height, line_count, glyphs, segments, text: text.to_string(), buffer, line_starts, wrap: width }
+    Paragraph { width: max_w, height, line_count, glyphs, segments, text: text.to_string(), buffer: Some(buffer), float_wrapped: false, line_starts, wrap: width }
 }
 
 impl TextSystem {
@@ -542,15 +684,24 @@ impl TextSystem {
     /// the cost. `shape_count` counts full shapes; `rewrap_count` counts clone+rewraps.
     fn build(&mut self, content: &InlineContent, width: Option<f32>) -> Rc<Paragraph> {
         self.ensure_loaded();
+        if let (Some(width), Some(wrap)) = (width, content.float_wrap.as_deref()) {
+            // Byte offsets from shaping only map back onto the runs while no `text-transform`
+            // rewrites the text, so transformed text simply does not wrap around floats.
+            if !wrap.bands.is_empty() && content.runs.iter().all(|r| matches!(r.style.text_transform, TextTransform::None)) {
+                return self.build_wrapped(content, width, wrap);
+            }
+        }
         let key = content.key();
         if let Some(t) = self.templates.get_mut(&key) {
             self.clock = self.clock.wrapping_add(1);
             t.last_used = self.clock;
-            let t0 = std::time::Instant::now();
-            let para = Rc::new(rewrap_paragraph(&t.para.buffer, &mut self.fonts, content, width));
-            self.rewrap_count += 1;
-            self.rewrap_nanos += t0.elapsed().as_nanos() as u64;
-            return para;
+            if let Some(template) = t.para.buffer.as_ref() {
+                let t0 = std::time::Instant::now();
+                let para = Rc::new(rewrap_paragraph(template, &mut self.fonts, content, width));
+                self.rewrap_count += 1;
+                self.rewrap_nanos += t0.elapsed().as_nanos() as u64;
+                return para;
+            }
         }
         let t0 = std::time::Instant::now();
         let para = Rc::new(shape_paragraph(&mut self.fonts, &self.installed, content, width));
@@ -647,7 +798,8 @@ impl TextSystem {
                         // None, so the unconstrained shape above already covers it.
                         let zero = if content_wrap(content).0 { None } else {
                             let t1 = std::time::Instant::now();
-                            let p = rewrap_paragraph(&natural.buffer, &mut fonts, content, Some(0.0));
+                            let Some(template) = natural.buffer.as_ref() else { continue };
+                            let p = rewrap_paragraph(template, &mut fonts, content, Some(0.0));
                             rewrap_ns += t1.elapsed().as_nanos() as u64;
                             Some(p)
                         };
@@ -725,7 +877,7 @@ impl TextSystem {
         };
         // When the text fits on one line and is left-aligned, the unconstrained layout is identical at
         // any wider width: share it instead of shaping again.
-        if let Some(w) = width {
+        if let (Some(w), None) = (width, content.float_wrap.as_deref().filter(|w| !w.bands.is_empty())) {
             if matches!(content.container.text_align, TextAlign::Left | TextAlign::Start) {
                 let natural = self.paragraph(content, None);
                 if natural.width <= w && natural.line_count <= 1 {
@@ -757,6 +909,76 @@ impl TextSystem {
         p
     }
 
+    /// Build a paragraph whose lines flow around floats.
+    ///
+    /// Each step shapes the remaining text at the width the current float band leaves free, keeps
+    /// the lines that fit inside that band, and continues below it: exactly how a browser places
+    /// line boxes next to a float. Slices are cut on visual-line boundaries, and the composite
+    /// carries per-slice byte ranges so caret, hit and selection stay exact.
+    fn build_wrapped(&mut self, content: &InlineContent, width: f32, wrap: &FloatWrap) -> Rc<Paragraph> {
+        /// Guard against a float profile that never advances the text (a degenerate band).
+        const MAX_SLICES: usize = 64;
+        let text = content_text(content);
+        let mut glyphs: Vec<GlyphInfo> = Vec::new();
+        let mut slices = 0usize;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut y = 0.0f32;
+        let mut max_w = 0.0f32;
+        let mut line_count = 0usize;
+        let mut offset = 0usize;
+        while offset < text.len() && slices < MAX_SLICES {
+            let (left, right) = wrap.insets_at(y);
+            let avail = (width - left - right).max(1.0);
+            let sub = slice_content(content, offset);
+            if sub.runs.is_empty() {
+                break;
+            }
+            let p = self.paragraph(&sub, Some(avail));
+            let lines = float_lines(&p);
+            if lines.is_empty() {
+                break;
+            }
+            let cutoff = wrap.bottom_at(y).map(|b| b - y).unwrap_or(f32::INFINITY);
+            let kept = lines.iter().take_while(|l| l.top + l.height <= cutoff + 0.01).count().max(1).min(lines.len());
+            let last = kept == lines.len();
+            let cut_y = if last { p.height } else { lines[kept].top };
+            let cut_baseline = if last { f32::INFINITY } else { lines[kept].line_y };
+            let end = if last { text.len() } else { offset + p.glyphs[lines[kept].first].glyph.start };
+
+            for g in &p.glyphs {
+                if g.line_y >= cut_baseline {
+                    break;
+                }
+                let mut glyph = g.glyph.clone();
+                glyph.x += left;
+                glyph.y += y;
+                // Byte offsets become absolute in the full text, so positional queries never
+                // need to know which slice a glyph came from.
+                glyph.start += offset;
+                glyph.end += offset;
+                max_w = max_w.max(glyph.x + glyph.w);
+                glyphs.push(GlyphInfo { glyph, line_y: g.line_y + y, run: g.run });
+            }
+            for s in &p.segments {
+                if s.line_y >= cut_baseline {
+                    break;
+                }
+                segments.push(Segment { x: s.x + left, line_y: s.line_y + y, line_top: s.line_top + y, line_height: s.line_height, run: s.run, w: s.w });
+            }
+            line_count += kept;
+            slices += 1;
+            y += cut_y;
+            if last || end <= offset {
+                break;
+            }
+            offset = end;
+        }
+        // The composite's buffer only carries the text for machinery that expects one; all
+        // positional queries go through `chunks`.
+        let carrier = shape_paragraph(&mut self.fonts, &self.installed, &slice_content(content, 0), None);
+        Rc::new(Paragraph { width: max_w, height: y, line_count, glyphs, segments, text, buffer: carrier.buffer, float_wrapped: true, line_starts: carrier.line_starts, wrap: Some(width) })
+    }
+
     /// Caret position (x, top y, height) for a byte offset into the concatenated text.
     pub fn caret(&mut self, content: &InlineContent, width: Option<f32>, byte: usize) -> (f32, f32, f32) {
         let p = self.paragraph(content, width);
@@ -769,10 +991,14 @@ impl TextSystem {
     /// of re-hashing the full text per query.
     pub fn caret_in(&self, p: &Paragraph, byte: usize, fallback_h: f32) -> (f32, f32, f32) {
         let byte = byte.min(p.text.len());
+        if p.float_wrapped {
+            return caret_in_glyphs(p, byte, fallback_h);
+        }
         let line = p.line_starts.iter().rposition(|s| *s <= byte).unwrap_or(0);
         let idx = byte - p.line_starts[line];
+        let Some(buffer) = p.buffer.as_ref() else { return (0.0, 0.0, fallback_h) };
         let mut best: Option<(f32, f32, f32)> = None;
-        for run in p.buffer.layout_runs() {
+        for run in buffer.layout_runs() {
             if run.line_i != line {
                 continue;
             }
@@ -801,7 +1027,11 @@ impl TextSystem {
 
     /// [`hit`](Self::hit) against an already-resolved paragraph.
     pub fn hit_in(&self, p: &Paragraph, x: f32, y: f32) -> usize {
-        match p.buffer.hit(x, y) {
+        if p.float_wrapped {
+            return hit_glyphs(p, x, y);
+        }
+        let Some(buffer) = p.buffer.as_ref() else { return 0 };
+        match buffer.hit(x, y) {
             Some(c) => p.line_starts.get(c.line).copied().unwrap_or(0) + c.index,
             None => p.text.len(),
         }
@@ -817,7 +1047,11 @@ impl TextSystem {
     pub fn selection_rects_in(&self, p: &Paragraph, start: usize, end: usize) -> Vec<[f32; 4]> {
         let (start, end) = (start.min(end), start.max(end));
         let mut out = Vec::new();
-        for run in p.buffer.layout_runs() {
+        if p.float_wrapped {
+            return selection_rects_glyphs(p, start, end);
+        }
+        let Some(buffer) = p.buffer.as_ref() else { return out };
+        for run in buffer.layout_runs() {
             let base = p.line_starts.get(run.line_i).copied().unwrap_or(0);
             let (mut x0, mut x1): (Option<f32>, f32) = (None, 0.0);
             for g in run.glyphs {
@@ -1204,6 +1438,39 @@ mod tests {
             s.push_str(&format!("s:{}/{}/{}/{}/{};", seg.run, seg.x.to_bits(), seg.w.to_bits(), seg.line_y.to_bits(), seg.line_height.to_bits()));
         }
         s
+    }
+
+    #[test]
+    fn lines_flow_around_a_float() {
+        use rendrix_layout::{FloatBand, FloatWrap};
+        let mut t = TextSystem::new();
+        let mut s = ComputedStyle::default();
+        s.font_size = 16.0;
+        s.line_height = rendrix_css::LineHeight::Px(20.0);
+        let s = Arc::new(s);
+        let text = "The quick brown fox jumps over the lazy dog and then keeps running well past the float on the left";
+        let content = InlineContent::new(vec![InlineRun { text: text.into(), style: s.clone(), node: 1, is_break: false }], s.clone());
+        let plain = t.paragraph(&content, Some(240.0));
+        let wrap = FloatWrap { bands: vec![FloatBand { top: 0.0, bottom: 60.0, left: 120.0, right: 0.0 }] };
+        let wrapped = t.paragraph(&content.clone().with_float_wrap(Arc::new(wrap)), Some(240.0));
+        assert!(wrapped.height > plain.height, "narrower first lines need more room: {} vs {}", wrapped.height, plain.height);
+        let first = wrapped.glyphs.first().expect("glyphs").glyph.x;
+        assert!(first >= 119.0, "text starts to the right of the float: {first}");
+        let mut seen_below = false;
+        for seg in &wrapped.segments {
+            if seg.line_top + seg.line_height <= 60.0 {
+                assert!(seg.x >= 119.0, "a line beside the float stays clear of it: {seg:?}");
+            } else {
+                seen_below = true;
+                assert!(seg.x < 1.0, "a line below the float uses the full width: {seg:?}");
+            }
+        }
+        assert!(seen_below, "some text falls below the float");
+        // Caret and hit testing stay consistent with the painted lines.
+        let (x, _, _) = t.caret_in(&wrapped, 0, 20.0);
+        assert!(x >= 119.0);
+        let byte = t.hit_in(&wrapped, 5.0, 5.0);
+        assert_eq!(byte, 0, "a click inside the float maps to the first line, not past it");
     }
 
     #[test]
