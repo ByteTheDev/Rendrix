@@ -1927,3 +1927,154 @@ fn tray_menus_nest_and_checkable_items_toggle() {
     assert_eq!(r.host.borrow().headless_desktop.tray.clone().unwrap().menu[0].submenu[0].checked, Some(true), "update keeps the chosen state");
     assert_eq!(s(&mut r, "String(options.menu[0].submenu[0].checked)"), "undefined", "the caller's object is left alone");
 }
+
+// ----- media elements -----------------------------------------------------------------------
+
+fn tone_assets() -> MapAssets {
+    let mut assets = MapAssets::default();
+    assets.0.insert("tone.wav".to_string(), rendrix_media::wav::sine_wav(8000, 1, 1.0, 440.0));
+    assets
+}
+
+fn num_of(rt: &mut JsRuntime, expr: &str) -> f64 {
+    s(rt, expr).parse::<f64>().unwrap_or_else(|_| panic!("'{expr}' is not a number: {}", s(rt, expr)))
+}
+
+const MEDIA_LISTENERS: &str = "globalThis.log = []; for (const t of ['loadstart','loadedmetadata','canplay','canplaythrough','play','pause','timeupdate','seeking','seeked','ended','error']) a.addEventListener(t, () => log.push(t));";
+
+#[test]
+fn audio_element_loads_plays_seeks_and_fires_events() {
+    let mut r = rt_with("<audio id=\"a\" src=\"tone.wav\"></audio>", tone_assets());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.a = document.getElementById('a');");
+    run(&mut r, MEDIA_LISTENERS);
+    // A bundled asset: decoding is synchronous, so the metadata is there before the next frame.
+    run(&mut r, "a.load();");
+    assert_eq!(s(&mut r, "a.readyState"), "1", "HAVE_METADATA after load");
+    assert!((num_of(&mut r, "a.duration") - 1.0).abs() < 1e-9);
+    r.tick();
+    assert_eq!(s(&mut r, "log.join(',')"), "loadstart,loadedmetadata,canplay,canplaythrough");
+
+    run(&mut r, "globalThis.played = a.play();");
+    r.tick();
+    assert_eq!(s(&mut r, "a.paused"), "false");
+    assert!(s(&mut r, "log.join(',')").ends_with("play"));
+
+    // The clock is the output device's, not a timer: nothing moves until frames are consumed.
+    assert!(num_of(&mut r, "a.currentTime") < 1e-9);
+    r.host.borrow_mut().media_advance(250.0);
+    r.tick();
+    assert!((num_of(&mut r, "a.currentTime") - 0.25).abs() < 1e-9, "currentTime {}", s(&mut r, "a.currentTime"));
+
+    // ... and it stays monotonic while frames keep being consumed.
+    run(&mut r, "globalThis.samples = [a.currentTime];");
+    for _ in 0..5 {
+        r.host.borrow_mut().media_advance(40.0);
+        r.tick();
+        run(&mut r, "samples.push(a.currentTime);");
+    }
+    let samples: Vec<f64> = serde_json::from_str(&s(&mut r, "JSON.stringify(samples)")).expect("samples");
+    assert!(samples.windows(2).all(|w| w[1] >= w[0]), "currentTime went backwards: {samples:?}");
+
+    // A seek lands exactly on the target and announces itself.
+    run(&mut r, "a.currentTime = 0.8;");
+    assert!((num_of(&mut r, "a.currentTime") - 0.8).abs() < 1e-9);
+    r.tick();
+    assert!(s(&mut r, "log.join(',')").ends_with("seeking,seeked,timeupdate"), "log {}", s(&mut r, "log.join(',')"));
+
+    // Playing past the end pauses and reports ended once.
+    for _ in 0..10 {
+        r.host.borrow_mut().media_advance(50.0);
+        r.tick();
+    }
+    assert_eq!(s(&mut r, "a.paused"), "true");
+    assert_eq!(s(&mut r, "a.ended"), "true");
+    assert_eq!(s(&mut r, "log.filter(t => t === 'ended').length"), "1");
+}
+
+#[test]
+fn timeupdate_fires_while_playing_and_pause_freezes_the_clock() {
+    let mut r = rt_with("<audio id=\"a\" src=\"tone.wav\"></audio>", tone_assets());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.a = document.getElementById('a');");
+    run(&mut r, MEDIA_LISTENERS);
+    run(&mut r, "a.load(); a.play();");
+    r.tick();
+    r.host.borrow_mut().media_advance(600.0);
+    r.tick();
+    assert!(s(&mut r, "log.filter(t => t === 'timeupdate').length").parse::<usize>().unwrap() >= 2, "log {}", s(&mut r, "log.join(',')"));
+
+    run(&mut r, "a.pause();");
+    r.tick();
+    let paused_at = num_of(&mut r, "a.currentTime");
+    r.host.borrow_mut().media_advance(500.0);
+    r.tick();
+    assert!(s(&mut r, "log.join(',')").contains("pause"));
+    assert!((num_of(&mut r, "a.currentTime") - paused_at).abs() < 1e-9, "a paused element's clock moved");
+
+    // Resuming continues from where it paused.
+    run(&mut r, "a.play();");
+    r.host.borrow_mut().media_advance(100.0);
+    r.tick();
+    assert!((num_of(&mut r, "a.currentTime") - (paused_at + 0.1)).abs() < 1e-6);
+}
+
+#[test]
+fn audio_from_a_data_url_plays_and_a_broken_resource_errors() {
+    let b64 = crate::host::base64_encode(&rendrix_media::wav::sine_wav(8000, 1, 0.5, 440.0));
+    let html = format!(
+        "<audio id=\"ok\" src=\"data:audio/wav;base64,{b64}\"></audio><audio id=\"bad\" src=\"data:audio/wav;base64,AAAAAAAA\"></audio>"
+    );
+    let mut r = rt_with(&html, MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.ok = document.getElementById('ok'); globalThis.bad = document.getElementById('bad'); globalThis.log = []; for (const el of [ok, bad]) for (const t of ['loadedmetadata','canplay','error','play']) el.addEventListener(t, () => log.push(el.id + ':' + t));");
+    run(&mut r, "ok.load(); bad.load();");
+    r.tick();
+    assert!((num_of(&mut r, "ok.duration") - 0.5).abs() < 1e-9);
+    assert_eq!(s(&mut r, "bad.readyState"), "0");
+    assert_eq!(s(&mut r, "bad.error.code"), "3", "MEDIA_ERR_DECODE");
+    assert!(s(&mut r, "log.join(',')").contains("bad:error"));
+
+    // play() on a resource that cannot be decoded rejects with the spec's exception.
+    run(&mut r, "globalThis.rejection = null; bad.play().catch(e => { rejection = e.name + ': ' + (e instanceof DOMException); });");
+    r.tick();
+    assert_eq!(s(&mut r, "rejection"), "NotSupportedError: true");
+
+    run(&mut r, "ok.play();");
+    r.tick();
+    assert_eq!(s(&mut r, "ok.paused"), "false");
+    r.host.borrow_mut().media_advance(500.0);
+    r.tick();
+    assert!(num_of(&mut r, "ok.currentTime") > 0.4);
+}
+
+#[test]
+fn a_missing_media_asset_fires_error_and_canplaytype_is_honest() {
+    let mut r = rt_with("<audio id=\"a\" src=\"nope.wav\"></audio>", MapAssets::default());
+    run(&mut r, "globalThis.a = document.getElementById('a'); globalThis.log = []; a.addEventListener('error', () => log.push('error')); a.load();");
+    r.tick();
+    assert_eq!(s(&mut r, "a.error.code"), "2", "MEDIA_ERR_NETWORK for a missing bundled asset");
+    assert!(s(&mut r, "log.join(',')").contains("error"));
+    assert_eq!(s(&mut r, "a.canPlayType('audio/mpeg')"), "probably");
+    assert_eq!(s(&mut r, "a.canPlayType('video/mp4')"), "");
+    assert_eq!(s(&mut r, "a.canPlayType('')"), "");
+    // A never-loaded element reports the empty state rather than throwing.
+    assert_eq!(s(&mut r, "String(document.createElement('audio').duration)"), "NaN");
+    assert_eq!(s(&mut r, "document.createElement('video').videoWidth"), "0");
+}
+
+#[test]
+fn audio_volume_mute_and_loop_reflect_their_properties() {
+    let mut r = rt_with("<audio id=\"a\" src=\"tone.wav\"></audio>", tone_assets());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.a = document.getElementById('a'); a.load();");
+    assert_eq!(s(&mut r, "a.volume"), "1");
+    run(&mut r, "a.volume = 0.25; a.muted = true; a.loop = true;");
+    assert_eq!(s(&mut r, "a.volume"), "0.25");
+    assert_eq!(s(&mut r, "a.muted"), "true");
+    assert_eq!(s(&mut r, "a.loop"), "true");
+    // The web throws for a volume outside [0, 1].
+    run(&mut r, "globalThis.volErr = null; try { a.volume = 2; } catch (e) { volErr = e.name + '/' + (e instanceof DOMException); }");
+    assert_eq!(s(&mut r, "volErr"), "IndexSizeError/true");
+    assert_eq!(s(&mut r, "a.volume"), "0.25");
+}

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use crate::desktop::{find_menu_item, Accelerator, DesktopBackend, DesktopEvent, HeadlessDesktop, NotificationEventKind, NotificationPermission, NotificationRequest, TrayMenuItem, TraySpec};
 use crate::engine_trait::{Host, Val};
+use crate::media::{MediaClock, MediaOutput, MediaRegistry};
 use rendrix_core::Engine;
 use rendrix_dom::{MutationKind, NodeId};
 use std::cell::RefCell;
@@ -286,6 +287,8 @@ pub struct DomHost {
     /// `RENDRIX_REDUCED_MOTION=1` / `RENDRIX_CONTRAST_MORE=1`).
     pub prefs_reduced_motion: bool,
     pub prefs_contrast_more: bool,
+    /// `<audio>`/`<video>` loading, decoding and playback (see [`crate::media`]).
+    pub media: MediaRegistry,
 }
 
 /// A secondary-window request from script (`window.open`).
@@ -436,6 +439,7 @@ impl DomHost {
             cookie_jar: HashMap::new(),
             prefs_reduced_motion: detect_reduced_motion(),
             prefs_contrast_more: detect_contrast_more(),
+            media: MediaRegistry::new(),
         }
     }
 
@@ -649,6 +653,48 @@ impl DomHost {
 
     pub fn now_ms(&self) -> f64 {
         self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Where played `<audio>`/`<video>` sends sound. Silently in memory unless a windowed shell
+    /// asks for the OS output device; no test or headless run ever opens one.
+    pub fn set_media_output(&mut self, output: MediaOutput) {
+        self.media.set_output(output);
+    }
+
+    /// Use a clock that only [`DomHost::media_advance`] moves (tests).
+    pub fn set_media_clock(&mut self, clock: MediaClock) {
+        self.media.set_clock(clock);
+    }
+
+    /// Advance every hardware-free sink by `ms` of media time, as a device would.
+    pub fn media_advance(&mut self, ms: f64) {
+        self.media.advance(ms);
+    }
+
+    /// Pump media once per frame and hand back the events to dispatch, in order.
+    pub fn media_pump(&mut self) -> Vec<(NodeId, &'static str)> {
+        self.media.pump();
+        self.media.take_events()
+    }
+
+    /// A media element that just got a `src` (or entered the document) starts loading, as on the
+    /// web — except that the load starts on insertion or on the `src` attribute rather than on
+    /// the markup scan, which for a bundled document is the same moment.
+    fn autoload_media(&mut self, node: NodeId) {
+        let engine = self.engine.clone();
+        let (tag, src, connected) = {
+            let e = engine.borrow();
+            (e.doc.tag(node).unwrap_or("").to_string(), e.doc.get_attr(node, "src").map(str::to_string), e.doc.is_connected(node))
+        };
+        if !connected || (tag != "audio" && tag != "video") {
+            return;
+        }
+        let Some(src) = src else { return };
+        if self.media.src_of(node) == Some(src.as_str()) {
+            return;
+        }
+        let network = self.permissions.network;
+        self.media.set_src(node, &src, &engine, network);
     }
 
     pub fn take_console(&mut self) -> Vec<(String, String)> {
@@ -1473,11 +1519,15 @@ impl Host for DomHost {
             "clone_node" => Val::Num(doc!().doc.clone_node(id(a, 0)?, a.get(1).is_some_and(|v| v.as_bool())) as f64),
             // ---- tree ----
             "append_child" => {
-                doc!().doc.append_child(id(a, 0)?, id(a, 1)?).map_err(|e| e.to_string())?;
+                let (parent, child) = (id(a, 0)?, id(a, 1)?);
+                doc!().doc.append_child(parent, child).map_err(|e| e.to_string())?;
+                self.autoload_media(child);
                 Val::Undefined
             }
             "insert_before" => {
-                doc!().doc.insert_before(id(a, 0)?, id(a, 1)?, opt_id(a, 2)).map_err(|e| e.to_string())?;
+                let (parent, child) = (id(a, 0)?, id(a, 1)?);
+                doc!().doc.insert_before(parent, child, opt_id(a, 2)).map_err(|e| e.to_string())?;
+                self.autoload_media(child);
                 Val::Undefined
             }
             "remove_child" => {
@@ -1528,6 +1578,11 @@ impl Host for DomHost {
             "get_attr" => doc!().doc.get_attr(id(a, 0)?, &s(a, 1)).map(Val::from).unwrap_or(Val::Null),
             "set_attr" => {
                 doc!().doc.set_attr(id(a, 0)?, &s(a, 1), &s(a, 2));
+                // A media element's `src` attribute starts a load, whether it came from markup or
+                // from `setAttribute`.
+                if s(a, 1) == "src" {
+                    self.autoload_media(id(a, 0)?);
+                }
                 Val::Undefined
             }
             "remove_attr" => {
@@ -1742,6 +1797,10 @@ impl Host for DomHost {
                 };
                 // 3D scenes die with their host element (stops future renders + frees memory).
                 crate::scene3d::remove_many(crate::canvas_ops::doc_key(self), &all);
+                // Media elements stop playing and release their output device with the element.
+                for node in &all {
+                    self.media.release(*node);
+                }
                 ids(all)
             }
             "retain" => {
@@ -1886,6 +1945,40 @@ impl Host for DomHost {
                 Val::Undefined
             }
             "base64_encode_str" => Val::Str(base64_encode(s(a, 0).as_bytes())),
+            // ---- media elements (`<audio>`, `<video>`) ----
+            "media_load" => {
+                let engine = self.engine.clone();
+                let network = self.permissions.network;
+                let (node, src) = (id(a, 0)?, s(a, 1));
+                self.media.set_src(node, &src, &engine, network);
+                Val::Undefined
+            }
+            "media_play" => match self.media.play(id(a, 0)?) {
+                Ok(()) => Val::Null,
+                Err((name, message)) => return Err(format!("{name}: {message}")),
+            },
+            "media_pause" => {
+                self.media.pause(id(a, 0)?);
+                Val::Undefined
+            }
+            "media_seek" => {
+                self.media.seek(id(a, 0)?, num(a, 1));
+                Val::Undefined
+            }
+            "media_set" => {
+                self.media.set_property(id(a, 0)?, &s(a, 1), num(a, 2));
+                Val::Undefined
+            }
+            "media_state" => {
+                let node = id(a, 0)?;
+                let state = self.media.state(node);
+                Val::List(state.iter().map(|v| Val::Num(*v)).collect())
+            }
+            "media_error_message" => self.media.error_message(id(a, 0)?).map(Val::Str).unwrap_or(Val::Null),
+            "media_release" => {
+                self.media.release(id(a, 0)?);
+                Val::Undefined
+            }
             // ---- clipboard ----
             "clipboard_read" => Val::Str(self.clipboard.clone()),
             "clipboard_write" => {

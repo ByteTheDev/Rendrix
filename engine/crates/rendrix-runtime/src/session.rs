@@ -218,11 +218,18 @@ impl Session {
 
     /// Like [`Session::new`] with an OS shell backend (notifications, shortcuts, tray) installed
     /// before any application script runs. Without one, the session stays headless.
+    ///
+    /// A windowed session is also the only place that plays audio through the OS: `play()` opens
+    /// the output device here, while headless sessions and every test keep the in-memory sink.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_native(bundle: &AppBundle, clipboard: Box<dyn Clipboard>, viewport: (f32, f32, f32), desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>>) -> Result<Session, String> {
         Self::new_with_engine(bundle, clipboard, viewport, move |host| {
-            if let Some(d) = desktop {
-                host.borrow_mut().set_desktop_backend(d);
+            {
+                let mut h = host.borrow_mut();
+                if let Some(d) = desktop {
+                    h.set_desktop_backend(d);
+                }
+                h.set_media_output(rendrix_js::MediaOutput::Device);
             }
             Ok(Box::new(rendrix_js::quickjs::QuickJsEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
         })

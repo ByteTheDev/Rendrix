@@ -1665,3 +1665,125 @@ class Document extends Node {
 parentNodeMixin(Document.prototype);
 
 const document = wrap(N('document_root'));
+
+// ----- media elements (`<audio>`, `<video>`) -------------------------------------------------
+// State, decoding and playback live in Rust (see `rendrix-js`'s media module); this class is the
+// web platform's surface over it: the same properties, the same events, the same rejections.
+// N('media_state', id) returns
+// [currentTime, duration, readyState, paused, ended, volume, muted, loop, errorCode, networkState,
+//  videoWidth, videoHeight].
+
+const MEDIA_ERR_ABORTED = 1, MEDIA_ERR_NETWORK = 2, MEDIA_ERR_DECODE = 3, MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+const HAVE_NOTHING = 0, HAVE_METADATA = 1, HAVE_CURRENT_DATA = 2, HAVE_FUTURE_DATA = 3, HAVE_ENOUGH_DATA = 4;
+const NETWORK_EMPTY = 0, NETWORK_IDLE = 1, NETWORK_LOADING = 2, NETWORK_NO_SOURCE = 3;
+// Containers/codecs the decoder crate is compiled with (MP3, AAC-in-MP4, FLAC, Ogg Vorbis, WAV).
+const CAN_PLAY_TYPES = { 'audio/wav': 'probably', 'audio/wave': 'probably', 'audio/x-wav': 'probably', 'audio/mpeg': 'probably', 'audio/mp3': 'probably', 'audio/flac': 'probably', 'audio/x-flac': 'probably', 'audio/ogg': 'maybe', 'audio/vorbis': 'maybe', 'audio/mp4': 'maybe', 'audio/aac': 'maybe', 'audio/x-m4a': 'maybe' };
+
+const idOfMedia = el => el[ID];
+function mediaState(el) { return N('media_state', idOfMedia(el)); }
+
+function mediaException(err) {
+  const m = /^(\w*Error): ?([\s\S]*)$/.exec((err && err.message) || '');
+  return m ? new DOMException(m[2], m[1]) : err;
+}
+
+class TimeRanges {
+  constructor(ranges) { this._r = ranges || []; }
+  get length() { return this._r.length; }
+  start(i) { const r = this._r[i]; if (!r) throw new DOMException('The index is out of range.', 'IndexSizeError'); return r[0]; }
+  end(i) { const r = this._r[i]; if (!r) throw new DOMException('The index is out of range.', 'IndexSizeError'); return r[1]; }
+}
+
+class MediaError {
+  constructor(code, message) { this.code = code; this.message = message; }
+}
+MediaError.MEDIA_ERR_ABORTED = MEDIA_ERR_ABORTED;
+MediaError.MEDIA_ERR_NETWORK = MEDIA_ERR_NETWORK;
+MediaError.MEDIA_ERR_DECODE = MEDIA_ERR_DECODE;
+MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED = MEDIA_ERR_SRC_NOT_SUPPORTED;
+
+class HTMLMediaElement extends HTMLElement {
+  get src() { const s = this.getAttribute('src'); if (s === null) return ''; try { return new URL(s, location.href).href; } catch (_) { return s; } }
+  set src(v) { this.setAttribute('src', String(v)); }
+  get currentSrc() { return this.src; }
+  get currentTime() { return mediaState(this)[0]; }
+  set currentTime(v) {
+    const t = Number(v);
+    if (!Number.isFinite(t)) throw new TypeError("Failed to set the 'currentTime' property: the provided double value is non-finite.");
+    N('media_seek', this[ID], t < 0 ? 0 : t);
+  }
+  get duration() { return mediaState(this)[1]; }
+  get readyState() { return mediaState(this)[2]; }
+  get paused() { return mediaState(this)[3] === 1; }
+  get ended() { return mediaState(this)[4] === 1; }
+  get volume() { return mediaState(this)[5]; }
+  set volume(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0 || n > 1) throw new DOMException("Failed to set the 'volume' property: the volume provided is outside the range [0, 1].", 'IndexSizeError');
+    N('media_set', this[ID], 'volume', n);
+  }
+  get muted() { return mediaState(this)[6] === 1; }
+  set muted(v) { N('media_set', this[ID], 'muted', v ? 1 : 0); }
+  get defaultMuted() { return this.hasAttribute('muted'); }
+  set defaultMuted(v) { this.toggleAttribute('muted', !!v); }
+  get loop() { return mediaState(this)[7] === 1; }
+  set loop(v) { N('media_set', this[ID], 'loop', v ? 1 : 0); }
+  get networkState() { return mediaState(this)[9]; }
+  get error() {
+    const s = mediaState(this);
+    if (!s[8]) return null;
+    return new MediaError(s[8], N('media_error_message', this[ID]) || '');
+  }
+  get videoWidth() { return mediaState(this)[10]; }
+  get videoHeight() { return mediaState(this)[11]; }
+  get preload() { return this.getAttribute('preload') || 'auto'; }
+  set preload(v) { this.setAttribute('preload', String(v)); }
+  get autoplay() { return this.hasAttribute('autoplay'); }
+  set autoplay(v) { this.toggleAttribute('autoplay', !!v); }
+  get controls() { return this.hasAttribute('controls'); }
+  set controls(v) { this.toggleAttribute('controls', !!v); }
+  get seeking() { return false; }
+  getBuffered() { return new TimeRanges([]); }
+  getSeekable() { const d = this.duration; return new TimeRanges(Number.isFinite(d) && d > 0 ? [[0, d]] : []); }
+  getPlayed() { return new TimeRanges([]); }
+  // A native app has no user-gesture rule, so play() never rejects with NotAllowedError. A
+  // resource that cannot play rejects with NotSupportedError, as the spec says.
+  play() {
+    if (!this.getAttribute('src')) return Promise.reject(new DOMException("Failed to execute 'play' on 'HTMLMediaElement': the element has no supported sources.", 'NotSupportedError'));
+    try { N('media_play', this[ID]); return Promise.resolve(); }
+    catch (e) { return Promise.reject(mediaException(e)); }
+  }
+  pause() { try { N('media_pause', this[ID]); } catch (_) { /* pause never throws */ } }
+  load() { N('media_load', this[ID], this.getAttribute('src') || ''); }
+  canPlayType(type) {
+    if (typeof type !== 'string' || !type) return '';
+    return CAN_PLAY_TYPES[type.split(';')[0].trim().toLowerCase()] || '';
+  }
+  fastSeek(t) { this.currentTime = t; }
+  addTextTrack() { throw new DOMException('Text tracks are not supported', 'NotSupportedError'); }
+}
+HTMLMediaElement.HAVE_NOTHING = HAVE_NOTHING; HTMLMediaElement.HAVE_METADATA = HAVE_METADATA;
+HTMLMediaElement.HAVE_CURRENT_DATA = HAVE_CURRENT_DATA; HTMLMediaElement.HAVE_FUTURE_DATA = HAVE_FUTURE_DATA;
+HTMLMediaElement.HAVE_ENOUGH_DATA = HAVE_ENOUGH_DATA;
+HTMLMediaElement.NETWORK_EMPTY = NETWORK_EMPTY; HTMLMediaElement.NETWORK_IDLE = NETWORK_IDLE;
+HTMLMediaElement.NETWORK_LOADING = NETWORK_LOADING; HTMLMediaElement.NETWORK_NO_SOURCE = NETWORK_NO_SOURCE;
+
+class HTMLAudioElement extends HTMLMediaElement {}
+class HTMLVideoElement extends HTMLMediaElement {
+  get poster() { return this.getAttribute('poster') || ''; }
+  set poster(v) { this.setAttribute('poster', String(v)); }
+  get width() { return this.hasAttribute('width') ? parseFloat(this.getAttribute('width')) : this.offsetWidth; }
+  set width(v) { this.setAttribute('width', String(v)); }
+  get height() { return this.hasAttribute('height') ? parseFloat(this.getAttribute('height')) : this.offsetHeight; }
+  set height(v) { this.setAttribute('height', String(v)); }
+}
+
+global.HTMLMediaElement = HTMLMediaElement;
+global.HTMLAudioElement = HTMLAudioElement;
+global.HTMLVideoElement = HTMLVideoElement;
+global.MediaError = MediaError;
+global.TimeRanges = TimeRanges;
+SPECIAL.audio = HTMLAudioElement;
+SPECIAL.video = HTMLVideoElement;
+tagClasses.set('audio', HTMLAudioElement);
+tagClasses.set('video', HTMLVideoElement);

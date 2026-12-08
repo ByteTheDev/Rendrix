@@ -288,8 +288,12 @@ impl JsRuntime {
             );
             self.finish_task();
         }
-        let events = self.host.borrow_mut().take_desktop_events();
-        for event in events {
+        // Media elements: feed the sinks, then fire this frame's load/playback events.
+        let media_events = self.host.borrow_mut().media_pump();
+        for (node, event) in media_events {
+            self.dispatch(event, Some(node), &serde_json::json!({}));
+        }
+        let events = self.host.borrow_mut().take_desktop_events();        for event in events {
             let (kind, id, detail) = match event {
                 DesktopEvent::Notification { id, kind } => ("notification", id, kind.name().to_string()),
                 DesktopEvent::Shortcut(name) => ("shortcut", 0, name),
@@ -317,7 +321,7 @@ impl JsRuntime {
         TickInfo {
             wants_frame: h.raf_requested,
             next_timer_ms,
-            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || h.desktop_events_queued(),
+            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || h.desktop_events_queued() || h.media.is_active(),
         }
     }
 
