@@ -26,9 +26,10 @@ pub fn decode(data: Vec<u8>) -> Vec<u8> {
     }
 }
 
+mod woff2;
+
 fn woff2(data: &[u8]) -> Option<Vec<u8>> {
-    let mut buf = data;
-    let sfnt = woff2::decode::convert_woff2_to_ttf(&mut buf).ok()?;
+    let sfnt = woff2::decode(data)?;
     is_sfnt(&sfnt).then_some(sfnt)
 }
 
@@ -67,6 +68,13 @@ fn woff1(data: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         tables.push((tag, checksum, bytes));
+    }
+    // The container marks the font as losslessly transformed in `head.flags`; that bit describes
+    // the packaging, so drop it before the table is written back out.
+    for (tag, _, bytes) in &mut tables {
+        if tag == b"head" {
+            clear_lossless_flag(bytes);
+        }
     }
     tables.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -115,6 +123,16 @@ fn fix_head_adjustment(sfnt: &mut [u8], tables: &[([u8; 4], u32, Vec<u8>)]) {
     sfnt[offset + 8..offset + 12].copy_from_slice(&(0xB1B0_AFBAu32.wrapping_sub(checksum)).to_be_bytes());
 }
 
+/// Clear `head.flags` bit 11, which an encoder sets to mark the font as "losslessly transformed"
+/// by the container. It describes the packaging, not the font, so a decoded face reports the same
+/// flags as the SFNT it came from.
+fn clear_lossless_flag(head: &mut [u8]) {
+    if let Some(flags) = head.get_mut(16..18) {
+        let cleared = u16::from_be_bytes([flags[0], flags[1]]) & !0x0800;
+        flags.copy_from_slice(&cleared.to_be_bytes());
+    }
+}
+
 fn table_checksum(data: &[u8]) -> u32 {
     data.chunks(4).fold(0u32, |sum, chunk| {
         let mut word = [0u8; 4];
@@ -159,20 +177,180 @@ mod tests {
         }
     }
 
-    #[test]
-    fn woff2_unpacks_to_the_same_sfnt() {
-        let out = decode(WOFF2.to_vec());
-        assert_ne!(out.as_ptr(), WOFF2.as_ptr());
-        assert_eq!(&out[..4], b"\x00\x01\x00\x00", "WOFF2 unpacks to a bare TrueType sfnt");
-        assert_eq!(out, TTF, "decoded WOFF2 carries the identical table bytes");
+    /// A glyph as the rasteriser sees it: contour end points plus (x, y, on-curve) points, or the
+    /// verbatim component records of a composite. Fonts with equal glyph data draw equal shapes
+    /// whatever byte encoding the tables use, which is the right oracle for a re-encoding
+    /// transform (WOFF2 stores glyphs as triplets, so the original flag bytes are not recoverable).
+    #[derive(Debug, PartialEq)]
+    enum Glyph {
+        Empty,
+        Simple { contours: Vec<u16>, points: Vec<(i32, i32, bool)>, instructions: Vec<u8> },
+        Composite { bbox: [i16; 4], components: Vec<u8> },
+    }
+
+    fn table<'a>(sfnt: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+        let num = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+        (0..num).find_map(|i| {
+            let at = 12 + 16 * i;
+            let entry = sfnt.get(at..at + 16)?;
+            if &entry[..4] != tag {
+                return None;
+            }
+            let offset = u32::from_be_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(entry[12..16].try_into().unwrap()) as usize;
+            sfnt.get(offset..offset + len)
+        })
+    }
+
+    fn glyphs(sfnt: &[u8]) -> Vec<Glyph> {
+        let head = table(sfnt, b"head").expect("head table");
+        let long_loca = u16::from_be_bytes([head[50], head[51]]) == 1;
+        let loca = table(sfnt, b"loca").expect("loca table");
+        let glyf = table(sfnt, b"glyf").expect("glyf table");
+        let offsets: Vec<usize> = loca
+            .chunks(if long_loca { 4 } else { 2 })
+            .map(|c| {
+                if long_loca {
+                    u32::from_be_bytes(c.try_into().unwrap()) as usize
+                } else {
+                    2 * u16::from_be_bytes(c.try_into().unwrap()) as usize
+                }
+            })
+            .collect();
+        offsets.windows(2).map(|w| glyph(&glyf[w[0]..w[1]])).collect()
+    }
+
+    fn glyph(data: &[u8]) -> Glyph {
+        if data.is_empty() {
+            return Glyph::Empty;
+        }
+        let i16_at = |at: usize| i16::from_be_bytes([data[at], data[at + 1]]);
+        let contours = i16_at(0);
+        if contours < 0 {
+            let mut at = 10;
+            let mut components = Vec::new();
+            loop {
+                let flags = u16::from_be_bytes([data[at], data[at + 1]]);
+                at += 2;
+                let mut len = 4;
+                if flags & 0x0001 != 0 {
+                    len += 2;
+                }
+                if flags & 0x0008 != 0 {
+                    len += 2;
+                } else if flags & 0x0040 != 0 {
+                    len += 4;
+                } else if flags & 0x0080 != 0 {
+                    len += 8;
+                }
+                components.extend_from_slice(&data[at..at + len]);
+                at += len;
+                if flags & 0x0020 == 0 {
+                    break;
+                }
+            }
+            return Glyph::Composite { bbox: [i16_at(2), i16_at(4), i16_at(6), i16_at(8)], components };
+        }
+        let contours = contours as usize;
+        let mut at = 10;
+        let ends: Vec<u16> = (0..contours)
+            .map(|_| {
+                let v = u16::from_be_bytes([data[at], data[at + 1]]);
+                at += 2;
+                v
+            })
+            .collect();
+        let instruction_len = u16::from_be_bytes([data[at], data[at + 1]]) as usize;
+        at += 2;
+        let instructions = data[at..at + instruction_len].to_vec();
+        at += instruction_len;
+        let points_n = ends.last().map_or(0, |e| *e as usize + 1);
+        let mut flags = Vec::with_capacity(points_n);
+        while flags.len() < points_n {
+            let f = data[at];
+            at += 1;
+            flags.push(f);
+            if f & 0x08 != 0 {
+                let repeat = data[at];
+                at += 1;
+                for _ in 0..repeat {
+                    flags.push(f);
+                }
+            }
+        }
+        let mut points = Vec::with_capacity(points_n);
+        let mut x = 0i32;
+        for &f in &flags {
+            let dx = if f & 0x02 != 0 {
+                let v = data[at] as i32;
+                at += 1;
+                if f & 0x10 != 0 { v } else { -v }
+            } else if f & 0x10 != 0 {
+                0
+            } else {
+                let v = i16::from_be_bytes([data[at], data[at + 1]]) as i32;
+                at += 2;
+                v
+            };
+            x += dx;
+            points.push((x, 0, f & 0x01 != 0));
+        }
+        let mut y = 0i32;
+        for (point, &f) in points.iter_mut().zip(&flags) {
+            let dy = if f & 0x04 != 0 {
+                let v = data[at] as i32;
+                at += 1;
+                if f & 0x20 != 0 { v } else { -v }
+            } else if f & 0x20 != 0 {
+                0
+            } else {
+                let v = i16::from_be_bytes([data[at], data[at + 1]]) as i32;
+                at += 2;
+                v
+            };
+            y += dy;
+            point.1 = y;
+        }
+        Glyph::Simple { contours: ends, points, instructions }
+    }
+
+    /// Every table the container may not re-encode must survive byte-for-byte, and every glyph must
+    /// come out with the identical outline, instructions and composite records.
+    fn assert_same_font(decoded: &[u8], original: &[u8]) {
+        assert_eq!(&decoded[..4], &original[..4], "same sfnt flavour");
+        for tag in [b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"GSUB", b"GPOS", b"GDEF"] {
+            let Some(expected) = table(original, tag) else { continue };
+            let got = table(decoded, tag).unwrap_or_else(|| panic!("{} table missing", String::from_utf8_lossy(tag)));
+            if tag == b"head" {
+                // `checkSumAdjustment` is a whole-file checksum, so it legitimately changes.
+                assert_eq!(got[..8], expected[..8], "head up to the checksum adjustment");
+                assert_eq!(got[12..], expected[12..], "head after the checksum adjustment");
+            } else {
+                assert_eq!(got, expected, "{} table", String::from_utf8_lossy(tag));
+            }
+        }
+        let expected = glyphs(original);
+        let got = glyphs(decoded);
+        assert_eq!(got.len(), expected.len(), "same glyph count");
+        for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "glyph {i}");
+        }
     }
 
     #[test]
-    fn woff_unpacks_to_the_same_sfnt() {
+    fn woff2_unpacks_to_the_same_font() {
+        let out = decode(WOFF2.to_vec());
+        assert_ne!(out.as_ptr(), WOFF2.as_ptr());
+        assert_eq!(&out[..4], b"\x00\x01\x00\x00", "WOFF2 unpacks to a bare TrueType sfnt");
+        assert_same_font(&out, TTF);
+    }
+
+    #[test]
+    fn woff_unpacks_to_the_same_font() {
         let out = decode(WOFF.to_vec());
         assert_ne!(out.as_ptr(), WOFF.as_ptr());
         assert_eq!(&out[..4], b"\x00\x01\x00\x00", "WOFF unpacks to a bare TrueType sfnt");
-        assert_eq!(out, TTF, "decoded WOFF carries the identical table bytes");
+        assert_same_font(&out, TTF);
     }
 
     #[test]
@@ -227,3 +405,4 @@ mod tests {
         assert_eq!(woff, reference, "WOFF-decoded face must shape and wrap identically");
     }
 }
+

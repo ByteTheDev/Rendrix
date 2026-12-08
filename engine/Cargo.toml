@@ -29,9 +29,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"
-# WOFF2 decompression for `@font-face` (pure Rust: brotli-decompressor + the WOFF2 glyf
-# transform, no C++ and no host toolchain, so every packaging target still builds).
-woff2 = { package = "woff2-no-std", version = "0.3", default-features = false, features = ["std"] }
+# `@font-face` web-font containers: Brotli for WOFF2's compressed table stream and zlib for
+# WOFF1's per-table streams. Both are pure Rust with no host toolchain, so every packaging
+# target builds. The WOFF2 container and glyf transform themselves are in rendrix-gfx.
+brotli-decompressor = "6"
 miniz_oxide = "0.9"
 glam = "0.34"
 

@@ -882,3 +882,35 @@ fn table_column_widths_come_from_cols_and_cells() {
     e.update(2.0);
     assert_eq!(widths(&e, ["d", "e"]), [200.0, 200.0], "the request is withdrawn");
 }
+
+/// The same bundled face, offered to `@font-face` in three containers. `@font-face` registers a face
+/// under the family name inside the font file, so the `font-family` here is the fixture's own.
+fn font_face_engine(container: &str, bytes: &[u8], family: &str) -> Engine {
+    let mut assets = MapAssets::default();
+    assets.0.insert(container.to_string(), bytes.to_vec());
+    let css = format!(
+        "@font-face{{font-family:'Rendrix Woff Fixture';src:url(\"{container}\")}} \
+         body{{margin:0}} #t{{font-family:{family};font-size:16px;white-space:nowrap;display:inline-block}}"
+    );
+    let src = format!("<html><head><style>{css}</style></head><body><span id=\"t\">The quick brown fox</span></body></html>");
+    let mut e = Engine::with_document(Document::parse(&src), Box::new(assets));
+    e.set_viewport(800.0, 600.0, 1.0);
+    e.update(0.0);
+    e
+}
+
+#[test]
+fn font_face_web_font_containers_measure_like_the_bare_font() {
+    const TTF: &[u8] = include_bytes!("../../rendrix-gfx/tests/fixtures/fixture.ttf");
+    const WOFF: &[u8] = include_bytes!("../../rendrix-gfx/tests/fixtures/fixture.woff");
+    const WOFF2: &[u8] = include_bytes!("../../rendrix-gfx/tests/fixtures/fixture.woff2");
+    let family = "'Rendrix Woff Fixture'";
+    let ttf = rect(&font_face_engine("fixture.ttf", TTF, family), "t")[2];
+    let woff = rect(&font_face_engine("fixture.woff", WOFF, family), "t")[2];
+    let woff2 = rect(&font_face_engine("fixture.woff2", WOFF2, family), "t")[2];
+    let fallback = rect(&font_face_engine("fixture.woff2", WOFF2, "monospace"), "t")[2];
+    assert!(ttf > 50.0, "the fixture face laid the text out: {ttf}");
+    assert!(near(woff2, ttf), "WOFF2 in @font-face lays out exactly like the TTF: {woff2} vs {ttf}");
+    assert!(near(woff, ttf), "WOFF in @font-face lays out exactly like the TTF: {woff} vs {ttf}");
+    assert!(!near(fallback, ttf), "a control family must not match, or the comparison proves nothing: {fallback} vs {ttf}");
+}

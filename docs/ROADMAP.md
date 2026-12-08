@@ -29,7 +29,7 @@ concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the perf
 3. macOS/Linux validation on real hardware plus the manual screen-reader pass in [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md).
 4. Web-target gaps: browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage, import cycles, runaway-script interrupt.
 5. Scale measurement: 50k+ nodes and a second machine/GPU.
-6. Compatibility gaps with high web value: WOFF2, `writing-mode`, spatially-varying masks, automatic table
+6. Compatibility gaps with high web value: `writing-mode`, spatially-varying masks, automatic table
    column sizing, float text wrap, validation bubble UI.
 7. Ecosystem: make the experimental React adapter's integration test green, and build an overlay inspector on top of the existing `--inspect` snapshot.
 
@@ -104,7 +104,8 @@ validation bubble UI, script-synthesized draggable-element DnD.
 Landed: `:has()`, `@supports` (real evaluation), `@layer` (reversed for `!important`), `@container` size
 queries, nesting, `@import`, `calc()` with mixed units, `grid-template-areas`, `word-break`, line-clamp,
 `text-overflow: ellipsis`, real blur/backdrop-filter/polygon clips, per-side border colours and dashed/
-dotted borders, `:focus-visible`, font-DB cache. Container units, table spans and column sizing landed in 0.5.2. Open: WOFF2,
+dotted borders, `:focus-visible`, font-DB cache. Container units, table spans and column sizing landed in 0.5.2, and WOFF/WOFF2 `@font-face` containers
+landed with the web-font decode. Open:
 vertical text layout (`writing-mode`), spatially-varying masks, full table (shrink-to-fit,
 `table-layout`) and float (text wrap, packing) fidelity.
 
