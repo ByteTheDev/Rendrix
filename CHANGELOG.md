@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `@font-face` now loads WOFF2 and WOFF files as well as TTF/OTF/TTC. Both containers are unpacked
+  back to SFNT in the engine (WOFF2: one Brotli-compressed table stream plus the `glyf`/`loca`
+  transform; WOFF1: per-table zlib), so shaping, measurement and the paragraph cache are unchanged
+  and a font that is already SFNT costs one 4-byte signature check. New dependencies:
+  `brotli-decompressor` (BSD-3-Clause) and `miniz_oxide` (MIT/Zlib), both pure Rust, so every
+  packaging target still builds.
+- **Floats take text with them.** A `float: left | right` box is now out of flow: the siblings after
+  it flow back up beside it, and the text in that block wraps around the float the way a browser
+  does — line boxes shorten next to the float, lines below it use the full width again, stacked
+  floats narrow successive bands, and the block's auto height follows its in-flow content. `clear`
+  still pushes boxes below preceding floats.
+
 ## 0.5.3 — Desktop services, mobile support, range input, table spans and container units
 
 ### Added

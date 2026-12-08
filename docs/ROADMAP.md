@@ -107,7 +107,7 @@ queries, nesting, `@import`, `calc()` with mixed units, `grid-template-areas`, `
 dotted borders, `:focus-visible`, font-DB cache. Container units, table spans and column sizing landed in 0.5.2, and WOFF/WOFF2 `@font-face` containers
 landed with the web-font decode. Open:
 vertical text layout (`writing-mode`), spatially-varying masks, full table (shrink-to-fit,
-`table-layout`) and float (text wrap, packing) fidelity.
+`table-layout`) and float packing fidelity (float text wrap landed with the float rework).
 
 ### R3.5 Shadow DOM and custom elements — done (minimal)
 Open/closed shadow roots, `customElements.define/get/whenDefined/upgrade` and connected/disconnected

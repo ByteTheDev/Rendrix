@@ -914,3 +914,30 @@ fn font_face_web_font_containers_measure_like_the_bare_font() {
     assert!(near(woff, ttf), "WOFF in @font-face lays out exactly like the TTF: {woff} vs {ttf}");
     assert!(!near(fallback, ttf), "a control family must not match, or the comparison proves nothing: {fallback} vs {ttf}");
 }
+
+#[test]
+fn text_wraps_around_a_float() {
+    // Same paragraph, with and without a floated box beside it: the wrapped one needs more lines,
+    // so it is taller, while its width is unchanged.
+    let text = r#"<div id="wrap"><div id="fl"></div><p id="txt">The quick brown fox jumps over the lazy dog and then keeps running well past the float.</p></div>"#;
+    let common = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fl{width:120px;height:60px}";
+    let plain = engine(text, common, 800.0, 600.0);
+    let floated = engine(text, &format!("{common} #fl{{float:left}}"), 800.0, 600.0);
+    let (p_rect, f_rect) = (rect(&plain, "txt"), rect(&floated, "txt"));
+    assert!(near(f_rect[2], p_rect[2]), "the block keeps the full width: {} vs {}", f_rect[2], p_rect[2]);
+    assert!(f_rect[3] > p_rect[3] + 10.0, "lines shortened beside the float need more room: {} vs {}", f_rect[3], p_rect[3]);
+    let fl = rect(&floated, "fl");
+    assert!(near(fl[0], 0.0) && near(fl[2], 120.0), "the float itself is still at the content edge: {fl:?}");
+}
+
+#[test]
+fn stacked_floats_narrow_different_line_bands() {
+    // Two left floats stack: text is inset by 120 beside the first, 60 beside the second.
+    let html = r#"<div id="wrap"><div id="fa"></div><div id="fb"></div><p id="txt">The quick brown fox jumps over the lazy dog and then keeps running well past both floats in this block.</p></div>"#;
+    let css = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fa,#fb{float:left;height:40px} #fa{width:120px} #fb{width:60px}";
+    let inline_css = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fa,#fb{height:40px} #fa{width:120px} #fb{width:60px}";
+    let stacked = engine(html, css, 800.0, 600.0);
+    let alone = engine(html, inline_css, 800.0, 600.0);
+    assert!(rect(&stacked, "txt")[3] > rect(&alone, "txt")[3], "the wrapped paragraph is taller than the unwrapped one");
+    assert!(rect(&stacked, "fb")[1] >= rect(&stacked, "fa")[1] + 40.0 - 0.5, "the second float stacks below the first");
+}
