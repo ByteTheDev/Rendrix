@@ -2132,3 +2132,86 @@ fn audio_volume_mute_and_loop_reflect_their_properties() {
     assert_eq!(s(&mut r, "volErr"), "IndexSizeError/true");
     assert_eq!(s(&mut r, "a.volume"), "0.25");
 }
+
+// ----- `<video>`: element → pipeline → texture ----------------------------------------------
+
+/// Wait (bounded) for the decode-ahead worker to put a picture on the element.
+fn wait_for_video_frame(r: &mut JsRuntime, node: rendrix_dom::NodeId, ms: u64) -> Option<(u32, u32)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        r.tick();
+        if let Some(size) = r.engine.borrow().video_size(node) {
+            return Some(size);
+        }
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_video_element_shows_the_frame_the_clock_asks_for() {
+    let mut r = rt_with("<video id=\"v\" src=\"mock:video\"></video>", MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.vid = document.getElementById('v'); globalThis.log = []; for (const t of ['loadedmetadata','canplay','play','timeupdate']) vid.addEventListener(t, () => log.push(t));");
+    let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+    let audio = rendrix_media::open(rendrix_media::wav::sine_wav(8000, 1, 1.0, 440.0)).expect("audio track");
+    let video = rendrix_media::video::generated(16, 8, 300, 10.0);
+    r.host.borrow_mut().media.set_media_mock(node, audio, Some(video));
+
+    run(&mut r, "vid.play();");
+    assert_eq!(s(&mut r, "vid.videoWidth"), "16");
+    assert_eq!(s(&mut r, "vid.videoHeight"), "8");
+    assert_eq!(s(&mut r, "vid.paused"), "false");
+
+    let size = wait_for_video_frame(&mut r, node, 2000).expect("a picture reached the engine");
+    assert_eq!(size, (16, 8), "intrinsic size comes from the decoded frame");
+
+    // The frame is queued for the GPU under the element's id, and the display list paints it.
+    let uploads = r.engine.borrow().take_video_uploads();
+    assert!(!uploads.is_empty(), "the frame was handed to the shell");
+    assert_eq!(&uploads.last().expect("upload").rgba[..4], &rendrix_media::video::GENERATED_PALETTE[0]);
+    r.engine.borrow_mut().update(0.0);
+    let wanted = rendrix_gfx::video_image_id(node);
+    let painted = r.engine.borrow().display_list().items.iter().any(|i| matches!(i, rendrix_gfx::Item::Image(im) if im.image == wanted));
+    assert!(painted, "the video paints like an image");
+
+    // Playing on: the clock moves, and the picture changes with it.
+    for _ in 0..12 {
+        r.host.borrow_mut().media_advance(40.0);
+        r.tick();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(num_of(&mut r, "vid.currentTime") > 0.3, "currentTime {}", s(&mut r, "vid.currentTime"));
+    assert!(s(&mut r, "log.join(',')").contains("play"));
+    // A later frame is a different colour from the first: the pipeline followed the clock.
+    let later: Vec<_> = r.engine.borrow_mut().take_video_uploads();
+    assert!(
+        later.last().map(|u| u.rgba[..4].to_vec()).is_some_and(|px| px != rendrix_media::video::GENERATED_PALETTE[0].to_vec()),
+        "the picture advances with playback"
+    );
+
+    // A seek asks the pipeline for the picture at the new time.
+    run(&mut r, "vid.currentTime = 0.0;");
+    assert_eq!(s(&mut r, "vid.currentTime"), "0");
+    r.tick();
+}
+
+#[test]
+fn a_video_without_a_decoder_plays_its_audio_and_paints_nothing() {
+    let mut r = rt_with("<video id=\"v\" src=\"mock:video\"></video>", MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.vid = document.getElementById('v');");
+    let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+    let audio = rendrix_media::open(rendrix_media::wav::sine_wav(8000, 1, 1.0, 440.0)).expect("audio track");
+    r.host.borrow_mut().media.set_media_mock(node, audio, None);
+
+    run(&mut r, "vid.play();");
+    r.host.borrow_mut().media_advance(250.0);
+    r.tick();
+    assert!((num_of(&mut r, "vid.currentTime") - 0.25).abs() < 1e-9, "audio still plays");
+    assert!(r.engine.borrow().video_size(node).is_none(), "no picture without a decoder");
+    assert_eq!(s(&mut r, "vid.videoWidth"), "0");
+    assert!(r.engine.borrow_mut().take_video_uploads().is_empty());
+}

@@ -673,7 +673,8 @@ impl DomHost {
 
     /// Pump media once per frame and hand back the events to dispatch, in order.
     pub fn media_pump(&mut self) -> Vec<(NodeId, &'static str)> {
-        self.media.pump();
+        let engine = self.engine.clone();
+        self.media.pump(&engine);
         self.media.take_events()
     }
 

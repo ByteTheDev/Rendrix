@@ -883,6 +883,7 @@ fn table_column_widths_come_from_cols_and_cells() {
     assert_eq!(widths(&e, ["d", "e"]), [200.0, 200.0], "the request is withdrawn");
 }
 
+
 /// The same bundled face, offered to `@font-face` in three containers. `@font-face` registers a face
 /// under the family name inside the font file, so the `font-family` here is the fixture's own.
 fn font_face_engine(container: &str, bytes: &[u8], family: &str) -> Engine {
@@ -987,4 +988,64 @@ fn validation_bubble_flips_above_a_control_near_the_bottom() {
     let control = rect(&e, "i");
     assert!(bubble[1] + bubble[3] <= control[1] + 0.5, "no room below, so the bubble sits above: {bubble:?} vs {control:?}");
     assert!(bubble[1] >= 0.0, "still inside the viewport: {bubble:?}");
+}
+
+// ----- `<video>`: the picture paint path -----------------------------------------------------
+
+/// Every `Image` item whose texture id is the one a `<video>` node owns.
+fn video_quads(e: &Engine) -> Vec<rendrix_gfx::ImageItem> {
+    let id = by_id(e, "v");
+    let wanted = rendrix_gfx::video_image_id(id);
+    e.display_list().items.iter().filter_map(|i| if let rendrix_gfx::Item::Image(im) = i { (im.image == wanted).then(|| im.clone()) } else { None }).collect()
+}
+
+#[test]
+fn a_video_frame_lays_out_at_its_intrinsic_size_and_paints_like_an_image() {
+    // No CSS size: the element takes its intrinsic size from the first frame.
+    let mut e = engine(r#"<video id="v" src="movie.mp4"></video>"#, "body{margin:0}", 800.0, 600.0);
+    assert!(video_quads(&e).is_empty(), "nothing to paint before a frame arrives");
+    assert!(near(rect(&e, "v")[2], 300.0), "replaced-element default before the first frame: {:?}", rect(&e, "v"));
+
+    let frame = vec![255u8; 64 * 32 * 4];
+    e.set_video_frame(by_id(&e, "v"), 64, 32, frame);
+    e.update(0.1);
+    let r = rect(&e, "v");
+    assert!(near(r[2], 64.0) && near(r[3], 32.0), "intrinsic size from the picture: {r:?}");
+    let quads = video_quads(&e);
+    assert_eq!(quads.len(), 1, "one textured quad for the video");
+    assert!(near(quads[0].rect[2], 64.0) && near(quads[0].rect[3], 32.0), "{:?}", quads[0].rect);
+    assert_eq!(quads[0].uv, [0.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+fn a_new_video_frame_repaints_without_re_solving_layout() {
+    let mut e = engine(r#"<video id="v" src="movie.mp4" style="width:120px;height:60px;object-fit:cover"></video>"#, "body{margin:0}", 800.0, 600.0);
+    e.set_video_frame(by_id(&e, "v"), 64, 32, vec![0u8; 64 * 32 * 4]);
+    e.update(0.1);
+    let (frames, layouts) = (e.stats.frames, e.stats.layouts);
+
+    e.set_video_frame(by_id(&e, "v"), 64, 32, vec![9u8; 64 * 32 * 4]);
+    let info = e.update(0.2);
+    assert!(info.repainted, "a new frame repaints");
+    assert_eq!(e.stats.frames, frames + 1, "exactly one frame for the new picture");
+    assert_eq!(e.stats.layouts, layouts, "no layout re-solve for a frame that keeps its size");
+
+    // object-fit: cover crops vertically: the quad is the content box, the uv shows the crop.
+    let quads = video_quads(&e);
+    assert_eq!(quads.len(), 1);
+    assert!(near(quads[0].rect[2], 120.0) && near(quads[0].rect[3], 60.0), "{:?}", quads[0].rect);
+    assert!(near(quads[0].uv[3], 0.5), "2:1 picture in a 2:1 box needs no crop: {:?}", quads[0].uv);
+}
+
+#[test]
+fn clearing_and_freeing_a_video_stops_painting_it() {
+    let mut e = engine(r#"<video id="v" src="movie.mp4" style="width:80px;height:40px"></video>"#, "body{margin:0}", 800.0, 600.0);
+    let v = by_id(&e, "v");
+    e.set_video_frame(v, 32, 16, vec![0u8; 32 * 16 * 4]);
+    e.update(0.1);
+    assert_eq!(video_quads(&e).len(), 1);
+    e.clear_video_frame(v);
+    e.update(0.2);
+    assert!(video_quads(&e).is_empty(), "an unloaded element paints nothing");
+    assert!(e.video_size(v).is_none());
 }

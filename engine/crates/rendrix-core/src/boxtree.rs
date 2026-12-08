@@ -262,7 +262,10 @@ impl<'a> Builder<'a> {
                 }
                 // 3D scene host (`<rendrix-scene>`): a layout box with a scene viewport,
                 // same intrinsic size as other replaced elements without natural size.
-                "canvas" | "svg" | "iframe" | "video" | "object" | "embed" | "rendrix-scene" => (300.0, 150.0),
+                // A playing `<video>` lays out against its picture; until the first frame it
+                // keeps the replaced-element default the web uses.
+                "video" => engine.video_size(id).map(|(w, h)| (w as f32, h as f32)).unwrap_or((300.0, 150.0)),
+                "canvas" | "svg" | "iframe" | "object" | "embed" | "rendrix-scene" => (300.0, 150.0),
                 _ => (0.0, 0.0),
             };
             if let Some(a) = attr_px("width") {

@@ -1188,6 +1188,33 @@ impl Renderer {
         self.images.remove(&crate::display::canvas_image_id(node));
     }
 
+    /// Upload a `<video>` frame, reusing (or recreating on size change) the texture that
+    /// `video_image_id(node)` names: one texture per element, however many frames play.
+    pub fn upload_video(&mut self, node: u32, rgba: &[u8], width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let id = crate::display::video_image_id(node);
+        let same_size = self.images.get(&id).is_some_and(|t| t.width == width && t.height == height);
+        if same_size {
+            let mut pm = rgba.to_vec();
+            Self::premultiply(&mut pm);
+            self.queue.write_texture(
+                self.images.get(&id).unwrap().texture.as_image_copy(),
+                &pm,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+        } else {
+            self.upload_image_as(id, rgba, width, height);
+        }
+    }
+
+    /// Drop a `<video>` element's texture (its element was released).
+    pub fn clear_video(&mut self, node: u32) {
+        self.images.remove(&crate::display::video_image_id(node));
+    }
+
     /// Current GPU target size, if one exists.
     pub fn canvas_size(&self, node: u32) -> Option<(u32, u32)> {
         self.images.get(&crate::display::canvas_image_id(node)).map(|t| (t.width, t.height))

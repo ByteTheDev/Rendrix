@@ -99,6 +99,15 @@ pub struct ValidationBubble {
     pub message: String,
 }
 
+/// One decoded picture on its way to the GPU, tagged with the element that shows it.
+pub struct VideoFrameUpload {
+    pub node: NodeId,
+    pub width: u32,
+    pub height: u32,
+    /// Interleaved RGBA8, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
 pub struct Engine {
     pub doc: Document,
     pub(crate) text: RefCell<TextSystem>,
@@ -107,6 +116,10 @@ pub struct Engine {
     layout: TaffyEngine,
     pub(crate) assets: Box<dyn AssetProvider>,
     pub(crate) images: RefCell<Images>,
+    /// Current picture size per `<video>` node (what layout treats as its intrinsic size).
+    pub(crate) video_frames: RefCell<HashMap<NodeId, (u32, u32)>>,
+    /// Pictures waiting for the renderer to upload them under `video_image_id(node)`.
+    video_uploads: RefCell<Vec<VideoFrameUpload>>,
     pub viewport: (f32, f32),
     pub scale: f32,
     pub dark: bool,
@@ -167,6 +180,8 @@ impl Engine {
             layout: TaffyEngine::new(),
             assets,
             images: RefCell::new(Images::default()),
+            video_frames: RefCell::new(HashMap::new()),
+            video_uploads: RefCell::new(Vec::new()),
             viewport: (800.0, 600.0),
             scale: 1.0,
             dark: false,
@@ -270,6 +285,44 @@ impl Engine {
     /// Images decoded since the last call; the renderer must upload them under their ids.
     pub fn take_image_uploads(&self) -> Vec<ImageEntry> {
         std::mem::take(&mut self.images.borrow_mut().pending_upload)
+    }
+
+    /// Show a decoded video picture for `node`. The picture is queued for upload under
+    /// `rendrix_gfx::video_image_id(node)`, so a stream overwrites one texture instead of
+    /// allocating one per frame. The first picture of a node also marks layout dirty (its
+    /// intrinsic size just became known); later ones are paint-only, so a playing video never
+    /// re-solves layout.
+    pub fn set_video_frame(&mut self, node: NodeId, width: u32, height: u32, rgba: Vec<u8>) {
+        if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+            return;
+        }
+        let first = self.video_frames.borrow_mut().insert(node, (width, height)).is_none();
+        self.video_uploads.borrow_mut().push(VideoFrameUpload { node, width, height, rgba });
+        if first {
+            // The intrinsic size lives outside ComputedStyle (like a replaced element's
+            // width/height attribute), so the box has to be rebuilt once and layout re-solved.
+            // Later frames keep that size unchanged and are paint-only.
+            self.doc.dirty.content = true;
+            self.doc.mark_style_dirty(node);
+        }
+        self.doc.dirty.paint = true;
+    }
+
+    /// The picture size a `<video>` node currently shows, once it has one.
+    pub fn video_size(&self, node: NodeId) -> Option<(u32, u32)> {
+        self.video_frames.borrow().get(&node).copied()
+    }
+
+    /// Pictures queued since the last call; the renderer uploads each under its node's id.
+    pub fn take_video_uploads(&self) -> Vec<VideoFrameUpload> {
+        std::mem::take(&mut self.video_uploads.borrow_mut())
+    }
+
+    /// Stop showing pictures for a node (its element was released or unloaded).
+    pub fn clear_video_frame(&mut self, node: NodeId) {
+        if self.video_frames.borrow_mut().remove(&node).is_some() {
+            self.doc.dirty.paint = true;
+        }
     }
 
     pub fn read_asset(&self, path: &str) -> Option<Vec<u8>> {
