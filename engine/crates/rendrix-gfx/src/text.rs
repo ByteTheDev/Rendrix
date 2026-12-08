@@ -339,10 +339,10 @@ impl TextSystem {
         }
     }
 
-    /// Register an application font (TTF/OTF bytes).
+    /// Register an application font (TTF/OTF/TTC, or WOFF/WOFF2 which are unpacked to SFNT first).
     pub fn load_font(&mut self, data: Vec<u8>) {
         self.ensure_loaded();
-        self.fonts.db_mut().load_font_data(data);
+        self.fonts.db_mut().load_font_data(crate::webfont::decode(data));
         self.installed = build_installed(&self.fonts);
         self.cache.clear();
         // New binary fonts can change every glyph: old templates are stale.
