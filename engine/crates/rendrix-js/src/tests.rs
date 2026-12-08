@@ -2000,8 +2000,11 @@ fn timeupdate_fires_while_playing_and_pause_freezes_the_clock() {
     run(&mut r, MEDIA_LISTENERS);
     run(&mut r, "a.load(); a.play();");
     r.tick();
-    r.host.borrow_mut().media_advance(600.0);
-    r.tick();
+    // The device consumes in small chunks, as a real one does.
+    for _ in 0..10 {
+        r.host.borrow_mut().media_advance(60.0);
+        r.tick();
+    }
     assert!(s(&mut r, "log.filter(t => t === 'timeupdate').length").parse::<usize>().unwrap() >= 2, "log {}", s(&mut r, "log.join(',')"));
 
     run(&mut r, "a.pause();");
@@ -2016,7 +2019,9 @@ fn timeupdate_fires_while_playing_and_pause_freezes_the_clock() {
     run(&mut r, "a.play();");
     r.host.borrow_mut().media_advance(100.0);
     r.tick();
-    assert!((num_of(&mut r, "a.currentTime") - (paused_at + 0.1)).abs() < 1e-6);
+    let resumed = num_of(&mut r, "a.currentTime");
+    let log = s(&mut r, "log.join(',')");
+    assert!((resumed - (paused_at + 0.1)).abs() < 1e-6, "paused_at {paused_at} resumed {resumed} paused {} log {log}", s(&mut r, "a.paused"));
 }
 
 #[test]

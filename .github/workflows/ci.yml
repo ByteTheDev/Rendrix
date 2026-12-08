@@ -20,7 +20,7 @@ jobs:
           node-version: 22
       - name: Linux system libraries (windowing, clipboard, software Vulkan)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libxcb1-dev mesa-vulkan-drivers libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libxcb1-dev mesa-vulkan-drivers libudev-dev libasound2-dev
       # The GPU-heavy gfx and core suites create a fresh wgpu instance/device per test. On Linux's
       # headless software drivers (lavapipe/X11) concurrent device creation intermittently
       # segfaults the test binary, so run those packages' tests serially. They are separate
@@ -94,7 +94,7 @@ jobs:
       # libudev-sys build script only needs pkg-config to succeed: libudev-dev plus
       # PKG_CONFIG_ALLOW_CROSS=1 let it probe the host metadata harmlessly.
       - name: Install the ${{ matrix.cross }} cross C toolchain
-        run: sudo apt-get update && sudo apt-get install -y gcc-${{ matrix.cross }} g++-${{ matrix.cross }} libudev-dev
+        run: sudo apt-get update && sudo apt-get install -y gcc-${{ matrix.cross }} g++-${{ matrix.cross }} libudev-dev libasound2-dev
       - name: Install Rust toolchain with ${{ matrix.target }} target
         uses: dtolnay/rust-toolchain@stable
         with:

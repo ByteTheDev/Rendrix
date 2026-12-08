@@ -152,6 +152,9 @@ impl Player {
         if self.ended {
             self.seek(0.0)?;
         }
+        // Frames the device "played" while paused were silence, not our samples: resync the queue
+        // baseline so the buffer filled next counts as queued.
+        self.sink.flush();
         self.base_played = self.sink.frames_played();
         self.paused = false;
         self.ended = false;
