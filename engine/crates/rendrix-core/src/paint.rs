@@ -212,6 +212,24 @@ impl<'a> Painter<'a> {
         Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root }
     }
 
+    /// Paint the constraint-validation bubble: a soft-shadowed rounded surface in the app's own
+    /// palette, with the browser-ish message of the constraint that failed. It is drawn after the
+    /// document so no app content can cover it, and never as an OS dialog.
+    pub(crate) fn push_validation_bubble(&mut self, rect: [f32; 4], content: &rendrix_layout::InlineContent, colors: (Color, Color)) {
+        let (surface, ink) = colors;
+        let radii = [6.0; 4];
+        self.list.push(Item::Shadow(ShadowItem {
+            rect,
+            radii,
+            blur: 10.0,
+            color: Color { a: 0.30, ..Color::BLACK },
+            inset: false,
+            hole: rect,
+        }));
+        self.list.push(Item::Rect(RectItem { rect, radii, fill: Fill::Solid(surface), border: Some(Border::solid([1.0; 4], Color { a: 0.12, ..ink })) }));
+        self.list.push(Item::Text(TextItem { content: std::sync::Arc::new(content.clone()), x: rect[0] + 12.0, y: rect[1] + 9.0, width: rect[2] - 24.0 }));
+    }
+
     pub fn set_skip_body_background(&mut self, body: Option<NodeId>) {
         self.skip_body_bg = body;
     }

@@ -734,6 +734,55 @@ fn form_validation_reflects_constraints_and_invalid_events() {
 }
 
 #[test]
+fn failed_validation_shows_a_message_bubble_that_input_dismisses() {
+    let mut r = rt("<form id=f><input id=req required value=''><input id=em type=email value='nope'><input id=num type=number min=5 value='3'></form>");
+    // The message names the constraint that failed, in browser wording.
+    assert_eq!(s(&mut r, "document.getElementById('req').validationMessage"), "Please fill out this field.");
+    assert_eq!(s(&mut r, "document.getElementById('em').validationMessage"), "Please enter an email address.");
+    assert_eq!(s(&mut r, "document.getElementById('num').validationMessage"), "Value must be greater than or equal to 5.");
+    assert_eq!(
+        s(&mut r, "(() => { const i = document.getElementById('req'); i.setCustomValidity('Name is taken'); return i.validationMessage; })()"),
+        "Name is taken"
+    );
+    run(&mut r, "document.getElementById('req').setCustomValidity('');");
+    assert_eq!(s(&mut r, "document.getElementById('em').validationMessage.length > 0 && document.getElementById('req').validationMessage !== document.getElementById('em').validationMessage"), "true");
+
+    // Reporting an invalid form focuses the offending control and shows one bubble.
+    run(&mut r, "document.getElementById('f').reportValidity();");
+    // The bubble is positioned from the painted control box, so a frame has to run first.
+    r.engine.borrow_mut().update(0.016);
+    {
+        let e = r.engine.borrow();
+        let (node, message) = e.validation_bubble().expect("a bubble is shown");
+        assert_eq!(Some(node), e.doc.get_element_by_id("req"), "anchored to the first invalid control");
+        assert_eq!(message, "Please fill out this field.");
+        let rect = e.validation_bubble_rect().expect("the bubble has a place on screen");
+        assert!(rect[2] > 0.0 && rect[3] > 0.0, "{rect:?}");
+    }
+    // The message is in the accessibility tree too, as an `alert` under the control, so a screen
+    // reader gets it while the bubble is up.
+    {
+        let tree = crate::host::a11y::build_tree(&r.host.borrow());
+        let roles: Vec<(String, Option<String>)> = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| (format!("{:?}", n.role()), n.label().map(|l| l.to_string())))
+            .collect();
+        assert!(
+            roles.iter().any(|(role, label)| role == "Alert" && label.as_deref() == Some("Please fill out this field.")),
+            "the bubble message is exposed: {roles:?}"
+        );
+    }
+    // Typing in the control dismisses it, as does leaving it.
+    run(&mut r, "document.getElementById('req').dispatchEvent(new Event('input'));");
+    assert!(r.engine.borrow().validation_bubble().is_none(), "input dismisses the bubble");
+    run(&mut r, "document.getElementById('f').reportValidity();");
+    assert!(r.engine.borrow().validation_bubble().is_some(), "a second report shows it again");
+    run(&mut r, "document.getElementById('req').dispatchEvent(new Event('blur'));");
+    assert!(r.engine.borrow().validation_bubble().is_none(), "blur dismisses the bubble");
+}
+
+#[test]
 fn range_selection_custom_elements_and_contenteditable_work() {
     let mut r = rt("<div id=a>hello</div><div id=ed>edit me</div>");
     // Range over a text node.

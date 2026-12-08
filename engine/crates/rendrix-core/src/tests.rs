@@ -941,3 +941,50 @@ fn stacked_floats_narrow_different_line_bands() {
     assert!(rect(&stacked, "txt")[3] > rect(&alone, "txt")[3], "the wrapped paragraph is taller than the unwrapped one");
     assert!(rect(&stacked, "fb")[1] >= rect(&stacked, "fa")[1] + 40.0 - 0.5, "the second float stacks below the first");
 }
+
+#[test]
+fn validation_bubble_is_painted_inside_the_viewport_and_clears() {
+    use rendrix_gfx::Item;
+    let mut e = engine(
+        r#"<div id="spacer"></div><input id="i">"#,
+        "body{margin:0;padding:10px} #spacer{height:70px} input{display:block;width:200px;height:24px}",
+        320.0,
+        240.0,
+    );
+    let n = by_id(&e, "i");
+    e.show_validation_bubble(n, "Please fill out this field.");
+    e.set_time(0.1);
+    e.update(0.1);
+    let bubble = e.validation_bubble_rect().expect("the bubble is placed");
+    let control = rect(&e, "i");
+    assert!(bubble[1] >= control[1] + control[3] - 0.5, "below the control: {bubble:?} vs {control:?}");
+    assert!(bubble[0] >= 0.0 && bubble[0] + bubble[2] <= 320.0 + 0.5, "inside the viewport: {bubble:?}");
+    assert!(bubble[3] > 10.0, "tall enough for the message: {bubble:?}");
+    let items = &e.display_list().items;
+    assert!(matches!(items.last(), Some(Item::Text(_))), "the message is painted after the document");
+    assert_eq!(e.validation_bubble(), Some((n, "Please fill out this field.")));
+
+    e.dismiss_validation_bubble(Some(n));
+    e.set_time(0.2);
+    e.update(0.2);
+    assert!(e.validation_bubble_rect().is_none(), "a dismissed bubble leaves the frame");
+    assert!(!matches!(e.display_list().items.last(), Some(Item::Text(_))), "and is no longer painted");
+}
+
+#[test]
+fn validation_bubble_flips_above_a_control_near_the_bottom() {
+    let mut e = engine(
+        r#"<div id="spacer"></div><input id="i">"#,
+        "body{margin:0;padding:10px} #spacer{height:200px} input{display:block;width:200px;height:24px}",
+        320.0,
+        240.0,
+    );
+    let n = by_id(&e, "i");
+    e.show_validation_bubble(n, "Please fill out this field.");
+    e.set_time(0.1);
+    e.update(0.1);
+    let bubble = e.validation_bubble_rect().expect("placed");
+    let control = rect(&e, "i");
+    assert!(bubble[1] + bubble[3] <= control[1] + 0.5, "no room below, so the bubble sits above: {bubble:?} vs {control:?}");
+    assert!(bubble[1] >= 0.0, "still inside the viewport: {bubble:?}");
+}

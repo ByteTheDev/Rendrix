@@ -1597,6 +1597,23 @@ impl Host for DomHost {
                 e.reset_caret();
                 Val::Undefined
             }
+            // ---- constraint-validation bubble ----
+            "show_validation" => {
+                let mut e = doc!();
+                let n = id(a, 0)?;
+                let message = match a.get(1) {
+                    Some(Val::Str(s)) => s.to_string(),
+                    _ => return Err("show_validation: message must be a string".into()),
+                };
+                e.show_validation_bubble(n, message);
+                Val::Undefined
+            }
+            "dismiss_validation" => {
+                let mut e = doc!();
+                let n = id(a, 0)?;
+                e.dismiss_validation_bubble(Some(n));
+                Val::Undefined
+            }
             // ---- focus ----
             "focus" => {
                 let mut e = doc!();
@@ -2420,6 +2437,32 @@ pub mod a11y {
                 k.extend(top);
                 node.set_children(k);
             }
+        }
+        // A live validation bubble is part of the tree: an `alert` carrying the message the
+        // bubble shows, parented to the control it is anchored to. Without this the message would
+        // exist only as pixels.
+        if let Some((control, message)) = host.engine.borrow().validation_bubble() {
+            let mut alert = Node::new(Role::Alert);
+            alert.set_label(message.to_string());
+            let aid = AId(u64::MAX - 1);
+            let parent = AId(node_id(control).0);
+            let attached = match nodes.iter_mut().find(|(id, _)| *id == parent) {
+                Some((_, node)) => {
+                    let mut k = node.children().to_vec();
+                    k.push(aid);
+                    node.set_children(k);
+                    true
+                }
+                None => false,
+            };
+            if !attached {
+                if let Some((_, root)) = nodes.iter_mut().find(|(id, _)| *id == root_aid) {
+                    let mut k = root.children().to_vec();
+                    k.push(aid);
+                    root.set_children(k);
+                }
+            }
+            nodes.push((aid, alert));
         }
         let focus = doc.focused().map(node_id).unwrap_or(root_aid);
         let mut tree = TreeInfo::new(root_aid);

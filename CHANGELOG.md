@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- **Failed validation is visible.** `reportValidity()` (and a blocked `form.requestSubmit()`) now paints
+  a bubble anchored to the offending control, with the browser wording for the failing constraint in
+  `validationMessage`. It is engine-drawn in the app's palette, sits below the control or above it when
+  there is no room and always stays inside the viewport, disappears on the next `input` or `blur`, and
+  appears in the accessibility tree as an `alert` so the message is not lost to a screen reader.
 - `@font-face` now loads WOFF2 and WOFF files as well as TTF/OTF/TTC. Both containers are unpacked
   back to SFNT in the engine (WOFF2: one Brotli-compressed table stream plus the `glyf`/`loca`
   transform; WOFF1: per-table zlib), so shaping, measurement and the paragraph cache are unchanged

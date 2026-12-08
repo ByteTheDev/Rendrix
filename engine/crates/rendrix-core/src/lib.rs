@@ -92,9 +92,18 @@ pub struct EngineStats {
     pub cache_len: usize,
 }
 
+/// A constraint-validation message bubble, anchored to the control that failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationBubble {
+    pub node: NodeId,
+    pub message: String,
+}
+
 pub struct Engine {
     pub doc: Document,
     pub(crate) text: RefCell<TextSystem>,
+    /// The constraint-validation bubble shown for a failed `reportValidity()` / submit, if any.
+    validation_bubble: Option<ValidationBubble>,
     layout: TaffyEngine,
     pub(crate) assets: Box<dyn AssetProvider>,
     pub(crate) images: RefCell<Images>,
@@ -154,6 +163,7 @@ impl Engine {
         Engine {
             doc,
             text: RefCell::new(TextSystem::new()),
+            validation_bubble: None,
             layout: TaffyEngine::new(),
             assets,
             images: RefCell::new(Images::default()),
@@ -694,6 +704,10 @@ impl Engine {
         let mut painter = paint::Painter::new(self, &self.layout_result, list, html);
         painter.set_skip_body_background(skip_body);
         painter.paint_root(&tree);
+        if let (Some(rect), Some((_, message))) = (self.validation_bubble_rect(), self.validation_bubble()) {
+            let content = self.bubble_content(message);
+            painter.push_validation_bubble(rect, &content, self.bubble_colors());
+        }
         let paint::Painter { list, hits, scrolls, .. } = painter;
         let mut rects = HashMap::new();
         for h in &hits {
@@ -786,6 +800,87 @@ impl Engine {
             Some(tree) => apply_float_clear(tree, &mut self.layout_result),
             None => false,
         }
+    }
+
+    /// Show the constraint-validation bubble anchored to `node`, with the browser-ish message the
+    /// failing constraint produced. One bubble is live at a time, like a browser.
+    pub fn show_validation_bubble(&mut self, node: NodeId, message: impl Into<String>) {
+        let message = message.into();
+        if self.validation_bubble.as_ref().is_some_and(|b| b.node == node && b.message == message) {
+            return;
+        }
+        self.validation_bubble = Some(ValidationBubble { node, message });
+        self.force_repaint = true;
+    }
+
+    /// Hide the bubble, either for one control (`Some(node)`) or unconditionally (`None`).
+    pub fn dismiss_validation_bubble(&mut self, node: Option<NodeId>) {
+        let matches = match (&self.validation_bubble, node) {
+            (Some(b), Some(n)) => b.node == n,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if matches {
+            self.validation_bubble = None;
+            self.force_repaint = true;
+        }
+    }
+
+    /// The live bubble `(control, message)`, for the accessibility tree and for tests.
+    pub fn validation_bubble(&self) -> Option<(NodeId, &str)> {
+        self.validation_bubble.as_ref().map(|b| (b.node, b.message.as_str()))
+    }
+
+    /// Where the bubble is painted, in viewport coordinates: below the control when it fits, above
+    /// it otherwise, and always inside the viewport.
+    pub fn validation_bubble_rect(&self) -> Option<[f32; 4]> {
+        let bubble = self.validation_bubble.as_ref()?;
+        let control = *self.rects.get(&bubble.node)?;
+        let (w, h) = self.bubble_size(&bubble.message, control[2]);
+        let gap = 6.0;
+        let below = control[1] + control[3] + gap;
+        let y = if below + h <= self.viewport.1 - 4.0 { below } else { (control[1] - gap - h).max(4.0) };
+        let x = (control[0] + control[2] / 2.0 - w / 2.0).clamp(4.0, (self.viewport.0 - w - 4.0).max(4.0));
+        Some([x, y, w, h])
+    }
+
+    /// Bubble width and height for a message, measured with the app's text system at `min_w`
+    /// (the anchor width) and never wider than the viewport.
+    fn bubble_size(&self, message: &str, min_w: f32) -> (f32, f32) {
+        let content = self.bubble_content(message);
+        let width = min_w.clamp(160.0, (self.viewport.0 - 16.0).max(160.0));
+        let (_, text_h) = self.text.borrow_mut().measure(&content, Some(width - 24.0));
+        (width, text_h + 18.0)
+    }
+
+    /// The bubble's text as inline content in the app's own body font, so the message reads like the
+    /// rest of the page rather than a system dialog.
+    fn bubble_content(&self, message: &str) -> rendrix_layout::InlineContent {
+        let mut style = self
+            .doc
+            .body()
+            .and_then(|b| self.style_of(b))
+            .map(|s| (*s).clone())
+            .unwrap_or_default();
+        style.font_size = 13.0;
+        style.line_height = rendrix_css::LineHeight::Px(18.0);
+        style.color = self.bubble_colors().1;
+        style.text_align = rendrix_css::TextAlign::Left;
+        let style = std::sync::Arc::new(style);
+        rendrix_layout::InlineContent::new(
+            vec![rendrix_layout::InlineRun { text: message.to_string(), style: style.clone(), node: 0, is_break: false }],
+            style,
+        )
+    }
+
+    /// `(background, text)` for the bubble: the app's own text colour as the bubble surface and its
+    /// page background as the label, so the bubble follows the app's palette either way round.
+    fn bubble_colors(&self) -> (Color, Color) {
+        let body = self.doc.body().and_then(|b| self.style_of(b));
+        let ink = body.as_ref().map(|s| s.color).unwrap_or(Color::BLACK);
+        let paper = body.as_ref().map(|s| s.background_color).filter(|c| c.a > 0.0).unwrap_or(Color::WHITE);
+        let surface = Color { a: 0.96, ..ink };
+        (surface, paper)
     }
 
     /// Re-run layout once after floats changed a text block's wrap: line widths moved, so the
