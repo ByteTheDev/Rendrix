@@ -79,6 +79,11 @@
   distributions) and only added the execute bit after the swap; it now copies next to the executable,
   sets the mode first, and renames atomically. Covered by a unit test; the `EXDEV` case itself needs a
   Linux machine with tmpfs `/tmp`.
+- **A timed-out swapchain acquire no longer loses the frame.** On `SurfaceError::Timeout` the driver returned
+  without presenting, but the engine had already consumed its display list, so nothing asked for the frame
+  again and the window could stay stale after being un-minimized or un-occluded (seen as a risk on
+  Wayland/Vulkan). It now requests a forced present. Compile-checked only; the timeout needs a compositor
+  that withholds buffers to reproduce.
 
 ### Added
 - **Runnable adapter examples and a Vue 3 adapter (R5.1):** `examples/react-contacts` and
