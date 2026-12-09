@@ -2135,7 +2135,9 @@ fn audio_volume_mute_and_loop_reflect_their_properties() {
 
 // ----- `<video>`: element → pipeline → texture ----------------------------------------------
 
-/// Wait (bounded) for the decode-ahead worker to put a picture on the element.
+/// Wait (bounded) for the decode-ahead worker to put a picture on the element. The bound is
+/// only a guard against a broken pipeline: what is waited for is the picture itself, never a
+/// fixed amount of elapsed time, so a slow CI machine cannot turn this into a failure.
 fn wait_for_video_frame(r: &mut JsRuntime, node: rendrix_dom::NodeId, ms: u64) -> Option<(u32, u32)> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     loop {
@@ -2165,7 +2167,7 @@ fn a_video_element_shows_the_frame_the_clock_asks_for() {
     assert_eq!(s(&mut r, "vid.videoHeight"), "8");
     assert_eq!(s(&mut r, "vid.paused"), "false");
 
-    let size = wait_for_video_frame(&mut r, node, 2000).expect("a picture reached the engine");
+    let size = wait_for_video_frame(&mut r, node, 10_000).expect("a picture reached the engine");
     assert_eq!(size, (16, 8), "intrinsic size comes from the decoded frame");
 
     // The frame is queued for the GPU under the element's id, and the display list paints it.
@@ -2177,20 +2179,31 @@ fn a_video_element_shows_the_frame_the_clock_asks_for() {
     let painted = r.engine.borrow().display_list().items.iter().any(|i| matches!(i, rendrix_gfx::Item::Image(im) if im.image == wanted));
     assert!(painted, "the video paints like an image");
 
-    // Playing on: the clock moves, and the picture changes with it.
-    for _ in 0..12 {
+    // Playing on: the clock moves, and the picture changes with it. The clock is the in-memory
+    // sink's and is advanced by hand here, so this waits for a different picture to arrive
+    // rather than assuming the decode-ahead worker was scheduled within a fixed handful of
+    // 2 ms sleeps — which is what made this assertion fail on loaded CI machines.
+    let first = rendrix_media::video::GENERATED_PALETTE[0];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut advanced: Option<[u8; 4]> = None;
+    while std::time::Instant::now() < deadline {
         r.host.borrow_mut().media_advance(40.0);
         r.tick();
+        for upload in r.engine.borrow_mut().take_video_uploads() {
+            let px = [upload.rgba[0], upload.rgba[1], upload.rgba[2], upload.rgba[3]];
+            if px != first && advanced.is_none() {
+                advanced = Some(px);
+            }
+        }
+        if advanced.is_some() && num_of(&mut r, "vid.currentTime") >= 0.4 {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(num_of(&mut r, "vid.currentTime") > 0.3, "currentTime {}", s(&mut r, "vid.currentTime"));
+    assert!(num_of(&mut r, "vid.currentTime") >= 0.4, "the clock advanced: currentTime {}", s(&mut r, "vid.currentTime"));
     assert!(s(&mut r, "log.join(',')").contains("play"));
     // A later frame is a different colour from the first: the pipeline followed the clock.
-    let later: Vec<_> = r.engine.borrow_mut().take_video_uploads();
-    assert!(
-        later.last().map(|u| u.rgba[..4].to_vec()).is_some_and(|px| px != rendrix_media::video::GENERATED_PALETTE[0].to_vec()),
-        "the picture advances with playback"
-    );
+    assert!(advanced.is_some_and(|px| px != first), "the picture advances with playback ({advanced:?})");
 
     // A seek asks the pipeline for the picture at the new time.
     run(&mut r, "vid.currentTime = 0.0;");
@@ -2219,7 +2232,7 @@ fn a_real_h264_file_reports_its_size_and_paints_its_frames() {
 
     let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
     run(&mut r, "vid.play();");
-    let size = wait_for_video_frame(&mut r, node, 5000).expect("a decoded picture reached the engine");
+    let size = wait_for_video_frame(&mut r, node, 10_000).expect("a decoded picture reached the engine");
     assert_eq!(size, (64, 48));
     let uploads = r.engine.borrow_mut().take_video_uploads();
     let last = uploads.last().expect("a frame was handed to the shell");
