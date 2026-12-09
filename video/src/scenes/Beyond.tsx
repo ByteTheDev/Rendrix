@@ -5,32 +5,32 @@ import { Rise } from "../components/Type";
 import { hold } from "../components/Backdrop";
 import { theme, sec } from "../theme";
 import { useLayout } from "../layout";
-import { GameEditor } from "../mockups/GameEditor";
-import { CodeEditor } from "../mockups/CodeEditor";
-import { DesktopApp } from "../mockups/DesktopApp";
-import { ModelingApp } from "../mockups/ModelingApp";
-import { BrowserApp } from "../mockups/BrowserApp";
+import { AudioApp } from "../mockups/AudioApp";
+import { FontApp } from "../mockups/FontApp";
+import { FloatApp } from "../mockups/FloatApp";
+import { FormApp } from "../mockups/FormApp";
 import { MockProps } from "../mockups/ui";
 
 type Shot = {
   label: string;
   Comp: React.FC<MockProps>;
+  /** local start and length in seconds; every start lands on a timeline.json cut */
+  at: number;
+  len: number;
   /** camera: start/end rotateY, rotateX, scale, translate */
   cam: { ry: [number, number]; rx: [number, number]; s: [number, number]; x: [number, number]; y: [number, number] };
 };
 
 const SHOTS: Shot[] = [
-  { label: "GAME ENGINE EDITOR", Comp: GameEditor, cam: { ry: [-9, -2], rx: [3, 1], s: [1.0, 1.1], x: [-60, 20], y: [0, 0] } },
-  { label: "CODE EDITOR", Comp: CodeEditor, cam: { ry: [7, 1], rx: [2, 0], s: [1.08, 1.0], x: [40, -20], y: [10, 0] } },
-  { label: "NATIVE DESKTOP APPLICATION", Comp: DesktopApp, cam: { ry: [-5, 6], rx: [4, 1], s: [1.0, 1.08], x: [-30, 30], y: [0, -10] } },
-  { label: "3D MODELING ENVIRONMENT", Comp: ModelingApp, cam: { ry: [8, -4], rx: [2, 3], s: [1.05, 1.0], x: [30, -30], y: [0, 10] } },
-  { label: "BROWSER", Comp: BrowserApp, cam: { ry: [-6, 0], rx: [1, 0], s: [1.0, 1.1], x: [-40, 0], y: [8, 0] } },
+  { label: "<AUDIO> PLAYS", Comp: AudioApp, at: 0, len: 4.8, cam: { ry: [-9, -2], rx: [3, 1], s: [1.0, 1.08], x: [-60, 20], y: [0, 0] } },
+  { label: "@FONT-FACE  ·  WOFF + WOFF2", Comp: FontApp, at: 4.8, len: 2.4, cam: { ry: [7, 1], rx: [2, 0], s: [1.08, 1.0], x: [40, -20], y: [10, 0] } },
+  { label: "TEXT FLOWS AROUND FLOATS", Comp: FloatApp, at: 7.2, len: 2.4, cam: { ry: [-5, 6], rx: [4, 1], s: [1.0, 1.08], x: [-30, 30], y: [0, -10] } },
+  { label: "CONSTRAINT-VALIDATION BUBBLE", Comp: FormApp, at: 9.6, len: 2.8, cam: { ry: [8, -4], rx: [2, 3], s: [1.05, 1.0], x: [30, -30], y: [0, 10] } },
 ];
 
-const SHOT_LEN = sec(2.4);
 const OVERLAP = sec(0.5);
 
-/** Scene 5: five vision shots with cinematic camera moves. */
+/** Scene 5: the v0.5.4 changes as four shots with cinematic camera moves. */
 export const Beyond: React.FC = () => {
   const f = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
@@ -45,7 +45,8 @@ export const Beyond: React.FC = () => {
     <SceneFade inFrames={sec(0.3)} outFrames={sec(0.5)}>
       <AbsoluteFill style={{ perspective: 2600, perspectiveOrigin: "50% 38%" }}>
         {SHOTS.map((S, i) => {
-          const start = i * SHOT_LEN;
+          const start = sec(S.at);
+          const SHOT_LEN = sec(S.len);
           const local = f - start;
           const end = SHOT_LEN + (i === SHOTS.length - 1 ? 9999 : OVERLAP);
           if (local < -OVERLAP || local > end) return null;
@@ -85,16 +86,17 @@ export const Beyond: React.FC = () => {
       {/* shot index + disclaimer */}
       <AbsoluteFill style={{ pointerEvents: "none" }}>
         <div style={{ position: "absolute", top: pick(1010, 1790), left: 0, right: 0, textAlign: "center", fontFamily: theme.fonts.mono, fontSize: 15, letterSpacing: "0.26em", color: theme.colors.ghost }}>
-          VISION CONCEPTS  -  ILLUSTRATIVE, NOT SHIPPING PRODUCTS
+          ILLUSTRATIVE UI  -  BEHAVIOUR SHIPPED IN v0.5.4, NOT A SCREEN CAPTURE
         </div>
         <div style={{ position: "absolute", top: pick(28, 130), left: 0, right: 0, display: "flex", justifyContent: "center" }}>
           {SHOTS.map((S, i) => {
-            const local = f - i * SHOT_LEN;
+            const SHOT_LEN = sec(S.len);
+            const local = f - sec(S.at);
             const on = local >= 0 && local < SHOT_LEN;
             const p = hold(local, 0, sec(0.35));
             return on ? (
               <div key={i} style={{ fontFamily: theme.fonts.mono, fontSize: 17, letterSpacing: "0.3em", color: theme.colors.dim, opacity: p * (1 - hold(local, SHOT_LEN - sec(0.25), SHOT_LEN)), transform: `translateY(${(1 - p) * 10}px)` }}>
-                {String(i + 1).padStart(2, "0")} / 05  ·  {S.label}
+                {String(i + 1).padStart(2, "0")} / 04  ·  {S.label}
               </div>
             ) : null;
           })}
@@ -104,9 +106,10 @@ export const Beyond: React.FC = () => {
       {/* captions */}
       <AbsoluteFill style={{ pointerEvents: "none", justifyContent: "flex-end", alignItems: "center", paddingBottom: pick(66, 200) }}>
         <div style={{ position: "relative", width: w, height: pick(120, 200) }}>
-          <Caption text="Not just applications." from={sec(0.5)} to={sec(4.9)} f={f} />
-          <Caption text="Not just games." from={sec(5.1)} to={sec(9.3)} f={f} />
-          <Caption text="A platform to build almost anything." from={sec(9.5)} to={durationInFrames} f={f} big />
+          <Caption text="<audio> plays." from={sec(0.5)} to={sec(4.7)} f={f} big />
+          <Caption text="Fonts, as downloaded." from={sec(5.0)} to={sec(7.1)} f={f} />
+          <Caption text="Text flows around floats." from={sec(7.3)} to={sec(9.5)} f={f} />
+          <Caption text="Validation you can see." from={sec(9.7)} to={durationInFrames} f={f} big />
         </div>
       </AbsoluteFill>
     </SceneFade>

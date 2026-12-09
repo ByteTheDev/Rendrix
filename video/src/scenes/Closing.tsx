@@ -3,6 +3,8 @@ import { AbsoluteFill, interpolate, useCurrentFrame, useVideoConfig } from "remo
 import { SceneFade } from "../components/SceneFade";
 import { Rise, Words } from "../components/Type";
 import { RMark } from "../components/Mark";
+import { VersionPill } from "../components/Version";
+import { VERSION } from "../theme";
 import { Lockup } from "./Intro";
 import { hold } from "../components/Backdrop";
 import { theme, sec } from "../theme";
@@ -46,8 +48,11 @@ export const Closing: React.FC = () => {
         >
           <Lockup at={sec(0.5)} markW={pick(190, 220)} wordSize={pick(190, 170)} sweepAt={sec(1.8)} />
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 30 }}>
+            <Rise at={sec(2.3)} distance={16}>
+              <VersionPill size={pick(28, 28)} />
+            </Rise>
             <Words
-              text="THE FUTURE OF NATIVE DEVELOPMENT."
+              text="AUDIO. FONTS. FLOATS. FORMS."
               at={sec(3.0)}
               per={4}
               size={pick(44, 42)}
@@ -75,7 +80,10 @@ export const Closing: React.FC = () => {
             filter: `blur(${(1 - markIn) * 8}px)`,
           }}
         >
-          <RMark width={pick(150, 170)} style={{ opacity: 0.95 + Math.sin(f / 40) * 0.05 }} />
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 36 }}>
+            <RMark width={pick(150, 170)} style={{ opacity: 0.95 + Math.sin(f / 40) * 0.05 }} />
+            <div style={{ fontFamily: theme.fonts.mono, fontSize: 24, letterSpacing: "0.3em", color: theme.colors.dim }}>RENDRIX {VERSION}</div>
+          </div>
         </div>
       </AbsoluteFill>
       {w > 0 && durationInFrames > 0 && null}

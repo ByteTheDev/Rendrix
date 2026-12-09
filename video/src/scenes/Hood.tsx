@@ -47,7 +47,7 @@ export const Hood: React.FC = () => {
       { id: "engine", label: "Native Rust Engine", sub: "", at: 4.0, rect: { x: eX, y: cy - eh / 2, w: ew, h: eh }, kind: "engine", group: "engine" },
       { id: "dom", label: "DOM / CSS / Layout", sub: "own implementation", at: 5.0, rect: { x: eX + 24, y: cy - eh / 2 + 70, w: ew / 2 - 36, h: eh - 94 }, kind: "child", group: "engine" },
       { id: "gpu", label: "wgpu Rendering", sub: "GPU pixels", at: 6.0, rect: { x: eX + ew / 2 + 12, y: cy - eh / 2 + 70, w: ew / 2 - 36, h: eh - 94 }, kind: "child", group: "engine" },
-      { id: "apps", label: "Native Applications", sub: "desktop, games, tools", at: 7.0, rect: { x: aX, y: cy - bh / 2, w: bw, h: bh }, group: "native" },
+      { id: "apps", label: "Native Applications", sub: "desktop apps", at: 7.0, rect: { x: aX, y: cy - bh / 2, w: bw, h: bh }, group: "native" },
     ];
     bracket = { a: cX, b: eX + ew, y: cy + eh / 2 + 56, vertical: false };
   } else {
@@ -63,7 +63,7 @@ export const Hood: React.FC = () => {
       { id: "engine", label: "Native Rust Engine", sub: "", at: 4.0, rect: { x: x0, y: eY, w: bw, h: eh }, kind: "engine", group: "engine" },
       { id: "dom", label: "DOM / CSS / Layout", sub: "own implementation", at: 5.0, rect: { x: x0 + 24, y: eY + 78, w: bw / 2 - 36, h: eh - 102 }, kind: "child", group: "engine" },
       { id: "gpu", label: "wgpu Rendering", sub: "GPU pixels", at: 6.0, rect: { x: x0 + bw / 2 + 12, y: eY + 78, w: bw / 2 - 36, h: eh - 102 }, kind: "child", group: "engine" },
-      { id: "apps", label: "Native Applications", sub: "desktop, games, tools", at: 7.0, rect: { x: x0, y: aY, w: bw, h: bh }, group: "native" },
+      { id: "apps", label: "Native Applications", sub: "desktop apps", at: 7.0, rect: { x: x0, y: aY, w: bw, h: bh }, group: "native" },
     ];
     bracket = { a: cY, b: eY + eh, y: 0, x: x0 - 34, vertical: true };
   }

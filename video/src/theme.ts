@@ -44,6 +44,7 @@ export const theme = {
   },
 } as const;
 
+export const VERSION = "v0.5.4";
 export const FPS = timeline.fps;
 export const TOTAL_FRAMES = Math.round(timeline.total * FPS);
 /** seconds -> frames */

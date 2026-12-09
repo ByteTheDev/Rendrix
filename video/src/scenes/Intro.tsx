@@ -3,6 +3,7 @@ import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } fr
 import { SceneFade } from "../components/SceneFade";
 import { RMark, Sweep, WordmarkText } from "../components/Mark";
 import { Rise } from "../components/Type";
+import { VersionPill } from "../components/Version";
 import { hold } from "../components/Backdrop";
 import { theme, sec } from "../theme";
 import { useLayout } from "../layout";
@@ -91,6 +92,8 @@ export const Intro: React.FC = () => {
         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: pick(64, 80) }}>
           <Lockup at={sec(0.1)} markW={pick(210, 250)} wordSize={pick(150, 150)} sweepAt={sec(1.4)} />
           <Rise at={sec(3.3)} distance={20}>
+            <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: pick(30, 34) }}>
+            <VersionPill size={pick(28, 28)} />
             <div
               style={{
                 fontFamily: theme.fonts.display,
@@ -102,7 +105,8 @@ export const Intro: React.FC = () => {
                 maxWidth: pick(1200, 800),
               }}
             >
-              A new direction for native development.
+              Rendrix now plays audio.
+            </div>
             </div>
           </Rise>
         </div>

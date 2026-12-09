@@ -6,7 +6,7 @@ import { hold } from "../components/Backdrop";
 import { theme, sec } from "../theme";
 import { useLayout } from "../layout";
 
-/** Scene 1: pure black, one hairline, two deliberate lines. */
+/** Scene 1: pure black, one hairline, two deliberate lines. The release hook is audio. */
 export const Opening: React.FC = () => {
   const f = useCurrentFrame();
   const { pick } = useLayout();
@@ -32,7 +32,7 @@ export const Opening: React.FC = () => {
             }}
           />
           <Words
-            text="WHAT IF YOUR NEXT APPLICATION..."
+            text="WHAT IF YOUR NATIVE APPLICATION..."
             at={sec(1.0)}
             per={sec(0.25)}
             size={size1}
@@ -45,7 +45,7 @@ export const Opening: React.FC = () => {
             rise={size1 * 0.4}
           />
           <Words
-            text="...WAS TRULY NATIVE?"
+            text="...HAD A VOICE?"
             at={sec(3.9)}
             per={sec(0.25)}
             size={size2}

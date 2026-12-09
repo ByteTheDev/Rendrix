@@ -4,6 +4,7 @@ import { SceneFade } from "../components/SceneFade";
 import { Words } from "../components/Type";
 import { hold } from "../components/Backdrop";
 import { theme, sec } from "../theme";
+import { Rise } from "../components/Type";
 import { useLayout } from "../layout";
 
 /** Scene 6: let the type breathe. A browser frame appears, then the type walks past it. */
@@ -11,6 +12,7 @@ export const Philosophy: React.FC = () => {
   const f = useCurrentFrame();
   const { pick, w, h } = useLayout();
   const size = pick(132, 116);
+  const size1 = pick(132, 86);
 
   // browser-window outline that appears with line 2 and is outgrown at "BEYOND"
   const appear = hold(f, sec(4.3), sec(5.1));
@@ -56,24 +58,32 @@ export const Philosophy: React.FC = () => {
         {/* line 1 */}
         <div style={{ position: "absolute", display: "flex", flexDirection: "column", alignItems: "center" }}>
           <Words
-            text="TYPE LESS."
+            text="SAY WHAT SHIPPED."
             at={sec(0.9)}
             per={sec(0.35)}
-            size={size}
+            size={size1} maxWidth={pick(1700, 980)}
             weight={800}
             tracking={0.01}
             exitAt={sec(3.9)}
             color={theme.colors.dim}
           />
           <Words
-            text="BUILD MORE."
+            text="SHIP WHAT YOU SAY."
             at={sec(1.8)}
             per={sec(0.35)}
-            size={size}
+            size={size1} maxWidth={pick(1700, 980)}
             weight={800}
             tracking={0.01}
             exitAt={sec(3.9)}
           />
+        </div>
+
+        <div style={{ position: "absolute", top: "50%", marginTop: pick(150, 190) }}>
+          <Rise at={sec(2.9)} distance={14}>
+            <div style={{ fontFamily: theme.fonts.mono, fontSize: pick(22, 22), letterSpacing: "0.16em", color: theme.colors.faint, textAlign: "center", opacity: 1 - hold(f, sec(3.7), sec(4.1)) }}>
+              README + LANDING PAGE REWRITTEN TO MATCH v0.5.4
+            </div>
+          </Rise>
         </div>
 
         {/* line 2 */}
