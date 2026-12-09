@@ -1496,20 +1496,32 @@ mod tests {
     #[test]
     fn vertical_writing_mode_measures_in_physical_axes() {
         let mut t = TextSystem::new();
-        let text = "vertical columns of text";
-        let mut s = ComputedStyle::default();
-        s.font_size = 16.0;
-        s.writing_mode = rendrix_css::WritingMode::VerticalRl;
-        let s = Arc::new(s);
-        let runs = vec![InlineRun { text: text.into(), style: s.clone(), node: 1, is_break: false }];
-        // Same glyphs, axes swapped: the size parameter bounds the reported *height* (the
-        // inline extent, i.e. one column's length), and the stacked lines become the width.
-        let (w, h) = t.measure(&InlineContent::new(runs.clone(), s.clone()), Some(60.0));
-        assert!(h <= 61.0, "the column limit bounds the reported height: {w}x{h}");
-        assert!(w > 30.0, "sixty-pixel columns of 16px text need more than one: {w}x{h}");
-        // Unconstrained, the same content is one long column: tall and one line wide.
-        let (w1, h1) = t.measure(&InlineContent::new(runs, s), None);
-        assert!(h1 > h && w1 < w, "no limit means a single long column: {w1}x{h1}");
+        // Short words and a limit derived from this machine's own measurement: no assertion here
+        // may depend on a metric the platform's fallback font chooses.
+        let text = "aa bb cc dd ee ff gg hh";
+        let mut style = ComputedStyle::default();
+        style.font_size = 16.0;
+        style.writing_mode = rendrix_css::WritingMode::VerticalRl;
+        let style = Arc::new(style);
+        let runs = vec![InlineRun { text: text.into(), style: style.clone(), node: 1, is_break: false }];
+        let (_, full_inline) = t.measure(&InlineContent::new(runs.clone(), style.clone()), None);
+        let limit = full_inline / 3.0;
+
+        let (w, h) = t.measure(&InlineContent::new(runs.clone(), style.clone()), Some(limit));
+        // The same content measured the ordinary way is the same paragraph, so the vertical
+        // result must be exactly that one with the axes swapped — not approximately.
+        let mut flat = ComputedStyle::default();
+        flat.font_size = 16.0;
+        let flat = Arc::new(flat);
+        let flat_runs = vec![InlineRun { text: text.into(), style: flat.clone(), node: 1, is_break: false }];
+        let (flat_w, flat_h) = t.measure(&InlineContent::new(flat_runs, flat), Some(limit));
+        assert_eq!((w, h), (flat_h, flat_w), "vertical text is horizontal text with the axes swapped");
+
+        // And the size parameter really does bound the inline (vertical) extent: standing in
+        // columns is shorter than one line and no narrower than it.
+        // Measurement rounds up to whole pixels, so a line that fits can report one pixel over.
+        assert!(h <= limit.ceil(), "the inline extent obeys the limit: {h} <= {limit:.2}");
+        assert!(h < full_inline, "columns are shorter than one line: {h} < {full_inline}");
     }
 
     #[test]
