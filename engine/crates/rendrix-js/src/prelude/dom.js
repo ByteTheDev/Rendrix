@@ -1411,7 +1411,7 @@ function normalizeMesh(m, i) {
   if (typeof geo.kind !== 'string' || !geo.kind) throw new DOMException(`RendrixScene: mesh ${i} needs geo.kind`, 'NotSupportedError');
   const mat = m.material && typeof m.material === 'object' ? m.material : {};
   const xf = m.transform && typeof m.transform === 'object' ? m.transform : {};
-  return {
+  const mesh = {
     geo,
     material: {
       color: mat.color === undefined ? [1, 1, 1, 1] : mat.color,
@@ -1426,13 +1426,27 @@ function normalizeMesh(m, i) {
       scale: scale3(xf.scale),
     },
   };
+  // A staged material texture (RendrixScene.setTexture) and instanced copies are optional and
+  // must survive normalisation, or the GPU path would never see them.
+  if (Number.isFinite(+mat.textureId) && +mat.textureId > 0) mesh.material.textureId = +mat.textureId;
+  if (Array.isArray(m.instances) && m.instances.length) {
+    mesh.instances = m.instances.map((it, j) => {
+      if (!it || typeof it !== 'object') throw new TypeError(`RendrixScene: mesh ${i} instance ${j} must be an object`);
+      return {
+        pos: num3(it.pos, [0, 0, 0]),
+        rotEulerDeg: num3(it.rotEulerDeg !== undefined ? it.rotEulerDeg : it.rot, [0, 0, 0]),
+        scale: scale3(it.scale),
+      };
+    });
+  }
+  return mesh;
 }
 function defaultSceneCamera() { return { fovY: 45, near: 0.1, far: 100, position: [0, 0, 5], lookAt: [0, 0, 0] }; }
 function normalizeDesc(desc) {
   if (!desc || typeof desc !== 'object') throw new TypeError('RendrixScene: scene description must be an object');
   const cam = desc.camera && typeof desc.camera === 'object' ? desc.camera : {};
   const d = defaultSceneCamera();
-  return {
+  const out = {
     camera: {
       fovY: Number.isFinite(+cam.fovY) ? +cam.fovY : d.fovY,
       near: Number.isFinite(+cam.near) && +cam.near > 0 ? +cam.near : d.near,
@@ -1444,6 +1458,9 @@ function normalizeDesc(desc) {
     lights: Array.isArray(desc.lights) && desc.lights.length ? desc.lights : [{ dir: [0.4, 0.8, 0.6] }],
     background: desc.background !== undefined ? desc.background : (desc.clearColor !== undefined ? desc.clearColor : [0, 0, 0, 0]),
   };
+  // `shadows: true` or a settings object; absent means off (keep existing scenes unchanged).
+  if (desc.shadows !== undefined) out.shadows = desc.shadows;
+  return out;
 }
 class RendrixSceneHandle {
   constructor(el, desc) { Object.defineProperty(this, '_el', { value: el }); this._desc = desc; }
@@ -1457,10 +1474,16 @@ class RendrixSceneHandle {
     return this;
   }
   _add(geo, opts = {}) {
+    const material = { color: opts.color !== undefined ? opts.color : [1, 1, 1, 1], emissive: opts.emissive || 0 };
+    if (opts.metal !== undefined) material.metal = opts.metal;
+    if (opts.rough !== undefined) material.rough = opts.rough;
+    if (opts.cull !== undefined) material.cull = opts.cull;
+    if (opts.textureId !== undefined) material.textureId = opts.textureId;
     const mesh = normalizeMesh({
       geo,
-      material: { color: opts.color !== undefined ? opts.color : [1, 1, 1, 1], emissive: opts.emissive || 0 },
+      material,
       transform: { pos: opts.pos || opts.position || [0, 0, 0], rotEulerDeg: opts.rot || opts.rotEulerDeg || [0, 0, 0], scale: opts.scale === undefined ? 1 : opts.scale },
+      instances: opts.instances,
     }, this._desc.meshes.length);
     this._desc.meshes.push(mesh);
     mut('scene3d_upsert', this._el[ID], JSON.stringify(this._desc));
@@ -1468,6 +1491,7 @@ class RendrixSceneHandle {
   }
   addBox(opts) { return this._add({ kind: 'box', size: (opts && opts.size !== undefined) ? opts.size : 1 }, opts); }
   addPlane(opts) { return this._add({ kind: 'plane', size: (opts && opts.size !== undefined) ? opts.size : 1 }, opts); }
+  addSphere(opts) { return this._add({ kind: 'sphere', size: (opts && opts.size !== undefined) ? opts.size : 0.5 }, opts); }
   remove() { N('scene3d_remove', this._el[ID]); }
 }
 function rgbaToB64(data) {
@@ -1498,6 +1522,18 @@ const RendrixScene = {
     if (!el || !(el instanceof Element) || !SCENE_HOST_TAGS.includes(el.localName)) return null;
     const raw = N('scene3d_get', el[ID]);
     return raw === null ? null : JSON.parse(raw);
+  },
+  /**
+   * Load a static glTF 2.0 scene (`.gltf` with embedded data: buffers, or `.glb`) onto a GPU
+   * scene host (`<canvas data-3d>` or `<rendrix-scene>`). `desc` may set `camera`, `lights`,
+   * `shadows` and `background`; meshes, their hierarchy and materials come from the file.
+   * Returns the handle, whose `desc` is the merged scene. Skinning, morph targets and
+   * animation are not imported.
+   */
+  loadGltf(target, src, desc = {}) {
+    const el = resolveSceneHost(target);
+    const merged = N('scene3d_gltf', el[ID], String(src), JSON.stringify(desc || {}));
+    return new RendrixSceneHandle(el, JSON.parse(merged));
   },
 };
 const Rendrix3D = {

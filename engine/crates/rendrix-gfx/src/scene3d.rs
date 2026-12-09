@@ -174,21 +174,71 @@ impl Default for Material {
 pub struct Mesh {
     pub geometry: Geometry,
     pub material: Material,
-    /// World matrix; build with [`mat4_from_trs`].
+    /// World matrix for the single-copy case; build with [`mat4_from_trs`].
     pub transform: Mat4,
+    /// When non-empty, the world matrix of each copy of the same geometry. The GPU renderer
+    /// draws every copy from one instance buffer in a single draw call; the CPU rasterizer
+    /// draws them like ordinary meshes.
+    pub instances: Vec<Mat4>,
     /// Local-space bounding sphere, derived from the geometry at parse time.
     pub bounds: ([f32; 3], f32),
 }
 
 impl Mesh {
-    /// World-space bounding sphere: centre transformed, radius grown by the largest
-    /// basis-vector length (exact for uniform scale, conservative otherwise).
+    /// Every world matrix this mesh draws with: the single `transform`, or the instance list.
+    pub fn world_matrices(&self) -> std::borrow::Cow<'_, [Mat4]> {
+        if self.instances.is_empty() {
+            std::borrow::Cow::Owned(vec![self.transform])
+        } else {
+            std::borrow::Cow::Borrowed(&self.instances)
+        }
+    }
+
+    /// World-space bounding sphere around every copy: centres transformed, radius grown by the
+    /// largest basis-vector length (exact for uniform scale, conservative otherwise). One test
+    /// culls or keeps the whole instanced batch.
     pub fn world_sphere(&self) -> ([f32; 3], f32) {
-        let c = self.transform.transform_point3(Vec3::from(self.bounds.0));
-        let sx = self.transform.x_axis.truncate().length();
-        let sy = self.transform.y_axis.truncate().length();
-        let sz = self.transform.z_axis.truncate().length();
-        ([c.x, c.y, c.z], self.bounds.1 * sx.max(sy).max(sz).max(1e-9))
+        let matrices = self.world_matrices();
+        let (mut centre, mut radius) = (Vec3::ZERO, 0.0f32);
+        for (i, m) in matrices.iter().enumerate() {
+            let c = m.transform_point3(Vec3::from(self.bounds.0));
+            let r = self.bounds.1 * m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length()).max(1e-9);
+            if i == 0 {
+                (centre, radius) = (c, r);
+                continue;
+            }
+            let d = c.distance(centre);
+            if d + r > radius {
+                if d + radius > r {
+                    let grown = (radius + d + r) * 0.5;
+                    centre = centre + (c - centre) * ((d + r - grown) / d.max(1e-6));
+                    radius = grown;
+                } else {
+                    (centre, radius) = (c, r);
+                }
+            }
+        }
+        ([centre.x, centre.y, centre.z], radius)
+    }
+}
+
+/// Shadow-map settings for a scene. Off by default: a shadow changes how a scene looks, so
+/// existing scenes opt in with `"shadows": true`.
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowSettings {
+    pub enabled: bool,
+    /// Edge length of the directional depth map. Point lights use a cube map with a quarter of
+    /// this per face, so the six faces cost about one and a half directional maps.
+    pub map_size: u32,
+    /// Depth-comparison bias; the shader also offsets along the normal by one shadow texel.
+    pub bias: f32,
+    /// Whether the first point light casts a cube-map shadow.
+    pub point: bool,
+}
+
+impl Default for ShadowSettings {
+    fn default() -> Self {
+        ShadowSettings { enabled: false, map_size: 2048, bias: 0.0015, point: true }
     }
 }
 
@@ -228,6 +278,7 @@ pub struct Scene {
     pub camera: Camera,
     pub meshes: Vec<Mesh>,
     pub lights: Vec<Light>,
+    pub shadows: ShadowSettings,
     /// Bumped on every upsert; the renderer keys its GPU mesh cache on it.
     pub revision: u64,
 }
@@ -360,6 +411,133 @@ pub fn sphere_visible(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
 }
 
 // -------------------------------------------------------------------------------------------
+// Shadow views
+// -------------------------------------------------------------------------------------------
+
+/// Sphere around every mesh in the scene: centre and radius. Empty scenes return a small sphere
+/// at the origin so the shadow projection never degenerates.
+pub fn scene_sphere(meshes: &[Mesh]) -> (Vec3, f32) {
+    let (mut centre, mut radius) = (Vec3::ZERO, 0.0f32);
+    for (i, m) in meshes.iter().enumerate() {
+        let (c, r) = m.world_sphere();
+        let c = Vec3::from(c);
+        if i == 0 {
+            (centre, radius) = (c, r);
+            continue;
+        }
+        let d = c.distance(centre);
+        if d + r > radius {
+            if d + radius > r {
+                let grown = (radius + d + r) * 0.5;
+                centre = centre + (c - centre) * ((d + r - grown) / d.max(1e-6));
+                radius = grown;
+            } else {
+                (centre, radius) = (c, r);
+            }
+        }
+    }
+    (centre, radius.max(1.0))
+}
+
+/// An up vector that is never parallel to `dir`, so the light view is well defined for a light
+/// pointing straight up or down.
+fn shadow_up(dir: Vec3) -> Vec3 {
+    if dir.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    }
+}
+
+/// Directional shadow map view-projection: an orthographic box around the scene, looking along
+/// the light's travel direction.
+///
+/// One cascade, fitted to the whole scene rather than the camera frustum: the texel size in world
+/// units is `2 * radius / map_size`, so a 2048 map over a 10-unit scene resolves ~1 cm. Accuracy
+/// degrades linearly with scene size, and there is no cascade split — that is the honest limit.
+pub fn directional_shadow_vp(centre: Vec3, radius: f32, travel_dir: Vec3) -> Mat4 {
+    let r = radius.max(0.05);
+    let dir = if travel_dir.length_squared() > 1e-12 { travel_dir.normalize() } else { Vec3::new(0.35, -0.7, -0.9).normalize() };
+    let eye = centre - dir * (r * 2.0);
+    let view = Mat4::look_at_rh(eye, centre, shadow_up(dir));
+    let proj = glam::camera::rh::proj::directx::orthographic(-r, r, -r, r, 0.01, r * 4.0);
+    proj * view
+}
+
+/// The six 90° view-projections of a point light's cube-map shadow, in the cube-face order
+/// `[+X, -X, +Y, -Y, +Z, -Z]`. `range` sets the far plane.
+pub fn point_shadow_vps(pos: Vec3, range: f32) -> [Mat4; 6] {
+    let far = range.max(1.0);
+    let near = (far * 0.01).max(0.01);
+    let proj = glam::camera::rh::proj::directx::perspective(90f32.to_radians(), 1.0, near, far);
+    let faces: [(Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::NEG_Y),
+        (Vec3::NEG_X, Vec3::NEG_Y),
+        (Vec3::Y, Vec3::Z),
+        (Vec3::NEG_Y, Vec3::NEG_Z),
+        (Vec3::Z, Vec3::NEG_Y),
+        (Vec3::NEG_Z, Vec3::NEG_Y),
+    ];
+    faces.map(|(forward, up)| proj * Mat4::look_at_rh(pos, pos + forward, up))
+}
+
+#[cfg(test)]
+mod shadow_view_tests {
+    use super::*;
+
+    #[test]
+    fn the_directional_shadow_map_contains_the_scene() {
+        let centre = Vec3::new(0.0, 1.0, 0.0);
+        let vp = directional_shadow_vp(centre, 3.0, Vec3::new(0.3, -1.0, 0.2));
+        let ndc = vp * centre.extend(1.0);
+        assert!(ndc.x.abs() < 0.05 && ndc.y.abs() < 0.05, "scene centre maps near the map centre: {ndc:?}");
+        assert!(ndc.z > 0.0 && ndc.z < 1.0, "scene centre is inside the depth range: {ndc:?}");
+        // A caster two radii above the centre and towards the light still lands on the map.
+        let caster = centre - Vec3::new(0.3, -1.0, 0.2).normalize() * 1.5;
+        let ndc = vp * caster.extend(1.0);
+        assert!(ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && ndc.z > 0.0 && ndc.z < 1.0, "caster outside the map: {ndc:?}");
+    }
+
+    #[test]
+    fn point_shadow_faces_cover_every_direction() {
+        let pos = Vec3::new(1.0, 2.0, 3.0);
+        for (i, vp) in point_shadow_vps(pos, 20.0).iter().enumerate() {
+            let forward = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z][i];
+            let ndc = *vp * (pos + forward * 5.0).extend(1.0);
+            assert!(ndc.w > 0.0, "face {i} points away from its sample");
+            assert!(ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0, "face {i} sample outside the cube face: {ndc:?}");
+        }
+    }
+
+    #[test]
+    fn instances_are_parsed_and_culled_as_one_batch() {
+        let scene = Scene::from_json(
+            r#"{"meshes":[{"geo":{"kind":"box"},
+                 "instances":[
+                   {"pos":[0,0,0]},{"pos":[2,0,0]},{"pos":[-2,0,0],"scale":0.5}
+                 ]}]}"#,
+        )
+        .unwrap();
+        let mesh = &scene.meshes[0];
+        assert_eq!(mesh.world_matrices().len(), 3);
+        let (centre, radius) = mesh.world_sphere();
+        assert!((centre[0]).abs() < 1e-5 && (centre[1]).abs() < 1e-5 && (centre[2]).abs() < 1e-5);
+        assert!(radius > 2.0 && radius < 3.1, "batch sphere covers every copy, radius {radius}");
+    }
+
+    #[test]
+    fn shadow_settings_parse_in_both_forms() {
+        assert!(!Scene::from_json("{}").unwrap().shadows.enabled);
+        assert!(Scene::from_json(r#"{"shadows":true}"#).unwrap().shadows.enabled);
+        let s = Scene::from_json(r#"{"shadows":{"enabled":true,"mapSize":1000,"bias":0.01}}"#).unwrap();
+        assert!(s.shadows.enabled);
+        assert_eq!(s.shadows.map_size, 1024, "map sizes round up to a power of two");
+        assert_eq!(s.shadows.bias, 0.01);
+        assert!(Scene::from_json(r#"{"shadows":{"mapSize":4}}"#).is_err());
+    }
+}
+
+// -------------------------------------------------------------------------------------------
 // Procedural geometry
 // -------------------------------------------------------------------------------------------
 
@@ -474,6 +652,41 @@ struct Desc {
     meshes: Vec<MeshDesc>,
     #[serde(default)]
     lights: Vec<LightDesc>,
+    #[serde(default)]
+    shadows: ShadowsDesc,
+}
+
+/// `"shadows": true` or `{ "enabled": true, "mapSize": 2048, "bias": 0.0015, "point": true }`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ShadowsDesc {
+    Flag(bool),
+    Config {
+        #[serde(default = "d_true")]
+        enabled: bool,
+        #[serde(rename = "mapSize", default = "d_map_size")]
+        map_size: u32,
+        #[serde(default = "d_bias")]
+        bias: f32,
+        #[serde(default = "d_true")]
+        point: bool,
+    },
+}
+
+impl Default for ShadowsDesc {
+    fn default() -> Self {
+        ShadowsDesc::Config { enabled: false, map_size: d_map_size(), bias: d_bias(), point: true }
+    }
+}
+
+fn d_true() -> bool {
+    true
+}
+fn d_map_size() -> u32 {
+    2048
+}
+fn d_bias() -> f32 {
+    0.0015
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,6 +733,10 @@ struct MeshDesc {
     material: MatDesc,
     #[serde(default)]
     transform: TrDesc,
+    /// Extra copies of this geometry, each with its own world transform. Absent or empty draws
+    /// the single `transform`.
+    #[serde(default)]
+    instances: Vec<TrDesc>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -591,11 +808,15 @@ struct TrDesc {
     rot: Vec<f32>,
     #[serde(default = "d_scl")]
     scale: Vec<f32>,
+    /// Column-major 16-float matrix. Takes precedence over pos/rot/scale; glTF import uses it
+    /// so a node's full transform (including shear) survives.
+    #[serde(default)]
+    matrix: Option<Vec<f32>>,
 }
 
 impl Default for TrDesc {
     fn default() -> Self {
-        TrDesc { pos: d_pos(), rot: d_rot(), scale: d_scl() }
+        TrDesc { pos: d_pos(), rot: d_rot(), scale: d_scl(), matrix: None }
     }
 }
 
@@ -834,9 +1055,30 @@ impl Scene {
                 return Err(format!("{tag}: transform.scale must be finite numbers"));
             }
             let scl = scale_vec(&m.transform.scale).map_err(|e| format!("{tag}: {e}"))?;
-            let transform = mat4_from_trs(pos, rot, scl);
+            let transform = match &m.transform.matrix {
+                Some(v) => {
+                    if v.len() != 16 || v.iter().any(|x| !x.is_finite()) {
+                        return Err(format!("{tag}.transform.matrix must be 16 finite numbers, got {}", v.len()));
+                    }
+                    let mut a = [0.0f32; 16];
+                    a.copy_from_slice(v);
+                    Mat4::from_cols_array(&a)
+                }
+                None => mat4_from_trs(pos, rot, scl),
+            };
             let bounds = geometry.bounds();
-            meshes.push(Mesh { geometry, material, transform, bounds });
+            let mut instances = Vec::new();
+            for (j, it) in m.instances.iter().enumerate() {
+                let tag = format!("{tag}.instances[{j}]");
+                let pos = f3(&tag, &it.pos, "pos")?;
+                let rot = f3(&tag, &it.rot, "rotEulerDeg")?;
+                if it.scale.iter().any(|x| !x.is_finite()) {
+                    return Err(format!("{tag}: scale must be finite numbers"));
+                }
+                let scl = scale_vec(&it.scale).map_err(|e| format!("{tag}: {e}"))?;
+                instances.push(mat4_from_trs(pos, rot, scl));
+            }
+            meshes.push(Mesh { geometry, material, transform, instances, bounds });
         }
 
         let mut lights = Vec::with_capacity(desc.lights.len());
@@ -873,7 +1115,20 @@ impl Scene {
             }
         }
 
-        Ok(Scene { camera, meshes, lights, revision: 0 })
+        let shadows = match desc.shadows {
+            ShadowsDesc::Flag(enabled) => ShadowSettings { enabled, ..ShadowSettings::default() },
+            ShadowsDesc::Config { enabled, map_size, bias, point } => {
+                if !(16..=8192).contains(&map_size) {
+                    return Err(format!("scene.shadows.mapSize must be in 16..=8192, got {map_size}"));
+                }
+                if !bias.is_finite() || bias < 0.0 {
+                    return Err(format!("scene.shadows.bias must be a finite value >= 0, got {bias}"));
+                }
+                ShadowSettings { enabled, map_size: map_size.next_power_of_two().min(8192), bias, point }
+            }
+        };
+
+        Ok(Scene { camera, meshes, lights, shadows, revision: 0 })
     }
 }
 
@@ -1280,6 +1535,7 @@ mod tests {
             geometry: Geometry::Box,
             material: Material::default(),
             transform: mat4_from_trs([5.0, 0.0, 0.0], [0.0; 3], [2.0, 1.0, 1.0]),
+            instances: Vec::new(),
             bounds: Geometry::Box.bounds(),
         };
         let (c, r) = m.world_sphere();

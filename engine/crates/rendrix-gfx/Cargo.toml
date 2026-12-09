@@ -33,6 +33,10 @@ read-fonts = "=0.41.0"
 name = "text"
 harness = false
 
+[[bench]]
+name = "scene3d"
+harness = false
+
 # Web: WebGPU first, WebGL2 as the fallback for browsers (older iOS/Android WebViews) without it.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { workspace = true, features = ["webgl"] }
