@@ -57,6 +57,13 @@ pub struct TaffyEngine {
     /// tree re-reads only the changed chain plus the direct children of re-solved
     /// containers. Used by tests to prove collection is proportional to the change.
     pub last_collected_nodes: usize,
+    /// Box id -> the border-box width the shrink-to-fit pass resolved for its
+    /// `width: fit-content` (`max(min-content, min(available, max-content))`). Layout frames
+    /// that resolve the same widths reuse the previous pass' geometry.
+    fit_widths: HashMap<u64, f32>,
+    /// Number of `width: fit-content` boxes the last layout measured. Zero for documents
+    /// without one, which is the common path: the pass never runs.
+    pub last_fit_nodes: usize,
 }
 
 impl Default for TaffyEngine {
@@ -76,6 +83,8 @@ impl TaffyEngine {
             last_restyled_nodes: 0,
             last_synced_nodes: 0,
             last_collected_nodes: 0,
+            fit_widths: HashMap::new(),
+            last_fit_nodes: 0,
         }
     }
 
@@ -308,6 +317,7 @@ impl TaffyEngine {
         if let Some(prev_root) = self.root_id {
             if prev_root != root.id {
                 self.remove_cached_subtree(prev_root, out);
+                self.fit_widths.clear();
             }
         }
         self.root_id = Some(root.id);
@@ -346,6 +356,8 @@ impl TaffyEngine {
 
         // Mixed calc(): the first pass approximated Calc as its percent part to obtain
         // containing-block sizes; resolve to px and lay out again for exact geometry.
+        let mut calc_root: Option<LayoutNode> = None;
+        let mut tree_root = root_node;
         if has_calc_in_tree(root) {
             let resolved = resolve_tree_calcs(root, viewport.0, viewport.1, &out.boxes);
             // The resolved tree has fresh style Arcs, so the dirty hint no longer applies.
@@ -361,6 +373,23 @@ impl TaffyEngine {
             out.boxes.clear();
             let mut all = 0usize;
             collect_full(&self.tree, &resolved, &self.nodes, out, &mut all);
+            self.last_collected_nodes = all;
+            tree_root = root_node2;
+            calc_root = Some(resolved);
+        }
+
+        // `width: fit-content`: shrink the box to `max(min-content, min(available, max-content))`.
+        // The pass measures each such box (two subtree layouts), pins the resolved width as a
+        // px size and re-lays the tree out only when a width moved, so a frame that resolves
+        // the same widths pays for the measurement and nothing else.
+        let tree = calc_root.as_ref().unwrap_or(root);
+        let fit_ids = fit_content_boxes(tree, &self.nodes);
+        self.last_fit_nodes = fit_ids.len();
+        if !fit_ids.is_empty() && self.resolve_fit_content(&fit_ids, measurer) {
+            compute_with_measure(&mut self.tree, tree_root, avail, measurer);
+            out.boxes.clear();
+            let mut all = 0usize;
+            collect_full(&self.tree, tree, &self.nodes, out, &mut all);
             self.last_collected_nodes = all;
         }
 
@@ -607,6 +636,71 @@ fn compute_with_measure(tree: &mut TaffyTree<Ctx>, root_node: NodeId, avail: Siz
 }
 
 // ---------------------------------------------------------------------------------------------
+// `width: fit-content` (shrink-to-fit)
+// ---------------------------------------------------------------------------------------------
+
+/// The ids of every box whose `width` is `fit-content`, children before parents so an inner
+/// box is already pinned when an enclosing one measures it.
+fn fit_content_boxes(n: &LayoutNode, nodes: &HashMap<u64, Cached>) -> Vec<u64> {
+    fn walk(n: &LayoutNode, nodes: &HashMap<u64, Cached>, out: &mut Vec<u64>) {
+        for c in &n.children {
+            walk(c, nodes, out);
+        }
+        if n.style.width == Dim::FitContent && nodes.contains_key(&n.id) {
+            out.push(n.id);
+        }
+    }
+    let mut out = Vec::new();
+    walk(n, nodes, &mut out);
+    out
+}
+
+impl TaffyEngine {
+    /// Resolve `width: fit-content` for `ids` (children first) and pin each as a px size.
+    /// Returns whether any width moved, in which case the caller has to lay out again.
+    ///
+    /// Shrink-to-fit is `max(min-content, min(available, max-content))`; `available` is the
+    /// width the box filled in the pass that just ran. A box that resolves the same width as
+    /// the previous layout keeps the geometry it already has.
+    fn resolve_fit_content(&mut self, ids: &[u64], measurer: &mut dyn TextMeasurer) -> bool {
+        let mut changed = false;
+        for &id in ids {
+            let Some(c) = self.nodes.get(&id) else { continue };
+            let node = c.node;
+            let Ok(laid) = self.tree.layout(node).map(|l| (l.size.width, l.padding, l.border)) else { continue };
+            let (available, padding, border) = laid;
+            let mut style = c.style.clone();
+            // Measure with the width unresolved, so the content answers for the box.
+            style.size.width = Dimension::auto();
+            let _ = self.tree.set_style(node, style.clone());
+            let max_content = self.measure_extent(node, AvailableSpace::MaxContent, measurer);
+            let min_content = self.measure_extent(node, AvailableSpace::MinContent, measurer);
+            let target = min_content.max(available.min(max_content));
+            // `size.width` is the content box under `content-box` sizing.
+            let extra = if style.box_sizing == BoxSizing::ContentBox {
+                padding.left + padding.right + border.left + border.right
+            } else {
+                0.0
+            };
+            style.size.width = Dimension::length((target - extra).max(0.0));
+            let _ = self.tree.set_style(node, style);
+            if self.fit_widths.insert(id, target) != Some(target) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The box's border-box width when laid out into `available` space (`MaxContent` gives the
+    /// preferred width, `MinContent` the smallest width the content can take).
+    fn measure_extent(&mut self, node: NodeId, available: AvailableSpace, measurer: &mut dyn TextMeasurer) -> f32 {
+        let space = Size { width: available, height: AvailableSpace::MaxContent };
+        compute_with_measure(&mut self.tree, node, space, measurer);
+        self.tree.layout(node).map(|l| l.size.width).unwrap_or(0.0)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Mixed calc() resolution (second layout pass)
 // ---------------------------------------------------------------------------------------------
 
@@ -734,6 +828,9 @@ fn dim(d: Dim) -> Dimension {
         // Mixed calc(): first-pass approximation uses the percent part; a second layout
         // pass resolves it to px against the containing-block size (see `layout`).
         Dim::Calc(p, _) => Dimension::percent(p / 100.0),
+        // Shrink-to-fit: the width is measured after the first pass and pinned as px (see
+        // `TaffyEngine::resolve_fit_content`); the initial pass lays it out as `auto`.
+        Dim::FitContent => Dimension::auto(),
     }
 }
 
@@ -743,6 +840,8 @@ fn lpa(d: Dim) -> LengthPercentageAuto {
         Dim::Px(v) => LengthPercentageAuto::length(v),
         Dim::Percent(p) => LengthPercentageAuto::percent(p / 100.0),
         Dim::Calc(p, _) => LengthPercentageAuto::percent(p / 100.0),
+        // A fit-content size resolves to px before the box is asked for an inset value.
+        Dim::FitContent => LengthPercentageAuto::auto(),
     }
 }
 
@@ -752,6 +851,7 @@ fn lp(d: Dim) -> LengthPercentage {
         Dim::Px(v) => LengthPercentage::length(v),
         Dim::Percent(p) => LengthPercentage::percent(p / 100.0),
         Dim::Calc(p, _) => LengthPercentage::percent(p / 100.0),
+        Dim::FitContent => LengthPercentage::length(0.0),
     }
 }
 
@@ -954,12 +1054,18 @@ mod tests {
 
     struct FixedText;
     impl TextMeasurer for FixedText {
-        /// 10px per character, 20px per line.
+        /// 10px per character, 20px per line. `Some(0.0)` is min-content: the longest word,
+        /// one word per line (the real text system wraps at zero width the same way).
         fn measure(&mut self, c: &InlineContent, max_width: Option<f32>) -> (f32, f32) {
             let text: String = c.runs.iter().map(|r| r.text.as_str()).collect();
             let w = text.chars().count() as f32 * 10.0;
             match max_width {
-                Some(m) if m > 0.0 && w > m => {
+                Some(m) if m <= 0.0 => {
+                    let words: Vec<&str> = text.split_whitespace().collect();
+                    let longest = words.iter().map(|w| w.chars().count()).max().unwrap_or(0) as f32 * 10.0;
+                    (longest, words.len().max(1) as f32 * 20.0)
+                }
+                Some(m) if w > m => {
                     let per_line = (m / 10.0).floor().max(1.0);
                     let lines = (text.chars().count() as f32 / per_line).ceil();
                     (per_line * 10.0, lines * 20.0)
@@ -1074,6 +1180,39 @@ mod tests {
         assert_eq!(r.boxes[&4].width, 90.0);
         assert_eq!(r.boxes[&5].x, 0.0, "fourth item wraps to the next row");
         assert_eq!(r.boxes[&5].y, 20.0);
+    }
+
+
+    #[test]
+    fn width_fit_content_shrinks_a_box_to_its_content() {
+        // 13 characters at 10px each: max-content 130, min-content 130 (no spaces).
+        let root = node(1, &[], vec![node(2, &[("width", "fit-content")], vec![text(3, &[], "abcdefghijklm")])]);
+        let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut FixedText);
+        assert_eq!(r.boxes[&2].width, 130.0, "shrunk to the text, not the 800px body");
+
+        // A narrower container caps it: min(available, max-content), above min-content.
+        let root = node(1, &[("width", "100px")], vec![node(2, &[("width", "fit-content")], vec![text(3, &[], "abcd efgh ijkl")])]);
+        let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut FixedText);
+        assert_eq!(r.boxes[&2].width, 100.0, "max-content is 140, available 100");
+        assert!(r.boxes[&2].height > 20.0, "the text wrapped: {:?}", r.boxes[&2]);
+
+        // Content narrower than min-content keeps min-content: two words of 40px in a 30px box.
+        let root = node(1, &[("width", "30px")], vec![node(2, &[("width", "fit-content")], vec![text(3, &[], "abcd efgh")])]);
+        let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut FixedText);
+        assert_eq!(r.boxes[&2].width, 40.0, "max(min-content, min(available, max-content))");
+    }
+
+    #[test]
+    fn width_fit_content_pins_padding_and_box_sizing() {
+        let root = node(
+            1,
+            &[],
+            vec![
+                node(2, &[("width", "fit-content"), ("padding", "5px")], vec![text(4, &[], "abc")]),
+            ],
+        );
+        let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut FixedText);
+        assert_eq!(r.boxes[&2].width, 40.0, "30px of text plus 2x5px content-box padding");
     }
 
     #[test]

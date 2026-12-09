@@ -24,6 +24,16 @@
   ones. The decoder itself is the separate H.264 entry above.
 - Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
 
+### Added
+- **Shrink-to-fit tables and `table-layout` (R3.3).** `width` accepts the `fit-content` keyword and
+  layout resolves it: a box takes `max(min-content, min(available, max-content))` measured from its
+  own content, and the pass re-lays the tree out only when a width actually moves, so documents
+  without one pay nothing. An auto-width `display: table` / `inline-table` now uses it, so a table is
+  as wide as its columns instead of filling its container, and a column's declared width is a
+  minimum it may still grow past. `table-layout: fixed` is implemented: columns come from `<col>`
+  and declared cell widths with no content floor, and the undeclared ones share the remaining width
+  equally.
+
 ### Fixed
 - **React adapter integration test (R5.1).** `packages/react-adapter`'s headless matrix now runs green,
   all 16 steps. The failure was in the test, not the adapter: its first step asserted the `Suspense`

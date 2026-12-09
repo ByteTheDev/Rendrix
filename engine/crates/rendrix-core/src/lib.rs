@@ -1065,6 +1065,7 @@ impl Engine {
             rendrix_css::Dim::Px(v) => px(v),
             rendrix_css::Dim::Percent(p) => format!("{p}%"),
             rendrix_css::Dim::Calc(p, v) => format!("calc({p}% + {}px)", (v * 1000.0).round() / 1000.0),
+            rendrix_css::Dim::FitContent => "fit-content".to_string(),
         };
         let color = |c: Color| {
             let (r, g, b) = ((c.r * 255.0).round(), (c.g * 255.0).round(), (c.b * 255.0).round());
@@ -1259,6 +1260,11 @@ impl Engine {
                 rendrix_css::Clear::Left => "left",
                 rendrix_css::Clear::Right => "right",
                 rendrix_css::Clear::Both => "both",
+            }
+            .into(),
+            "table-layout" => match s.table_layout {
+                rendrix_css::TableLayout::Auto => "auto",
+                rendrix_css::TableLayout::Fixed => "fixed",
             }
             .into(),
             "column-count" => s.column_count.map(|n| n.to_string()).unwrap_or_else(|| "auto".into()),
