@@ -1,0 +1,74 @@
+name: release
+
+# Pushing a `v<version>` tag publishes @renasine-studios/rendrix to npm with provenance.
+#
+#   git tag -a v0.6.0 -m v0.6.0 && git push origin main --follow-tags
+#
+# The tag must match packages/cli/package.json and every other version token in the tree
+# (`npm run release -- --check`). Publishing needs the NPM_TOKEN repository secret; see
+# docs/RELEASING.md. A manual run only does a `--dry-run` publish, which proves the package
+# contents and the provenance handshake without touching the registry.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: publish @renasine-studios/rendrix
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # npm provenance signs an OIDC token that names this workflow and commit.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Every version token agrees
+        run: node scripts/release.mjs --check
+
+      - name: The tag matches the CLI version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          cli_version=$(node -p "require('./packages/cli/package.json').version")
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$cli_version" != "$tag_version" ]; then
+            echo "::error::tag v$tag_version does not match packages/cli version $cli_version"
+            exit 1
+          fi
+          echo "publishing $cli_version"
+
+      - name: Docs are regenerated
+        run: node website/build-docs.mjs --check
+
+      - name: CLI tests
+        run: node --test packages/cli/test/*.test.mjs
+
+      - name: npm publish (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: packages/cli
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public --dry-run
+
+      - name: npm publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: packages/cli
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
+      - name: Record what was published
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: packages/cli
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "published @renasine-studios/rendrix@$version from ${GITHUB_REF_NAME} (${GITHUB_SHA}) with provenance" >> "$GITHUB_STEP_SUMMARY"
