@@ -145,7 +145,21 @@ impl InlineContent {
 /// Measures inline content. Implemented by the text system.
 pub trait TextMeasurer {
     /// Size of `content` wrapped at `max_width` (`None` = no wrapping constraint / max-content).
+    ///
+    /// `max_width` is the inline-size limit in the content's writing mode. When
+    /// [`TextMeasurer::supports_vertical`] is true and the content's
+    /// `container.writing_mode` is vertical, that limit is a maximum *height*, and the
+    /// result is the physical `(width, height)`: the block extent (columns x line advance)
+    /// in `width` and the inline extent in `height`.
     fn measure(&mut self, content: &InlineContent, max_width: Option<f32>) -> (f32, f32);
+
+    /// Whether `measure` lays `vertical-rl`/`vertical-lr` content out in vertical columns.
+    /// A measurer that answers false keeps the horizontal approximation (the caller then
+    /// treats a vertical text box like any other), so the unpainted path never transposes
+    /// widths it did not receive.
+    fn supports_vertical(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]

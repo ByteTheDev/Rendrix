@@ -134,6 +134,16 @@
   like a block. What remains is the containing-block boundary: floats still do not narrow the
   lines of a sibling block.
 
+### Added
+- **`writing-mode` layout entry points (R3.3).** `TextMeasurer` gains `supports_vertical()`
+  (default `false`) and layout honours it: a vertical text box's inline limit is its `height`,
+  the measurer answers `(block extent, inline extent)` — columns by inline length — and a
+  declared `width` still wins as the block size, while an undeclared one is as wide as the
+  columns. `getComputedStyle().writing-mode` now reports the value. Nothing changes for a
+  document until a measurer reports support: text, lines and glyph runs still lay out
+  horizontally, which is what COMPATIBILITY.md's `writing-mode` row now says. The
+  `rendrix-gfx` vertical measurer is the remaining half.
+
 ### Fixed
 - **React adapter integration test (R5.1).** `packages/react-adapter`'s headless matrix now runs green,
   all 16 steps. The failure was in the test, not the adapter: its first step asserted the `Suspense`
