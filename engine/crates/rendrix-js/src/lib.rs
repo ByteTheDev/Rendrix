@@ -4,6 +4,7 @@
 pub mod desktop;
 pub mod engine_trait;
 pub mod host;
+pub mod media;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod quickjs;
 pub mod runtime;
@@ -13,6 +14,7 @@ pub mod canvas_ops;
 
 pub use engine_trait::{Host, JsEngine, JsError, Val};
 pub use host::{DomHost, Permissions, WindowCommand, WindowOpenRequest};
+pub use media::{MediaClock, MediaOutput};
 pub use runtime::{JsRuntime, TickInfo, WorkerEvent, WorkerRegistry, WORKER_MAX_PER_TICK};
 
 #[cfg(test)]

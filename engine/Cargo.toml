@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rendrix-css",
     "crates/rendrix-dom",
+    "crates/rendrix-media",
     "crates/rendrix-layout",
     "crates/rendrix-gfx",
     "crates/rendrix-core",
@@ -40,6 +41,7 @@ rendrix-css = { path = "crates/rendrix-css" }
 rendrix-dom = { path = "crates/rendrix-dom" }
 rendrix-layout = { path = "crates/rendrix-layout" }
 rendrix-gfx = { path = "crates/rendrix-gfx" }
+rendrix-media = { path = "crates/rendrix-media" }
 rendrix-core = { path = "crates/rendrix-core" }
 rendrix-js = { path = "crates/rendrix-js" }
 

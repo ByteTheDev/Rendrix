@@ -30,6 +30,8 @@ authoritative for resolved versions.
 | `getrandom` | 0.2 | `rendrix-js` | OS CSPRNG for crypto.getRandomValues | Backs crypto API | Negligible | 1 Essential | Keep. |
 | `ureq` | 2 (tls) | `rendrix-js` | HTTP client for fetch | Lightweight sync HTTP with TLS | Network-bound; thread per request | 2 Replaceable | Keep for now; replace only if HTTP/2/streaming needed (currently not supported). |
 | `arboard` | 3 | `rendrix-runtime` | System clipboard (text) | Native clipboard access | Negligible | 1 Essential | Keep. |
+| `symphonia` | 0.5.5 (mp3, aac, isomp4, flac, ogg, vorbis, wav, pcm) | `rendrix-media` | Pure-Rust container demuxing and audio decoding | Gives the media element real codecs without a C toolchain, a system library or a vendored binary, on all twelve packaging targets | Decode is off the frame path (it feeds the sink buffer); release size grows by roughly 1 MB of the runtime binary | 1 Essential | Keep. MPL-2.0 (file-level copyleft, not GPL): linking it keeps Rendrix MIT. An OS-native decoder per platform would be smaller but strands every target without one. |
+| `cpal` | 0.18 | `rendrix-media` (feature `device`, target-gated to Windows/macOS/Linux desktop) | OS audio output (WASAPI, CoreAudio, ALSA) | Writes decoded audio to the device and supplies the frame count that drives `currentTime` | The stream callback copies and line-resamples; no frame-path cost | 2 Replaceable (but keep) | Keep. Feature-gated per target: Android, iOS and wasm build without it, and playback there reports an actionable `error` until a mobile backend is wired. Linux builds need ALSA headers. |
 
 ## Internal crates (original implementation)
 

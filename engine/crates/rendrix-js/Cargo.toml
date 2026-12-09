@@ -23,6 +23,8 @@ sha2 = "0.11"
 
 # Native-only: the QuickJS engine, OS networking, file dialogs, and worker threads. On wasm32 the
 # browser provides the JavaScript engine (see `rendrix-web`) and network/dialog hooks.
+rendrix-media.workspace = true
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rquickjs.workspace = true
 getrandom = "0.2"
@@ -30,12 +32,22 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
 
-# File dialogs: desktop only (`rfd` has no Android/iOS backend).
+
+# Media elements: pure-Rust decoding on every target.
+rendrix-media.workspace = true
+
+# Audio output: cpal covers Windows (WASAPI), macOS (CoreAudio) and Linux (ALSA). Other targets
+# keep the in-memory sink and report an actionable error event instead of failing to compile.
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+rendrix-media = { workspace = true, features = ["device"] }
+
+# File dialogs: desktop only (rfd has no Android/iOS backend).
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))'.dependencies]
 rfd = "0.18"
 
 # rquickjs-sys 0.14 ships no pregenerated bindings for Android or iOS targets: generate them at
 # build time (requires libclang and the NDK / Xcode sysroot).
+
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 rquickjs = { workspace = true, features = ["bindgen"] }
 

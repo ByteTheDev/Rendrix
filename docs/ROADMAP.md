@@ -167,7 +167,7 @@ sequence (the handoff to the video pipeline).
 |---|---|
 | R6.1 Multi-process / security model | Not started; single-process with capability grants is the current scope. Execution limits are not a sandbox |
 | R6.2 3D rendering | Experimental scene API landed (R3.6); a full 3D engine is a separate effort |
-| R6.3 Media playback (`<video>`/`<audio>`) | Not started |
+| R6.3 Media playback (`<video>`/`<audio>`) | Audio half landed: `rendrix-media` (pure-Rust decoding, device-driven playback clock) and the `HTMLAudioElement`/`HTMLMediaElement` API with events. Not started: video frame decoding and painting, which needs a video decoder decision (ffmpeg-class native build vs. a narrower H.264 path) before it is scheduled |
 | R6.4 Distribution | Signing, NSIS installer, manifest and update client are wired; no signed/macOS/Linux install runs are recorded |
 | R6.5 Mobile shells | Experimental: Android and iOS runtimes and packaging, exercised on emulator/simulator in CI only |
 
