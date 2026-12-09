@@ -197,6 +197,22 @@ pub struct HttpRequest {
 
 pub type HttpBackend = Rc<dyn Fn(HttpRequest)>;
 
+/// Where `localStorage`/`sessionStorage` really live on this platform (see
+/// [`DomHost::set_storage_backend`]).
+///
+/// The host keeps both areas in memory and treats that copy as authoritative, so script reads
+/// never wait on the platform. A backend is what makes the copy durable: it seeds the mirror at
+/// startup ([`StorageBackend::load`]) and hears about every change afterwards. Native builds have
+/// no backend — they write the `localStorage.json` file instead — and the web target's backend
+/// forwards each change to the page, which owns the browser's `Storage` objects.
+pub trait StorageBackend {
+    /// Everything `area` ("local" or "session") already holds, to seed the host's mirror.
+    fn load(&self, area: &str) -> Vec<(String, String)>;
+    fn set(&self, area: &str, key: &str, value: &str);
+    fn remove(&self, area: &str, key: &str);
+    fn clear(&self, area: &str);
+}
+
 #[derive(Default)]
 struct Storage {
     local: BTreeMap<String, String>,
@@ -213,8 +229,8 @@ impl Storage {
         }
     }
     fn persist(&self) {
-        // The web target keeps storage in memory only (a browser-localStorage hook is follow-up
-        // work); the file write below is native-only.
+        // The web target persists through [`StorageBackend`] instead (the page owns the browser's
+        // `localStorage`); the file write below is native-only.
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(p) = &self.path {
@@ -239,6 +255,8 @@ pub struct DomHost {
     pub console: Vec<(String, String)>,
     pub echo_console: bool,
     storage: Storage,
+    /// The platform's real storage, when it is not a file (see [`StorageBackend`]).
+    storage_backend: Option<Rc<dyn StorageBackend>>,
     fetch_tx: Sender<FetchResult>,
     fetch_rx: Receiver<FetchResult>,
     cookie_tx: Sender<(String, Vec<String>)>,
@@ -386,7 +404,7 @@ impl DomHost {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut storage = Storage::default();
         // Native-only: localStorage lives in the per-user data directory, keyed by app name. The
-        // web target keeps storage in memory (browser-localStorage hook is follow-up work).
+        // web target installs a [`StorageBackend`] over the browser's own storage instead.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
@@ -409,6 +427,7 @@ impl DomHost {
             console: Vec::new(),
             echo_console: true,
             storage,
+            storage_backend: None,
             fetch_tx,
             fetch_rx,
             cookie_tx,
@@ -649,6 +668,45 @@ impl DomHost {
     /// Disable persistence of localStorage (tests).
     pub fn disable_storage_persistence(&mut self) {
         self.storage.path = None;
+    }
+
+    /// Hand storage to the platform: seed both areas from what it already holds and mirror every
+    /// later change out to it. Replaces the native file store.
+    pub fn set_storage_backend(&mut self, backend: Rc<dyn StorageBackend>) {
+        for area in ["local", "session"] {
+            let loaded = backend.load(area);
+            self.storage.area(area).extend(loaded);
+        }
+        self.storage.path = None;
+        self.storage_backend = Some(backend);
+    }
+
+    /// A change the platform saw in the real storage (the boot snapshot, or a `storage` event
+    /// from another tab): make script reads see it. Never echoed back to the platform.
+    pub fn storage_apply(&mut self, area: &str, key: Option<&str>, value: Option<&str>) {
+        let map = self.storage.area(area);
+        match (key, value) {
+            (Some(k), Some(v)) => {
+                map.insert(k.to_string(), v.to_string());
+            }
+            (Some(k), None) => {
+                map.remove(k);
+            }
+            (None, _) => map.clear(),
+        }
+    }
+
+    /// Persist one change: to the platform backend when one is installed, else to the native file.
+    fn storage_changed(&mut self, area: &str, key: Option<&str>, value: Option<&str>) {
+        if let Some(backend) = &self.storage_backend {
+            match (key, value) {
+                (Some(k), Some(v)) => backend.set(area, k, v),
+                (Some(k), None) => backend.remove(area, k),
+                (None, _) => backend.clear(area),
+            }
+        } else if area != "session" {
+            self.storage.persist();
+        }
     }
 
     pub fn now_ms(&self) -> f64 {
@@ -1928,27 +1986,21 @@ impl Host for DomHost {
             // ---- storage ----
             "storage_get" => self.storage.area(&s(a, 0)).get(&s(a, 1)).cloned().map(Val::Str).unwrap_or(Val::Null),
             "storage_set" => {
-                let area = s(a, 0);
-                self.storage.area(&area).insert(s(a, 1), s(a, 2));
-                if area != "session" {
-                    self.storage.persist();
-                }
+                let (area, key, value) = (s(a, 0), s(a, 1), s(a, 2));
+                self.storage.area(&area).insert(key.clone(), value.clone());
+                self.storage_changed(&area, Some(&key), Some(&value));
                 Val::Undefined
             }
             "storage_remove" => {
-                let area = s(a, 0);
-                self.storage.area(&area).remove(&s(a, 1));
-                if area != "session" {
-                    self.storage.persist();
-                }
+                let (area, key) = (s(a, 0), s(a, 1));
+                self.storage.area(&area).remove(&key);
+                self.storage_changed(&area, Some(&key), None);
                 Val::Undefined
             }
             "storage_clear" => {
                 let area = s(a, 0);
                 self.storage.area(&area).clear();
-                if area != "session" {
-                    self.storage.persist();
-                }
+                self.storage_changed(&area, None, None);
                 Val::Undefined
             }
             "storage_keys" => Val::List(self.storage.area(&s(a, 0)).keys().cloned().map(Val::Str).collect()),
@@ -2609,6 +2661,57 @@ mod host_tests {
         h.echo_console = false;
         h.disable_storage_persistence();
         h
+    }
+
+    /// A `StorageBackend` that records what the host forwards, like a page owning the real
+    /// `localStorage`: it answers reads from the seeded copy until the host changes something.
+    #[derive(Default)]
+    struct RecordingStorage {
+        seeded: RefCell<Vec<(String, String)>>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl StorageBackend for RecordingStorage {
+        fn load(&self, area: &str) -> Vec<(String, String)> {
+            self.seeded.borrow().iter().filter(|(a, _)| a == area).map(|(_, kv)| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap()).collect()
+        }
+        fn set(&self, area: &str, key: &str, value: &str) {
+            self.log.borrow_mut().push(format!("set {area} {key} {value}"));
+        }
+        fn remove(&self, area: &str, key: &str) {
+            self.log.borrow_mut().push(format!("remove {area} {key}"));
+        }
+        fn clear(&self, area: &str) {
+            self.log.borrow_mut().push(format!("clear {area}"));
+        }
+    }
+
+    fn str_val(s: &str) -> Val {
+        Val::Str(s.to_string())
+    }
+
+    #[test]
+    fn storage_backend_seeds_the_mirror_and_forwards_every_change() {
+        let mut h = host();
+        let backend = Rc::new(RecordingStorage::default());
+        backend.seeded.borrow_mut().push(("local".to_string(), "theme=dark".to_string()));
+        backend.seeded.borrow_mut().push(("session".to_string(), "tab=7".to_string()));
+        h.set_storage_backend(backend.clone());
+        // Seeded values are readable straight away, without asking the backend again.
+        assert_eq!(h.call("storage_get", &[str_val("local"), str_val("theme")]), Ok(str_val("dark")));
+        assert_eq!(h.call("storage_get", &[str_val("session"), str_val("tab")]), Ok(str_val("7")));
+        assert_eq!(h.call("storage_keys", &[str_val("local")]), Ok(Val::List(vec![str_val("theme")])));
+        h.call("storage_set", &[str_val("local"), str_val("user"), str_val("ada")]).unwrap();
+        h.call("storage_set", &[str_val("session"), str_val("step"), str_val("2")]).unwrap();
+        h.call("storage_remove", &[str_val("local"), str_val("theme")]).unwrap();
+        h.call("storage_clear", &[str_val("session")]).unwrap();
+        assert_eq!(backend.log.borrow().as_slice(), ["set local user ada", "set session step 2", "remove local theme", "clear session"]);
+        // A change made in another tab lands in the mirror and is not sent back out.
+        h.storage_apply("local", Some("theme"), Some("light"));
+        h.storage_apply("local", Some("user"), None);
+        assert_eq!(h.call("storage_get", &[str_val("local"), str_val("theme")]), Ok(str_val("light")));
+        assert_eq!(h.call("storage_get", &[str_val("local"), str_val("user")]), Ok(Val::Null));
+        assert_eq!(backend.log.borrow().len(), 4);
     }
 
     #[test]

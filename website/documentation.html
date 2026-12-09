@@ -802,7 +802,7 @@ wasm stub) and `rendrix-web`. Native-only code in `rendrix-js/src/host.rs` (`std
 | Input and environment | ✅ | Pointer/touch/wheel, keys, IME composition, text commit, paste, resize/DPR, focus, safe area, keyboard height, `prefers-color-scheme`, `maxTouchPoints`, gamepads (polled on the page — the Gamepad API is main-thread only) are forwarded by `rendrix-web.js`. `WebApp::eval` evaluates expressions in the app for diagnostics/tests |
 | `fetch` | ✅ | Browser `fetch` behind the host HTTP hook (forbidden headers are dropped by the browser); `data:` and bundle-relative URLs as on native |
 | Clipboard | 🟡 | App copies are forwarded to `navigator.clipboard`; pastes arrive as page events. No `clipboardchange` events |
-| `localStorage`/`sessionStorage` | 🟡 | In-memory only on the web target; nothing is persisted to browser `localStorage` yet (hook is follow-up work) |
+| `localStorage`/`sessionStorage` | ✅ | Backed by the browser's own `localStorage`/`sessionStorage` (the Web Storage API does not exist inside a Worker, so the page reads both areas at mount and applies every write the engine reports, at most one frame later). Values survive a reload; `sessionStorage` survives that tab's reloads only. A page that refuses storage starts with empty areas and stays in memory, and another tab's writes are not merged (no `storage` events) |
 | `rendrix.fs` | ❌ | No filesystem on the web target: every op fails with the permission error |
 | `rendrix.dialog` | 🟡 | Rejects actionably (`file dialogs are not available on the web target (use an <input type=file> element instead)`) instead of pretending the user cancelled |
 | `rendrix.shell.openExternal` | ✅ | Forwarded to the page, which opens `http(s)`/`mailto:` in a new tab (`noopener,noreferrer`) |
