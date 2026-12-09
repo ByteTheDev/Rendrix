@@ -1,0 +1,16 @@
+{
+  "name": "rendrix-example-react-contacts",
+  "private": true,
+  "version": "0.0.0",
+  "description": "A list/detail/form app on React 19 through rendrix-react-adapter",
+  "type": "module",
+  "scripts": {
+    "vendor": "node ../../packages/react-adapter/scripts/vendor.mjs",
+    "build": "node ../../packages/cli/bin/rendrix.mjs build .",
+    "dev": "node ../../packages/cli/bin/rendrix.mjs dev .",
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "rendrix-react-adapter": "workspace:*"
+  }
+}

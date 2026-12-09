@@ -1,0 +1,15 @@
+{
+  "name": "rendrix-example-solid-contacts",
+  "private": true,
+  "version": "0.0.0",
+  "description": "A list/detail/form app on SolidJS through rendrix-solid-adapter",
+  "type": "module",
+  "scripts": {
+    "build": "node ../../packages/cli/bin/rendrix.mjs build .",
+    "dev": "node ../../packages/cli/bin/rendrix.mjs dev .",
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "rendrix-solid-adapter": "workspace:*"
+  }
+}

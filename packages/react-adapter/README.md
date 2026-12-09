@@ -75,6 +75,22 @@ normalized to the native event the element actually fires:
 Non-function `onXxx` values are ignored (never set as attributes). Updates published from
 inside a listener commit on the sync lane, so the DOM is current by the next task.
 
+## Example
+
+`examples/react-contacts` is the end-to-end proof a person can run: a list/detail/form app
+with an async `fetch` of a bundled asset, a filter, a detail pane and a validated form that
+adds and deletes contacts. It is written in TSX with the per-file pragma above, so it covers
+the adapter's JSX path as well as the host config. The adapter's test suite builds it with the
+type-check on and replays its `e2e.json` in the real runtime:
+
+```
+bun install
+node packages/cli/bin/rendrix.mjs check examples/react-contacts     # type-check (TSX)
+node packages/cli/bin/rendrix.mjs run examples/react-contacts --headless   --script examples/react-contacts/e2e.json   --screenshot examples/react-contacts/screenshots/final.png
+```
+
+(`rendrix dev examples/react-contacts` opens the same app in a window.)
+
 ## What the vendor step does
 
 `react`, `react-reconciler` and `scheduler` ship **CommonJS only**, and the Rendrix build
@@ -110,9 +126,12 @@ prelude — today there are none: the scheduler falls back to `setTimeout(..., 0
   value-restoration (clobbering user edits when the prop is unchanged) is not implemented.
 - **No SSR / hydration.** `createContainer` is created fresh per `render`; hydration and
   `renderToString` entry points have no Rendrix host and are not exposed.
-- **No TSX pragma.** `buildApp` pins `jsxImportSource` to `rendrix`, so `.tsx`/`.jsx` always
-  targets the built-in direct-DOM runtime. Use `h` (or call `jsx` from
-  `rendrix-react-adapter/jsx-runtime` directly) — see `src/jsx-runtime.js`.
+- **TSX needs a per-file pragma.** `buildApp` pins `jsxImportSource` to `rendrix` (the engine's
+  direct-DOM runtime); a `.tsx`/`.jsx` file opts into this adapter's runtime with one line:
+  `/** @jsxImportSource rendrix-react-adapter */`, and the build resolves the synthesized
+  `<pkg>/jsx-runtime` import like any other (§ build pipeline). The project-level
+  `jsxImportSource` in `tsconfig.json` is what the type-check reads, so set it to match.
+  Without the pragma, `.tsx` compiles to the engine runtime and never reaches React.
 - **No SVG namespace.** Elements are built with `document.createElement`; SVG tags become
   plain unknown elements. Real SVG rendering needs engine support and is out of scope.
 - **React 19 rules apply.** String refs are removed (use callback refs / `useRef`); error
