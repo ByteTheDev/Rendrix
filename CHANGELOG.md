@@ -32,6 +32,12 @@
   keeps `ended`.
 - **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
+- **Linux: windows carry the application's name as their Wayland `app_id` / X11 `WM_CLASS`.** winit sets an
+  `app_id` only when asked and the shell never asked, so every Wayland window was anonymous: compositors
+  could not match a `.desktop` file, group windows in the taskbar or pick an icon. The id is the bundle name
+  restricted to desktop-file-id characters (`My App` → `My-App`). The slug is unit-tested; the compositor
+  side has not been observed on a Wayland desktop. Window icons are still not set (design gap, see the
+  report).
 
 ### Added
 - **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being
