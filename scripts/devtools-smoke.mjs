@@ -32,7 +32,8 @@ const steps = [
   { type: 'expect', js: "__rendrixDevtools.state().hasSnapshot", equals: 'true' },
   { type: 'expect', js: "__rendrixDevtools.describe(document.getElementById('increment')).startsWith('button#increment')", equals: 'true' },
   { type: 'expect', js: "__rendrixDevtools.boxModel(document.getElementById('increment')).includes('border-box')", equals: 'true' },
-  { type: 'eval', js: "__rendrixDevtools.select(document.getElementById('increment')); __rendrixDevtools.boxModel(document.getElementById('increment'))" },
+  // One expression: the eval step wraps its input in `const v = (...)`, so a statement list will not parse.
+  { type: 'eval', js: "(() => { const el = document.getElementById('increment'); __rendrixDevtools.select(el); return __rendrixDevtools.boxModel(el); })()" },
   { type: 'wait', ms: 250 },
   { type: 'screenshot', path: 'devtools-overlay.png' },
 ];
