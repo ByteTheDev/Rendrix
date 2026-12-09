@@ -41,7 +41,9 @@ const stepFile = path.join(shots, 'devtools-steps.json');
 const { writeFileSync } = await import('node:fs');
 writeFileSync(stepFile, JSON.stringify(steps, null, 2));
 
-const withPanel = spawnSync(runtime, ['run', out, '--headless', '--devtools', '--script', stepFile, '--size', '560x520'], { encoding: 'utf8' });
+// `--screenshot` also sets the folder a scripted `screenshot` step writes into (its parent), which is
+// how the panel shot lands in `.rendrix-shots/` instead of the working directory.
+const withPanel = spawnSync(runtime, ['run', out, '--headless', '--devtools', '--script', stepFile, '--screenshot', path.join(shots, 'devtools-overlay.png'), '--size', '560x520'], { encoding: 'utf8' });
 if (withPanel.status !== 0) fail(`the scripted devtools run exited ${withPanel.status}\n${withPanel.stdout}\n${withPanel.stderr}`);
 if (!/\[devtools\] overlay open/.test(withPanel.stderr)) fail('the runtime did not report the overlay opening');
 const panelShot = path.join(shots, 'devtools-overlay.png');
