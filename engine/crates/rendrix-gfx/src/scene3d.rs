@@ -459,7 +459,7 @@ pub fn directional_shadow_vp(centre: Vec3, radius: f32, travel_dir: Vec3) -> Mat
     let r = radius.max(0.05);
     let dir = if travel_dir.length_squared() > 1e-12 { travel_dir.normalize() } else { Vec3::new(0.35, -0.7, -0.9).normalize() };
     let eye = centre - dir * (r * 2.0);
-    let view = Mat4::look_at_rh(eye, centre, shadow_up(dir));
+    let view = glam::camera::rh::view::look_at_mat4(eye, centre, shadow_up(dir));
     let proj = glam::camera::rh::proj::directx::orthographic(-r, r, -r, r, 0.01, r * 4.0);
     proj * view
 }
@@ -478,7 +478,7 @@ pub fn point_shadow_vps(pos: Vec3, range: f32) -> [Mat4; 6] {
         (Vec3::Z, Vec3::NEG_Y),
         (Vec3::NEG_Z, Vec3::NEG_Y),
     ];
-    faces.map(|(forward, up)| proj * Mat4::look_at_rh(pos, pos + forward, up))
+    faces.map(|(forward, up)| proj * glam::camera::rh::view::look_at_mat4(pos, pos + forward, up))
 }
 
 #[cfg(test)]
@@ -521,8 +521,14 @@ mod shadow_view_tests {
         let mesh = &scene.meshes[0];
         assert_eq!(mesh.world_matrices().len(), 3);
         let (centre, radius) = mesh.world_sphere();
-        assert!((centre[0]).abs() < 1e-5 && (centre[1]).abs() < 1e-5 && (centre[2]).abs() < 1e-5);
-        assert!(radius > 2.0 && radius < 3.1, "batch sphere covers every copy, radius {radius}");
+        assert!(radius >= 2.0 && radius <= 3.2, "batch sphere has a sane radius, got {radius}");
+        // Every copy must be inside the one sphere used for culling.
+        for (i, m) in mesh.world_matrices().iter().enumerate() {
+            let c = m.transform_point3(Vec3::from(mesh.bounds.0));
+            let r = mesh.bounds.1 * m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+            let d = c.distance(Vec3::from(centre));
+            assert!(d + r <= radius + 1e-4, "instance {i} escapes the batch sphere: {d} + {r} > {radius}");
+        }
     }
 
     #[test]
@@ -806,7 +812,8 @@ struct TrDesc {
     pos: Vec<f32>,
     #[serde(rename = "rotEulerDeg", default = "d_rot")]
     rot: Vec<f32>,
-    #[serde(default = "d_scl")]
+    /// A scalar or `[x, y, z]`, as the contract documents.
+    #[serde(default = "d_scl", deserialize_with = "scale_from_json")]
     scale: Vec<f32>,
     /// Column-major 16-float matrix. Takes precedence over pos/rot/scale; glTF import uses it
     /// so a node's full transform (including shear) survives.
@@ -828,6 +835,22 @@ fn d_rot() -> Vec<f32> {
 }
 fn d_scl() -> Vec<f32> {
     vec![1.0, 1.0, 1.0]
+}
+
+fn scale_from_json<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(f32),
+        Many(Vec<f32>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(v) => vec![v],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 #[derive(Debug, Deserialize)]

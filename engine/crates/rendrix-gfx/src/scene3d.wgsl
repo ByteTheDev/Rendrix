@@ -101,11 +101,11 @@ fn vs_shadow(
     @location(8) n1: vec4<f32>,
     @location(9) n2: vec4<f32>,
 ) -> @builtin(position) vec4<f32> {
-    let _ = nrm;
-    let _ = uv;
-    let _ = n0;
-    let _ = n1;
-    let _ = n2;
+    _ = nrm;
+    _ = uv;
+    _ = n0;
+    _ = n1;
+    _ = n2;
     let model = mat4x4<f32>(m0, m1, m2, m3);
     return frame.view_proj * model * vec4<f32>(pos, 1.0);
 }
@@ -172,7 +172,10 @@ fn point_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     let dist = length(delta);
     let bias = frame.shadow.w * 6.0;
     let dir = delta / max(dist, 1e-5) + n * (bias * 2.0);
-    let compare = dist / far - bias;
+    // Cube depths are stored through the same perspective projection the faces were rendered
+    // with, so the fragment's distance has to be projected the same way before comparing.
+    let near = far * 0.01;
+    let compare = far * (dist - near) / (dist * (far - near)) - bias;
     return textureSampleCompareLevel(point_shadow_map, point_shadow_samp, dir, compare);
 }
 

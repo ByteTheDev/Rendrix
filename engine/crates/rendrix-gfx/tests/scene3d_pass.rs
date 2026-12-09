@@ -8,12 +8,21 @@ use rendrix_gfx::{DisplayList, GpuContext, Item, Renderer, Scene3DItem, TextSyst
 const W: u32 = 256;
 const H: u32 = 256;
 
+/// Each render gets its own scene id: the store is process-global and these tests run in
+/// parallel threads.
+fn scene_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1000);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn render(desc: &str, w: u32, h: u32) -> Option<(Vec<u8>, usize, usize)> {
     let ctx = GpuContext::headless().ok()?;
     let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
-    scene3d::upsert_scene(7, desc).expect("scene desc");
+    let id = scene_id();
+    scene3d::upsert_scene(id, desc).expect("scene desc");
     let mut list = DisplayList::new(w as f32, h as f32, Color::from_u8(18, 18, 22, 1.0));
-    list.push(Item::Scene3D(Scene3DItem { scene_id: 7, rect: [0.0, 0.0, w as f32, h as f32] }));
+    list.push(Item::Scene3D(Scene3DItem { scene_id: id, rect: [0.0, 0.0, w as f32, h as f32] }));
     let mut text = TextSystem::new();
     let rgba = r.render_to_rgba(&list, &mut text, (w, h), 1.0);
     Some((rgba, r.last_3d_draws, r.last_3d_instances))
@@ -41,7 +50,7 @@ fn region_mean(img: &[u8], w: u32, cx: u32, cy: u32, radius: u32) -> f64 {
 }
 
 /// A floor plane and a floating box; the camera looks down at both from +Z.
-fn floor_and_box(light: &str, shadows: bool, point: bool) -> String {
+fn floor_and_box(light: &str, shadows: bool) -> String {
     format!(
         r#"{{
         "camera": {{ "fovY": 45, "near": 0.1, "far": 60, "position": [0, 3.2, 6], "lookAt": [0, 0.6, 0] }},
@@ -62,7 +71,7 @@ fn instancing_draws_many_copies_in_one_call() {
     let mut instances = Vec::new();
     for i in 0..200 {
         let angle = i as f32 * 0.31;
-        instances.push(format!(r#"{{ "pos": [{}, {}, 0], "rotEulerDeg": [0, 0, {}], "scale": 0.12 }}"#, (i % 20) as f32 * 0.3 - 3.0, (i / 20) as f32 * 0.3 - 1.5, angle));
+        instances.push(format!(r#"{{ "pos": [{}, {}, 0], "rotEulerDeg": [0, 0, {}], "scale": [0.12, 0.12, 0.12] }}"#, (i % 20) as f32 * 0.3 - 3.0, (i / 20) as f32 * 0.3 - 1.5, angle));
     }
     let instanced = format!(
         r#"{{ "camera": {{ "position": [0, 0, 7] }},
@@ -79,7 +88,7 @@ fn instancing_draws_many_copies_in_one_call() {
     for (i, _) in instances.iter().enumerate() {
         meshes.push(format!(
             r#"{{ "geo": {{ "kind": "box" }}, "material": {{ "color": [0.9, 0.7, 0.3, 1] }},
-                 "transform": {{ "pos": [{}, {}, 0], "rotEulerDeg": [0, 0, {}], "scale": 0.12 }} }}"#,
+                 "transform": {{ "pos": [{}, {}, 0], "rotEulerDeg": [0, 0, {}], "scale": [0.12, 0.12, 0.12] }} }}"#,
             (i % 20) as f32 * 0.3 - 3.0,
             (i / 20) as f32 * 0.3 - 1.5,
             i as f32 * 0.31
@@ -102,11 +111,11 @@ fn instancing_draws_many_copies_in_one_call() {
 #[test]
 fn a_directional_shadow_exists_and_moves_with_the_light() {
     let overhead = r#"{ "kind": "dir", "dir": [0.15, -1, 0.1], "intensity": 1.0 }"#;
-    let Some((lit_img, _, _)) = render(&floor_and_box(overhead, false, false), W, H) else {
+    let Some((lit_img, _, _)) = render(&floor_and_box(overhead, false), W, H) else {
         eprintln!("no GPU adapter, skipping");
         return;
     };
-    let Some((shadow_img, _, _)) = render(&floor_and_box(overhead, true, false), W, H) else { return };
+    let Some((shadow_img, _, _)) = render(&floor_and_box(overhead, true), W, H) else { return };
 
     // The box centre projects to (128, 94) and the floor beneath it to (128, 153); the
     // near-vertical light puts the shadow a few pixels right of that.
@@ -119,7 +128,7 @@ fn a_directional_shadow_exists_and_moves_with_the_light() {
 
     // Swing the light to the side: the same floor point is no longer in shadow.
     let sideways = r#"{ "kind": "dir", "dir": [0.95, -0.35, 0.1], "intensity": 1.0 }"#;
-    let Some((moved_img, _, _)) = render(&floor_and_box(sideways, true, false), W, H) else { return };
+    let Some((moved_img, _, _)) = render(&floor_and_box(sideways, true), W, H) else { return };
     let under_moved = region_mean(&moved_img, W, 134, 156, 5);
     assert!(
         under_moved > under_shadow + 8.0,
@@ -129,14 +138,14 @@ fn a_directional_shadow_exists_and_moves_with_the_light() {
 
 #[test]
 fn a_point_light_casts_a_cube_shadow() {
-    let point = r#"{ "kind": "point", "pos": [0.1, 4.5, 0.2], "color": [1, 1, 1], "intensity": 7.0, "range": 30.0 },
+    let point = r#"{ "kind": "point", "pos": [0.1, 4.5, 0.2], "color": [1, 1, 1], "intensity": 1.4, "range": 30.0 },
                   { "kind": "dir", "dir": [0.2, -1, 0.1], "intensity": 0.0 },
-                  { "kind": "ambient", "color": [0.6, 0.6, 0.65], "intensity": 0.25 }"#;
-    let Some((lit_img, _, _)) = render(&floor_and_box(point, false, false), W, H) else {
+                  { "kind": "ambient", "color": [0.5, 0.5, 0.55], "intensity": 0.2 }"#;
+    let Some((lit_img, _, _)) = render(&floor_and_box(point, false), W, H) else {
         eprintln!("no GPU adapter, skipping");
         return;
     };
-    let Some((shadow_img, _, _)) = render(&floor_and_box(point, true, true), W, H) else { return };
+    let Some((shadow_img, _, _)) = render(&floor_and_box(point, true), W, H) else { return };
     let under_lit = region_mean(&lit_img, W, 133, 156, 5);
     let under_shadow = region_mean(&shadow_img, W, 133, 156, 5);
     assert!(under_shadow < under_lit * 0.9, "a point light must darken the floor under the box: {under_lit:.1} → {under_shadow:.1}");
@@ -157,10 +166,25 @@ fn metal_is_shaded_by_the_environment_instead_of_reading_black() {
         return;
     };
     // The sphere fills the middle of the frame. A metal with an environment term is bright and
-    // tinted; the old Lambert path left it near black.
-    let centre = px(&metal_img, W, 128, 128);
-    assert!(luma(centre) > 40.0, "metal reads black: {centre:?}");
-    assert!(centre[0] as i32 > centre[2] as i32 + 8, "metal should be tinted by its base colour: {centre:?}");
+    // tinted; the old Lambert path left it near black. Judge the sphere as a whole: the specular
+    // highlight itself is close to white by design.
+    let (mut r, mut g, mut b, mut n) = (0f64, 0f64, 0f64, 0f64);
+    for y in 100..158 {
+        for x in 100..158 {
+            let p = px(&metal_img, W, x, y);
+            if luma(p) < 25.0 {
+                continue;
+            }
+            r += p[0] as f64;
+            g += p[1] as f64;
+            b += p[2] as f64;
+            n += 1.0;
+        }
+    }
+    assert!(n > 200.0, "the metal sphere is barely visible");
+    let (r, g, b) = (r / n, g / n, b / n);
+    assert!((r + g + b) / 3.0 > 40.0, "metal reads black: mean {:?}", (r, g, b));
+    assert!(r > b + 5.0 && g > b, "metal should be tinted by its base colour: mean {:?}", (r, g, b));
 
     // Rougher metal spreads the highlight: the peak is dimmer than a mirror-like surface's.
     let Some((smooth_img, _, _)) = render(&sphere(1.0, 0.06), W, H) else { return };

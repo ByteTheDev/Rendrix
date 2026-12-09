@@ -654,8 +654,12 @@ pub struct Renderer {
     /// Per-instance model + normal matrices for the current frame, one region per mesh.
     td_inst_buf: wgpu::Buffer,
     td_inst_cap: usize,
-    /// Depth-only pipeline for the shadow maps.
+    /// Depth-only pipeline for the shadow maps, with its own frame-only bind group (a bind
+    /// group that mentions the shadow map would make the map both a pass attachment and a
+    /// sampled resource in the same pass, which wgpu rejects).
     td_shadow_pipeline: wgpu::RenderPipeline,
+    td_shadow_layout: wgpu::BindGroupLayout,
+    td_shadow_bind: wgpu::BindGroup,
     /// The directional depth map and point cube map, rebuilt when the size changes.
     td_shadow: Option<TdShadow>,
     /// 3D draw calls recorded in the last frame (profiling; instances do not add draws).
@@ -983,9 +987,24 @@ impl Renderer {
         };
         // Depth-only pass for shadow maps. Same vertex geometry and instance data; no colour
         // target, so the fragment stage is absent.
+        let td_shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rendrix 3d shadow uniforms"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: Some(td_frame_slot_nz) },
+                count: None,
+            }],
+        });
+        let td_shadow_bind = Renderer::make_td_shadow_bind(&device, &td_shadow_layout, &td_frame_buf, td_frame_slot_nz);
+        let td_shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rendrix 3d shadow layout"),
+            bind_group_layouts: &[&td_shadow_layout],
+            push_constant_ranges: &[],
+        });
         let td_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("rendrix 3d shadow"),
-            layout: Some(&td_pl),
+            layout: Some(&td_shadow_pl),
             vertex: wgpu::VertexState { module: &td_module, entry_point: Some("vs_shadow"), compilation_options: Default::default(), buffers: &TD_VERTEX_LAYOUTS },
             fragment: None,
             primitive: wgpu::PrimitiveState {
@@ -1053,6 +1072,8 @@ impl Renderer {
             td_inst_buf,
             td_inst_cap: 64,
             td_shadow_pipeline,
+            td_shadow_layout,
+            td_shadow_bind,
             td_shadow: None,
             last_3d_draws: 0,
             last_3d_instances: 0,
@@ -1102,6 +1123,17 @@ impl Renderer {
         align_to(std::mem::size_of::<MeshU>(), self.td_align) as u64
     }
 
+    fn make_td_shadow_bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, frame_buf: &wgpu::Buffer, frame_slot: NonZeroU64) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rendrix 3d shadow bind"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: frame_buf, offset: 0, size: Some(frame_slot) }),
+            }],
+        })
+    }
+
     fn make_td_bind(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -1143,7 +1175,7 @@ impl Renderer {
         let need_i = (instances.max(1) as u64) * INST3_BYTES as u64;
         if self.td_inst_buf.size() < need_i {
             let mut cap = self.td_inst_cap.max(1);
-            while (cap as u64) * INST3_BYTES as u64 < need_i {
+            while (cap as u64) * (INST3_BYTES as u64) < need_i {
                 cap *= 2;
             }
             self.td_inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1182,13 +1214,7 @@ impl Renderer {
             });
         }
         // The bind group pins the old buffer(s); rebuild it after any regrow.
-        let (dir_view, cube_view) = match &self.td_shadow {
-            Some(shadow) => (shadow.dir_view.clone(), shadow.cube_view.clone()),
-            None => (
-                self.dummy_depth.create_view(&Default::default()),
-                self.dummy_cube.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }),
-            ),
-        };
+        let (dir_view, cube_view) = self.shadow_views();
         self.td_bind = Self::make_td_bind(
             &self.device,
             &self.td_layout,
@@ -1199,6 +1225,19 @@ impl Renderer {
             (&dir_view, &cube_view),
             &self.td_shadow_sampler,
         );
+        self.td_shadow_bind = Self::make_td_shadow_bind(&self.device, &self.td_shadow_layout, &self.td_frame_buf, NonZeroU64::new(fs).unwrap());
+    }
+
+    /// The shadow-map views current for this renderer: the real maps when a scene has built
+    /// them, otherwise 1x1 dummies so the shader can sample unconditionally.
+    fn shadow_views(&self) -> (wgpu::TextureView, wgpu::TextureView) {
+        match &self.td_shadow {
+            Some(shadow) => (shadow.dir_view.clone(), shadow.cube_view.clone()),
+            None => (
+                self.dummy_depth.create_view(&Default::default()),
+                self.dummy_cube.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() }),
+            ),
+        }
     }
 
     /// Rebuild the shadow targets when a scene asks for a different edge length. The directional
@@ -1261,8 +1300,7 @@ impl Renderer {
                     None => continue,
                 },
             };
-            pass.set_bind_group(0, &self.td_bind, &[frame_off, m.slot as u32 * ms as u32]);
-            pass.set_bind_group(1, &self.white_bind, &[]);
+            pass.set_bind_group(0, &self.td_shadow_bind, &[frame_off]);
             pass.set_vertex_buffer(0, gpu.vbuf.slice(..));
             pass.set_index_buffer(gpu.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..gpu.count, 0, m.inst_first..m.inst_first + m.inst_count);
@@ -1963,6 +2001,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (dir_view, cube_view) = self.shadow_views();
         let td_bind = Self::make_td_bind(
             &self.device,
             &self.td_layout,
@@ -1970,6 +2009,8 @@ impl Renderer {
             &td_mesh_buf,
             NonZeroU64::new(fs).unwrap(),
             NonZeroU64::new(ms).unwrap(),
+            (&dir_view, &cube_view),
+            &self.td_shadow_sampler,
         );
         DrawSlot { inst_buf, inst_cap: self.inst_cap, globals_buf, globals_bind, td_frame_buf, td_mesh_buf, td_bind }
     }
@@ -2741,7 +2782,7 @@ impl Renderer {
                 let slot = meshes.len();
                 meshes.push(uni);
                 let inst_first = instances.len() as u32;
-                for world in mesh.world_matrices() {
+                for world in mesh.world_matrices().iter() {
                     let normal = world.inverse().transpose();
                     let n = normal.to_cols_array_2d();
                     instances.push(Inst3 {
