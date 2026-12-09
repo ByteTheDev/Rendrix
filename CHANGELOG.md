@@ -61,6 +61,10 @@
   `UNUserNotificationCenter` setup and replaced the process-wide delegate; closing a `window.open` window
   dropped the delegate (the center holds it weakly) and silenced events for all windows. One shared center
   and delegate now serve every window. Compile-checked in CI only; never run on a Mac.
+- **`KeyboardEvent.code` for the Command / Windows key is `MetaLeft` / `MetaRight`.** The native shell
+  forwarded winit's debug name, `SuperLeft` / `SuperRight`, so a script checking `e.code === 'MetaLeft'`
+  (the Command key on macOS) never matched on any desktop. `key` was already `"Meta"`. Unit-tested on
+  the winit key table; a physical key press on macOS has not been observed.
 
 ### Added
 - **Runnable adapter examples and a Vue 3 adapter (R5.1):** `examples/react-contacts` and
