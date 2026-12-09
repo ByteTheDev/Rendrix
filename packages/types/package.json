@@ -1,6 +1,6 @@
 {
   "name": "rendrix",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "description": "TypeScript types and the JSX runtime entry for Rendrix applications",
   "types": "index.d.ts",
   "exports": {

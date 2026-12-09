@@ -17,7 +17,7 @@ A read-only Model Context Protocol server on stdio with no extra dependencies. C
 ```
 
 From a repository checkout use `"command": "node", "args": ["/path/to/Rendrix/packages/cli/bin/rendrix.mjs", "mcp"]`.
-The `npx` form needs a published CLI version that includes the `mcp` command (newer than 0.5.3).
+The `npx` form needs a published CLI version that includes the `mcp` command (0.5.4 or newer — the command landed after 0.5.3).
 
 | Tool | Arguments | Returns |
 |---|---|---|

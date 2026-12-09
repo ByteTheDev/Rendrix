@@ -3,6 +3,35 @@
 ## Unreleased
 
 ### Added
+- **`<video>` picture path (R6.3):** a decoded frame becomes the element's GPU texture
+  (`Engine::set_video_frame` → `Renderer::upload_video`, one texture per element however many frames
+  play) and paints through the same quad as `<img>`, so intrinsic size, `object-fit`, border radii,
+  clips and opacity all apply. The first picture re-solves layout once; later pictures are paint-only
+  (~3 µs median at 1280×720). A decode-ahead worker paces frames to the playback clock and drops late
+  ones. No video codec is compiled in yet, so a real file still plays only its audio track — that
+  decoder is the open R6.3 decision.
+- Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
+
+## 0.5.4 — Audio playback, web fonts, float text wrap and validation bubbles
+
+### Added
+- **Audio playback.** `<audio>` (and the media half of `<video>`) now load, decode and play WAV, FLAC,
+  Ogg Vorbis, MP3 and AAC-in-MP4 through a new `rendrix-media` crate: pure-Rust decoding via symphonia
+  0.5 (MPL-2.0) and cpal output (Apache-2.0/MIT). The playback clock is the output device's
+  consumed-frame count, not a timer, so `currentTime` is monotonic while playing and lands exactly on a
+  seek target. Output goes through WASAPI, CoreAudio and ALSA on Windows, macOS and Linux desktop;
+  headless runs and tests use an in-memory sink and never open a device, and Android, iOS and the web
+  target build and run the clock but make no sound (a `play()` there reports an actionable `error`).
+  The element takes a bundled asset path, a `data:` URL or an `http(s)` URL (the last under
+  `permissions.network`) and implements `src`/`currentSrc`, `play`/`pause`/`load`, `currentTime`
+  (read and seek), `duration`, `volume`/`muted`/`loop`, `paused`, `ended`, `readyState`, `networkState`,
+  `error`, `canPlayType` and the `loadstart`/`loadedmetadata`/`canplay`/`canplaythrough`/`play`/`pause`/
+  `timeupdate`/`seeking`/`seeked`/`ended`/`error` events. `<video>` decodes no pictures yet:
+  `videoWidth`/`videoHeight` stay `0` and nothing is composited, because inline video still needs a
+  decoder decision. Approximations: no native controls widget, `play()` settles on the request rather
+  than on the first rendered frame, `timeupdate` fires every 0.25 s of media time, a seek is
+  sample-accurate only for PCM/WAV (other containers trim to the decoded packet), and resampling to the
+  device rate is linear interpolation. Linux builds now need `libasound2-dev`.
 - **Failed validation is visible.** `reportValidity()` (and a blocked `form.requestSubmit()`) now paints
   a bubble anchored to the offending control, with the browser wording for the failing constraint in
   `validationMessage`. It is engine-drawn in the app's palette, sits below the control or above it when
@@ -18,25 +47,23 @@
   it flow back up beside it, and the text in that block wraps around the float the way a browser
   does — line boxes shorten next to the float, lines below it use the full width again, stacked
   floats narrow successive bands, and the block's auto height follows its in-flow content. `clear`
-  still pushes boxes below preceding floats.
-- **Media playback, audio half (`<audio>`, R6.3):** a new `rendrix-media` crate decodes audio in pure
-  Rust (symphonia: WAV, FLAC, Ogg Vorbis, MP3, AAC-in-MP4) and plays it through an `AudioSink` with two
-  backends — a real OS device (cpal: WASAPI, CoreAudio, ALSA) and an in-memory sink used by headless
-  runs and every test, so CI never opens audio hardware. `HTMLMediaElement`, `HTMLAudioElement` and
-  `HTMLVideoElement` exist with the web platform surface: `src` (bundled asset, `data:` URL or
-  `http(s)`), `play()` with spec promise rejections, `pause()`, `load()`, `currentTime`
-  (seek-accurate), `duration`, `volume`/`muted`/`loop`, `paused`, `ended`, `readyState`,
-  `networkState`, `error`/`MediaError`, `canPlayType`, and the `loadstart`/`loadedmetadata`/
-  `canplay`/`canplaythrough`/`play`/`pause`/`timeupdate`/`seeking`/`seeked`/`ended`/`error` events.
-  Playback time is driven by the output device's consumed frames, not a timer.
-- **`<video>` picture path (R6.3):** a decoded frame becomes the element's GPU texture
-  (`Engine::set_video_frame` → `Renderer::upload_video`, one texture per element however many frames
-  play) and paints through the same quad as `<img>`, so intrinsic size, `object-fit`, border radii,
-  clips and opacity all apply. The first picture re-solves layout once; later pictures are paint-only
-  (~3 µs median at 1280×720). A decode-ahead worker paces frames to the playback clock and drops late
-  ones. No video codec is compiled in yet, so a real file still plays only its audio track — that
-  decoder is the open R6.3 decision.
-- Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
+  still pushes boxes below preceding floats. Gaps: an explicit width is still required (auto-width
+  floats size like blocks) and floats pack only in the block direction (no side-by-side packing), and
+  text with `text-transform` does not wrap because the shaping offsets no longer map onto the source runs.
+- **Docs for people and for agents.** `rendrix docs [page] [--search words] [--json]` reads the
+  documentation in the terminal, `rendrix mcp` serves the same pages to agents as a read-only MCP server
+  over stdio (list pages, read a page, search), and `rendrix setup` / `rendrix mcp install --client
+  claude|cursor` add that server to Claude Code or Cursor after asking. `install.sh` and `install.ps1`
+  offer the same step, and `website/documentation.html` embeds every page as Markdown, so one `curl`
+  returns the whole documentation.
+
+### Changed
+- The README and landing page are back in line with the compatibility matrix: video pictures rather than
+  "video/audio playback" sit in the not-yet list, WOFF2 is no longer listed as missing, and the remaining
+  table and float gaps are the ones the matrix names.
+- `docs/COMPATIBILITY.md` records `cqw`/`cqh` container units as supported, which 0.5.3 shipped with a
+  layout test behind them.
+- Engine/CLI/types packages now report version `0.5.4`.
 
 ## 0.5.3 — Desktop services, mobile support, range input, table spans and container units
 
