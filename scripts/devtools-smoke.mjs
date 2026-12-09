@@ -30,7 +30,7 @@ const steps = [
   { type: 'expect', js: '__rendrixDevtools.state().visible', equals: 'true' },
   { type: 'expect', js: "document.querySelector('#__rendrix-devtools') !== null", equals: 'true' },
   { type: 'expect', js: "__rendrixDevtools.state().hasSnapshot", equals: 'true' },
-  { type: 'expect', js: "__rendrixDevtools.describe(document.getElementById('increment'))", equals: 'button' },
+  { type: 'expect', js: "__rendrixDevtools.describe(document.getElementById('increment')).startsWith('button#increment')", equals: 'true' },
   { type: 'expect', js: "__rendrixDevtools.boxModel(document.getElementById('increment')).includes('border-box')", equals: 'true' },
   { type: 'eval', js: "__rendrixDevtools.select(document.getElementById('increment')); __rendrixDevtools.boxModel(document.getElementById('increment'))" },
   { type: 'wait', ms: 250 },
