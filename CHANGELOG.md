@@ -26,6 +26,12 @@
     interpreted as stereo, halving its duration and corrupting the framing.
   - Seeking at or past the end is an orderly end of stream (the element reaches `ended`) instead of
     a `DecodeError`, on every container.
+- **A finished `<audio>`/`<video>` is no longer `paused`.** Reaching the end sets `ended` and leaves
+  `paused` false, as the web platform does, so `currentTime = 0.5` on a finished clip plays on
+  instead of doing nothing until `play()` is called. `pause()` on a finished element pauses it and
+  keeps `ended`.
+- **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
+  test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
 
 ### Added
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's

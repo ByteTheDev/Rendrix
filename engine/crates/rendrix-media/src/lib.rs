@@ -139,8 +139,20 @@ mod tests {
             player.pump();
         }
         assert!(player.ended(), "player should have ended");
-        assert!(player.paused());
+        // The web platform leaves `paused` false once playback runs out: only `ended` turns
+        // true. This assertion used to pin the opposite behaviour.
+        assert!(!player.paused(), "a finished element is still not paused");
         assert!((player.position() - 0.2).abs() < 0.01, "position {} at end", player.position());
+
+        // A seek from the end therefore keeps playing and ends again at the new position's end.
+        player.seek(0.1).expect("seek from the end");
+        assert!(!player.ended(), "seeking clears ended");
+        for _ in 0..40 {
+            sink.advance(RATE as u64 / 20);
+            player.pump();
+        }
+        assert!(player.ended(), "playback from a seek ends again");
+        assert!((player.position() - 0.2).abs() < 0.01, "position {} after replay", player.position());
 
         player.set_looping(true);
         player.seek(0.1).expect("seek");
