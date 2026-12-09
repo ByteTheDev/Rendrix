@@ -768,6 +768,85 @@ fn floats_pin_to_the_content_edges() {
 }
 
 #[test]
+fn floats_pack_side_by_side_on_one_line() {
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a,#b{float:left;width:100px;height:40px}",
+        800.0,
+        600.0,
+    );
+    let (a, b) = (rect(&e, "a"), rect(&e, "b"));
+    assert!(near(a[0], 0.0) && near(a[1], 0.0), "first float at the start of the line: {a:?}");
+    assert!(near(b[0], 100.0) && near(b[1], 0.0), "second float beside it, not below: {b:?}");
+}
+
+#[test]
+fn a_float_that_does_not_fit_wraps_to_the_next_line() {
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div><div id="c">c</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a,#b,#c{float:left;width:120px;height:40px}",
+        800.0,
+        600.0,
+    );
+    let (a, b, c) = (rect(&e, "a"), rect(&e, "b"), rect(&e, "c"));
+    assert!(near(a[0], 0.0) && near(b[0], 120.0) && near(a[1], b[1]), "two per 300px line: {a:?} {b:?}");
+    assert!(near(c[0], 0.0) && near(c[1], 40.0), "the third starts the next line: {c:?}");
+}
+
+#[test]
+fn a_right_float_sits_beside_a_left_float() {
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a{float:left;width:100px;height:40px} #b{float:right;width:80px;height:20px}",
+        800.0,
+        600.0,
+    );
+    let (a, b) = (rect(&e, "a"), rect(&e, "b"));
+    assert!(near(a[0], 0.0) && near(b[0], 220.0), "pinned to opposite edges: {a:?} {b:?}");
+    assert!(near(a[1], b[1]) && near(a[1], 0.0), "both on the same line: {a:?} {b:?}");
+}
+
+#[test]
+fn floats_with_different_heights_share_a_line() {
+    // The short float keeps its line; a following float starts a new line only if the first
+    // one's bottom edge is still in the way.
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div><div id="c">c</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a,#c{float:left;width:100px;height:40px} #b{float:left;width:100px;height:10px}",
+        800.0,
+        600.0,
+    );
+    let (a, b, c) = (rect(&e, "a"), rect(&e, "b"), rect(&e, "c"));
+    assert!(near(a[0], 0.0) && near(b[0], 100.0) && near(c[0], 200.0), "three to a 300px line: {a:?} {b:?} {c:?}");
+    assert!(near(a[1], 0.0) && near(c[1], 0.0), "all on the first line: {a:?} {c:?}");
+}
+
+#[test]
+fn an_auto_width_float_shrinks_to_its_content() {
+    let e = engine(
+        r#"<div id="wrap"><div id="fl">float text</div></div><span id="ref">float text</span>"#,
+        "body{margin:0} #wrap{width:300px} #fl,#ref{font-size:13px;white-space:nowrap} #fl{float:left}",
+        800.0,
+        600.0,
+    );
+    let (fl, r) = (rect(&e, "fl"), rect(&e, "ref"));
+    assert!(fl[2] < 150.0, "not the 300px block width: {fl:?}");
+    assert!((fl[2] - r[2]).abs() < 2.0, "as wide as its text: {fl:?} {r:?}");
+}
+
+#[test]
+fn clear_below_packed_floats() {
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div><div id="p">p</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a,#b{float:left;width:100px;height:40px} #p{clear:left;height:10px;margin-top:-30px}",
+        800.0,
+        600.0,
+    );
+    let p = rect(&e, "p");
+    assert!(near(p[1], 40.0), "clear goes below both packed floats: {p:?}");
+}
+
+#[test]
 fn clear_pushes_boxes_below_preceding_floats() {
     let e = engine(
         r#"<div id="wrap"><div id="fl">f</div><div id="pulled">p</div></div>"#,
@@ -1018,10 +1097,11 @@ fn text_wraps_around_a_float() {
 
 #[test]
 fn stacked_floats_narrow_different_line_bands() {
-    // Two left floats stack: text is inset by 120 beside the first, 60 beside the second.
+    // Two left floats that cannot share a 240px line: text is inset by 140 beside the first,
+    // 120 beside the second (their line bands differ by height too).
     let html = r#"<div id="wrap"><div id="fa"></div><div id="fb"></div><p id="txt">The quick brown fox jumps over the lazy dog and then keeps running well past both floats in this block.</p></div>"#;
-    let css = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fa,#fb{float:left;height:40px} #fa{width:120px} #fb{width:60px}";
-    let inline_css = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fa,#fb{height:40px} #fa{width:120px} #fb{width:60px}";
+    let css = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fa,#fb{float:left;height:40px} #fa{width:140px} #fb{width:120px}";
+    let inline_css = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fa,#fb{height:40px} #fa{width:140px} #fb{width:120px}";
     let stacked = engine(html, css, 800.0, 600.0);
     let alone = engine(html, inline_css, 800.0, 600.0);
     assert!(rect(&stacked, "txt")[3] > rect(&alone, "txt")[3], "the wrapped paragraph is taller than the unwrapped one");
