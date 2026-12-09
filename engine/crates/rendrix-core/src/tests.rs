@@ -1017,7 +1017,8 @@ fn computed_width_and_table_layout_are_reported() {
     let t = by_id(&e, "t");
     // `width` reports the used width (as browsers do), which is the shrink-to-fit result.
     assert_eq!(e.computed_value(t, "width"), format!("{}px", rect(&e, "t")[2]));
-    assert!(near(rect(&e, "t")[2], 8.0), "the table shrinks to its one empty-ish cell: {:?}", rect(&e, "t"));
+    let w = rect(&e, "t")[2];
+    assert!(w > 0.0 && w < 24.0, "shrunk to its one short cell, not the 800px body: {w} (font metrics differ per platform)");
     assert_eq!(e.computed_value(t, "table-layout"), "fixed");
 }
 
