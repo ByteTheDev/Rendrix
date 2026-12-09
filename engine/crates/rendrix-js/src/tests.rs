@@ -2198,6 +2198,36 @@ fn a_video_element_shows_the_frame_the_clock_asks_for() {
     r.tick();
 }
 
+/// A real H.264 file, opened by OpenH264 and painted from the decoded pictures. Desktop targets
+/// only: they are the ones that ship the decoder (`h264` feature on `rendrix-media`).
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_real_h264_file_reports_its_size_and_paints_its_frames() {
+    let clip = rendrix_media::video::sample_clip(64, 48, 10, &[[220, 32, 32], [32, 200, 48], [40, 48, 220]]);
+    let b64 = crate::host::base64_encode(&clip);
+    let html = format!("<video id=\"v\" src=\"data:video/mp4;base64,{b64}\"></video>");
+    let mut r = rt_with(&html, MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.vid = document.getElementById('v'); globalThis.log = []; for (const t of ['loadedmetadata','canplay','play','error']) vid.addEventListener(t, () => log.push(t));");
+    run(&mut r, "vid.load();");
+    r.tick();
+
+    assert_eq!(s(&mut r, "log.join(',')").contains("error"), false, "the clip must decode: {}", s(&mut r, "vid.error.message"));
+    assert_eq!(s(&mut r, "vid.videoWidth"), "64", "intrinsic width comes from the decoded track");
+    assert_eq!(s(&mut r, "vid.videoHeight"), "48");
+    assert!((num_of(&mut r, "vid.duration") - 0.2).abs() < 1e-6, "duration {}", s(&mut r, "vid.duration"));
+
+    let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+    run(&mut r, "vid.play();");
+    let size = wait_for_video_frame(&mut r, node, 5000).expect("a decoded picture reached the engine");
+    assert_eq!(size, (64, 48));
+    let uploads = r.engine.borrow_mut().take_video_uploads();
+    let last = uploads.last().expect("a frame was handed to the shell");
+    let centre = ((48 / 2) * 64 + 64 / 2) * 4;
+    let pixel = &last.rgba[centre..centre + 3];
+    assert!(pixel[0] > pixel[1] + 40 && pixel[0] > pixel[2] + 40, "the first picture is the red frame, got {pixel:?}");
+}
+
 #[test]
 fn a_video_without_a_decoder_plays_its_audio_and_paints_nothing() {
     let mut r = rt_with("<video id=\"v\" src=\"mock:video\"></video>", MapAssets::default());

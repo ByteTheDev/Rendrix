@@ -18,6 +18,7 @@ use crate::video_pipeline::VideoPipeline;
 use rendrix_core::Engine;
 use rendrix_dom::NodeId;
 use rendrix_media::video::{VideoDecoder, VideoInfo};
+use rendrix_media::SilentAudio;
 use rendrix_media::{AudioDecoder, AudioSink, MemorySink, Player};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -90,6 +91,13 @@ fn open_media(bytes: Vec<u8>) -> Result<LoadedMedia, (u16, String)> {
     };
     match rendrix_media::open(bytes) {
         Ok(audio) => Ok(LoadedMedia { audio, video, video_info }),
+        // A video-only file still plays: pictures with no audio track, and a silent stream so the
+        // playback clock (the sink's frame count) has something to count.
+        Err(_) if video.is_some() => {
+            let seconds = video_info.as_ref().and_then(|v| v.duration);
+            let audio = SilentAudio::new(48_000, 2, seconds);
+            Ok(LoadedMedia { audio: Box::new(audio), video, video_info })
+        }
         Err(e) => Err((MEDIA_ERR_DECODE, e.to_string())),
     }
 }

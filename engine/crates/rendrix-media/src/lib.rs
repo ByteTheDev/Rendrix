@@ -12,12 +12,19 @@
 
 pub mod decode;
 pub mod player;
+pub mod silence;
 pub mod sink;
 pub mod video;
+#[cfg(feature = "h264")]
+mod video_h264;
 pub mod wav;
+
+#[cfg(feature = "h264")]
+mod mp4_fixture;
 
 pub use decode::{AudioDecoder, AudioInfo, DecodeError};
 pub use player::{PlaybackError, Player};
+pub use silence::SilentAudio;
 pub use sink::{AudioSink, MemorySink, SinkError};
 pub use video::{VideoDecoder, VideoFrame, VideoInfo};
 
