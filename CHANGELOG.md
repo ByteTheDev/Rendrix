@@ -49,6 +49,12 @@
     split-sum environment term so metal no longer reads black. Approximations are documented in
     the shader and the matrix: no IBL probe or BRDF LUT, no area lights, no tonemapping/sRGB
     encode.
+- **glTF 2.0 import.** `RendrixScene.loadGltf(host, file, {camera, lights, shadows})` loads a
+  `.glb` or a `.gltf` with embedded buffers into a GPU scene: static triangle meshes, the node
+  hierarchy as world matrices, `pbrMetallicRoughness` factors, base-colour textures (PNG/JPEG from a
+  `data:` URI or a bufferView), `emissiveFactor`, `alphaMode: BLEND` and `doubleSided`. Skinning,
+  morph targets, animation, glTF cameras/lights, sparse accessors, Draco/meshopt/KTX2 and external
+  `.bin` files are out of scope and are rejected or ignored with a named error.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser

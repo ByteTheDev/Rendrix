@@ -473,6 +473,41 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
             rendrix_gfx::scene3d::remove_scene_texture(id);
             Ok(Val::Undefined)
         }
+        "scene3d_gltf" => {
+            // Static glTF into the GPU scene store. The host must be a GPU scene host: the CPU
+            // canvas rasterizer does not understand glTF node matrices.
+            let n = node(args, 0)?;
+            let src = str_of(args, 1);
+            let desc = args.get(2).and_then(|v| v.as_str()).unwrap_or("{}");
+            {
+                let e = host.engine.borrow();
+                let tag = e.doc.tag(n);
+                if !e.doc.is_alive(n) || !matches!(tag, Some("rendrix-scene")) {
+                    // `<canvas data-3d>` too, but only when the attribute is present.
+                    let data_3d = e.doc.get_attr(n, "data-3d").is_some();
+                    if tag != Some("canvas") || !data_3d {
+                        return Err("NotSupportedError: glTF scenes need a GPU scene host (<rendrix-scene> or <canvas data-3d>)".to_string());
+                    }
+                }
+            }
+            let bytes = if let Some(rest) = src.strip_prefix("data:") {
+                rest.split_once(',')
+                    .filter(|(meta, _)| meta.ends_with(";base64"))
+                    .and_then(|(_, data)| base64_decode(data))
+                    .ok_or_else(|| "EncodingError: the glTF data: URL must be base64".to_string())?
+            } else if !src.contains("://") {
+                host.engine.borrow().read_asset(&src).ok_or_else(|| format!("NotFoundError: asset '{src}' is not in the bundle"))?
+            } else {
+                return Err("NotSupportedError: load glTF from a bundled asset or a data: URL".to_string());
+            };
+            let loaded = rendrix_gfx::gltf::load(&bytes, desc)?;
+            for tex in loaded.textures {
+                rendrix_gfx::scene3d::set_scene_texture(tex.id, tex.rgba, tex.width, tex.height)?;
+            }
+            rendrix_gfx::scene3d::upsert_scene(n as u64, &loaded.scene_json)?;
+            host.engine.borrow_mut().doc.dirty.paint = true;
+            Ok(Val::Str(loaded.scene_json))
+        }
         _ => Err(format!("unknown native operation '{op}'")),
     }
 }
