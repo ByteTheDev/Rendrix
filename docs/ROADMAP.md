@@ -38,7 +38,8 @@ concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the perf
 5. Scale measurement: 50k+ nodes and a second machine/GPU.
 6. Compatibility gaps with high web value: `writing-mode`, spatially-varying masks, automatic table
    column sizing.
-7. Ecosystem: build an overlay inspector on top of the existing `--inspect` snapshot (the React adapter's integration test is green as of 0.5.5 development).
+7. Ecosystem: the overlay inspector on top of the `--inspect` snapshot has landed (`--devtools`); the
+   React adapter's integration test is green as of 0.5.5 development. A devtools protocol has not.
 
 ## Phase 0 — Stabilize and measure
 
@@ -161,9 +162,13 @@ last-good tree. `--no-hot` restores restart behaviour.
 conditional unmount + cleanup, keyed list update, root unmount). CI does not run the adapter packages'
 tests, so both matrices are recorded local runs. A Vue adapter has not been started.
 
-### R5.2 Devtools / inspector — snapshot done, overlay open
+### R5.2 Devtools / inspector — snapshot and overlay done; no devtools protocol
 `rendrix-runtime --inspect out.json` dumps DOM, computed styles, layout rects, engine stats and console tail
-with zero per-frame cost. No overlay UI or devtools protocol.
+with zero per-frame cost. `--devtools` adds a live overlay panel in a running app — element picker, box
+model, computed style of the picked element and engine statistics — fed by the same snapshot and asking for
+one only while the panel is open, so a build without the flag pays nothing. It is drawn with ordinary DOM,
+so it needs nothing from the renderer. Still open: an attachable devtools protocol (no CDP-style socket), and
+the panel itself has no text/node inspection beyond element, box model, style and stats.
 
 ### R5.3 Headless rendering — done
 `rendrix render <page.html|dir> -o out.png|out.pdf|frames/` produces PNG, a one-page PDF or a PNG frame
@@ -188,12 +193,12 @@ sequence (the handoff to the video pipeline).
 | 3 | Browser verification of the WebGL2 fallback and web-target API gaps | Browser target viability |
 | 4 | 50k-node and second-machine benchmarks | Scaling knowledge |
 | 5 | CSS/API gap list (R3.3/R3.4) | Web compatibility |
-| 6 | Overlay inspector (the React adapter's integration test is green) | Ecosystem |
+| 6 | React adapter integration test and overlay inspector (both landed) | Ecosystem |
 
 ## What Rendrix is NOT close to today
 
 - Browser: no full HTML5 tree builder, no security/multi-process model, no navigation, no full CSS.
-- IDE class app: no terminal/pty, no process model, no overlays/devtools protocol.
+- IDE class app: no terminal/pty, no process model; the devtools overlay is in-process only (no attachable protocol).
 - Full 3D engine or video editor: the GPU scene path has depth testing, but there is no PBR, glTF, skeletal animation or instancing; no media decoding or timeline either.
 - Complex multi-window desktop: several windows, dialogs, tray and global shortcuts exist; none are verified beyond Windows.
 

@@ -3,13 +3,16 @@
 //! doubles as the end-to-end test harness.
 
 use crate::bundle::AppBundle;
-use crate::session::{KeyInput, MemoryClipboard, Mods, Session};
+use crate::session::{FrameInfo, KeyInput, MemoryClipboard, Mods, Session};
 use rendrix_gfx::{GpuContext, Renderer};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
 pub struct Headless {
     pub session: Session,
+    /// `Some` only under `--devtools`; every frame goes through [`Headless::frame`] so the
+    /// overlay can pull a snapshot while it is open.
+    pub devtools: Option<crate::devtools::Devtools>,
     renderer: Renderer,
     pub size: (u32, u32),
     pub scale: f32,
@@ -119,14 +122,33 @@ impl Headless {
                 (adapter, renderer)
             }
         };
-        Ok(Headless { session, renderer, size, scale, adapter })
+        Ok(Headless { session, devtools: None, renderer, size, scale, adapter })
+    }
+
+    /// Install the developer-tools overlay and open it. A headless run has no keyboard, so the panel
+    /// starts open; a script can still toggle it with `__rendrixDevtools.toggle()`.
+    pub fn enable_devtools(&mut self) -> Result<(), String> {
+        let mut d = crate::devtools::Devtools::new();
+        d.install(&mut self.session)?;
+        self.session.js.eval("__rendrixDevtools.open()").map_err(|e| e.to_string())?;
+        d.refresh(&mut self.session)?;
+        self.devtools = Some(d);
+        Ok(())
+    }
+
+    /// One frame, ticking the overlay first so its DOM changes land in the frame being drawn.
+    fn frame(&mut self) -> FrameInfo {
+        if let Some(d) = self.devtools.as_mut() {
+            d.tick(&mut self.session);
+        }
+        self.session.frame()
     }
 
     /// Run frames until the application is idle (no animation, no pending frame request) or `max` elapses.
     pub fn settle(&mut self, max: Duration) {
         let end = Instant::now() + max;
         loop {
-            let info = self.session.frame();
+            let info = self.frame();
             if !info.continuous && !info.repainted {
                 let wake = info.next_wake_s.map(|w| w - self.session.now_s());
                 match wake {
@@ -146,15 +168,15 @@ impl Headless {
     pub fn wait(&mut self, ms: u64) {
         let end = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < end {
-            self.session.frame();
+            self.frame();
             std::thread::sleep(Duration::from_millis(4));
         }
-        self.session.frame();
+        self.frame();
     }
 
     /// Render the current frame and read it back.
     pub fn screenshot(&mut self) -> Shot {
-        self.session.frame();
+        self.frame();
         let (w, h) = ((self.size.0 as f32 * self.scale).round() as u32, (self.size.1 as f32 * self.scale).round() as u32);
         let engine = self.session.engine.borrow();
         for img in engine.take_image_uploads() {
@@ -188,7 +210,7 @@ impl Headless {
             if i > 0 {
                 self.wait(frame_ms);
             } else {
-                self.session.frame();
+                self.frame();
             }
             let p = dir.join(format!("frame-{:04}.png", i + 1));
             self.screenshot().save_png(&p)?;
@@ -271,7 +293,7 @@ impl Headless {
     }
 
     pub fn click_selector(&mut self, selector: &str) -> Result<(), String> {
-        self.session.frame();
+        self.frame();
         let id = self.session.query(selector).ok_or_else(|| format!("no element matches '{selector}'"))?;
         let (x, y) = self.session.center_of(id).ok_or_else(|| format!("'{selector}' has no box"))?;
         self.click(x, y);
@@ -351,7 +373,7 @@ impl Headless {
                     println!("[eval] {v}");
                 }
                 "expect" => {
-                    self.session.frame();
+                    self.frame();
                     let js = step["js"].as_str().unwrap_or("undefined");
                     let got = self.eval(js).map_err(&fail)?;
                     let want = step["equals"].as_str().map(str::to_string).unwrap_or_else(|| step["equals"].to_string());
@@ -373,7 +395,7 @@ impl Headless {
 
     fn target(&mut self, step: &Value) -> Result<(f32, f32), String> {
         if let Some(sel) = step["selector"].as_str() {
-            self.session.frame();
+            self.frame();
             let id = self.session.query(sel).ok_or_else(|| format!("no element matches '{sel}'"))?;
             return self.session.center_of(id).ok_or_else(|| format!("'{sel}' has no box"));
         }
