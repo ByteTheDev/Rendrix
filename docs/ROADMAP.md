@@ -1,23 +1,30 @@
 # Rendrix Implementation Roadmap
 
-Date of original audit: 2026-11-14. **Updated 2026-11-24** to reflect the 0.5.1 release and the
-2026-11-22 cold-start measurements. Status reflects verified source and tests, not README claims. The
-authoritative feature list is [COMPATIBILITY.md](COMPATIBILITY.md); measurements are in
-[PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md). 0.5.2 (2026-12-03) added container units, the range input,
-table spans, notifications, global shortcuts, the tray and new CLI templates. A 2026-11-24 run reported 410 Rust tests passing (2 ignored),
-44 CLI tests and 2 Solid adapter tests; older counts in this repo (234/375/393 Rust, 22 CLI) were recorded
-at earlier points. Re-run `cargo test --workspace` on the revision you are building for the current count.
+Date of original audit: 2026-11-14. **Updated 2026-12-09** to reflect the 0.5.4 release. Status reflects
+verified source and tests, not README claims. The authoritative feature list is
+[COMPATIBILITY.md](COMPATIBILITY.md); measurements are in [PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md).
+0.5.2 (2026-12-03) added container units, the range input, table spans, notifications, global shortcuts,
+the tray and new CLI templates; 0.5.3 (2026-12-05) added desktop services and experimental Android/iOS
+support; 0.5.4 (2026-12-09) adds `<audio>` playback, WOFF/WOFF2 `@font-face`, float text wrap, the
+constraint-validation bubble and the `rendrix docs`/`mcp`/`setup` commands. The last exact full-workspace
+count is from 2026-11-24: 410 Rust tests passing (2 ignored), 44 CLI tests and 2 Solid adapter tests; a
+later full-workspace run during 0.5.4 development was green but recorded only approximately (~450 across
+the crates), and the rest of 0.5.2–0.5.4 was verified per crate. Re-run `cargo test --workspace` on the
+revision you are building for the current count.
 
 ## Current state
 
-A 2026-11-24 run reported **410 passed / 0 failed / 2 ignored** (the two ignored session-level variants
-are superseded by engine/renderer-level tests); CLI 44/44, Solid adapter 2/2. The React adapter has 2 passing
-tests and 1 failing real-runtime test. CSS at-rules, compositing, DOM APIs, canvas, forms, 3D and the web
-target are **committed and released** in 0.5.0/0.5.1.
+The last exact full-workspace count is from 2026-11-24: **410 passed / 0 failed / 2 ignored** (the two
+ignored session-level variants are superseded by engine/renderer-level tests); CLI 44/44, Solid adapter
+2/2. A later full-workspace run during 0.5.4 development was green but recorded only approximately (~450
+across the crates), and 0.5.2–0.5.4 were otherwise verified per crate. The React adapter has 2 passing
+tests and 1 failing real-runtime test. CSS at-rules, compositing, DOM APIs, canvas, forms, text, media
+and the web target are **committed and released** in 0.5.0 through 0.5.4.
 
 Landed task IDs: R0.2, R1.1–R1.4, R2.1, R2.3, R3.1, R3.2, R3.5, R4.1–R4.3,
 R5.1 (Solid), R5.2 (snapshot inspector), plus 3D scenes, the wasm web target and mobile-input scaffolding.
-Partial: R3.3, R3.4, R2.3 (real-OS verification of notifications/shortcuts/tray), R6.x distribution. Open: R2.2, the web-target follow-ups,
+Partial: R3.3, R3.4, R2.3 (real-OS verification of notifications/shortcuts/tray), R6.3 (audio landed;
+the video frame pipeline is in place, but no codec is compiled in), R6.4 distribution. Open: R2.2, the web-target follow-ups,
 manual accessibility verification, a quiet-machine cold-start absolute and scale measurement. A
 concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the performance audit).
 
