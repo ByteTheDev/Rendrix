@@ -55,10 +55,18 @@ jobs:
             serial=""
             if [ "${{ runner.os }}" = "Linux" ]; then serial="-- --test-threads=1"; fi
           else
-            pkgs="-p rendrix-css -p rendrix-dom -p rendrix-layout -p rendrix-js -p rendrix-media -p rendrix-runtime -p rendrix-web"
+            pkgs="-p rendrix-css -p rendrix-dom -p rendrix-layout -p rendrix-media -p rendrix-web"
             serial=""
           fi
           cargo test --manifest-path engine/Cargo.toml $pkgs $serial
+          # rendrix-js runs its scripts against a 5 s wall-clock execution budget and asserts on
+          # the results, so its own suite is CPU-heavy per test: four of them at once on a loaded
+          # runner pushes past that budget and reads as "runaway script interrupted" on tests that
+          # do almost nothing (a date picker, a canvas gradient). Two threads keeps each test
+          # inside its budget; nothing else in the shard is affected.
+          if [ "${{ matrix.shard }}" = "dom" ]; then
+            cargo test --manifest-path engine/Cargo.toml -p rendrix-js -p rendrix-runtime -- --test-threads=2
+          fi
 
   runtime:
     name: windows runtime (release build, CLI tests, size budget)
