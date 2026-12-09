@@ -32,6 +32,10 @@
   keeps `ended`.
 - **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
+- **`KeyboardEvent.code` for the Command / Windows key is `MetaLeft` / `MetaRight`.** The native shell
+  forwarded winit's debug name, `SuperLeft` / `SuperRight`, so a script checking `e.code === 'MetaLeft'`
+  (the Command key on macOS) never matched on any desktop. `key` was already `"Meta"`. Unit-tested on
+  the winit key table; a physical key press on macOS has not been observed.
 
 ### Added
 - **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being

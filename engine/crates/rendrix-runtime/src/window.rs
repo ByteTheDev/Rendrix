@@ -12,7 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 /// Phone/tablet shell: one full-screen window, touch input, on-demand soft keyboard.
@@ -122,12 +122,33 @@ fn dom_key(key: &Key) -> String {
     }
 }
 
-fn translate_key(ev: &KeyEvent, mods: ModifiersState) -> KeyInput {
-    let code = match ev.physical_key {
+/// `KeyboardEvent.code`. winit names the specification's `MetaLeft`/`MetaRight` (the Windows key,
+/// Command on macOS) `SuperLeft`/`SuperRight`; every other `KeyCode` variant already matches.
+fn dom_code(key: PhysicalKey) -> String {
+    match key {
+        PhysicalKey::Code(KeyCode::SuperLeft) => "MetaLeft".into(),
+        PhysicalKey::Code(KeyCode::SuperRight) => "MetaRight".into(),
         PhysicalKey::Code(c) => format!("{c:?}"),
         PhysicalKey::Unidentified(_) => "Unidentified".into(),
-    };
+    }
+}
+
+fn translate_key(ev: &KeyEvent, mods: ModifiersState) -> KeyInput {
+    let code = dom_code(ev.physical_key);
     KeyInput { key: dom_key(&ev.logical_key), code, text: ev.text.as_ref().map(|t| t.to_string()), repeat: ev.repeat, mods: mods_of(mods) }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn command_and_windows_keys_use_the_dom_meta_names() {
+        assert_eq!(dom_code(PhysicalKey::Code(KeyCode::SuperLeft)), "MetaLeft");
+        assert_eq!(dom_code(PhysicalKey::Code(KeyCode::SuperRight)), "MetaRight");
+        assert_eq!(dom_code(PhysicalKey::Code(KeyCode::KeyA)), "KeyA");
+        assert_eq!(dom_code(PhysicalKey::Code(KeyCode::ControlLeft)), "ControlLeft");
+    }
 }
 
 fn cursor_icon(c: Cursor) -> CursorIcon {
