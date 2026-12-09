@@ -1,27 +1,13 @@
 import React from "react";
 import { Composition } from "remotion";
-import { Launch } from "./Launch";
-import { FPS, TOTAL_FRAMES } from "./theme";
+import { Release } from "./Release";
+import tl from "./timeline.json";
+
+const frames = Math.round(tl.total * tl.fps);
 
 export const RemotionRoot: React.FC = () => (
   <>
-    <Composition
-      id="Launch"
-      component={Launch}
-      durationInFrames={TOTAL_FRAMES}
-      fps={FPS}
-      width={1920}
-      height={1080}
-      defaultProps={{ vertical: false }}
-    />
-    <Composition
-      id="LaunchVertical"
-      component={Launch}
-      durationInFrames={TOTAL_FRAMES}
-      fps={FPS}
-      width={1080}
-      height={1920}
-      defaultProps={{ vertical: true }}
-    />
+    <Composition id="Release" component={Release} durationInFrames={frames} fps={tl.fps} width={1920} height={1080} />
+    <Composition id="ReleaseVertical" component={Release} durationInFrames={frames} fps={tl.fps} width={1080} height={1920} />
   </>
 );
