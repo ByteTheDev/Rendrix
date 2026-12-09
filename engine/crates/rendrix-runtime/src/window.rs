@@ -412,7 +412,13 @@ impl App {
                     state.window.request_redraw();
                     return;
                 }
-                Err(wgpu::SurfaceError::Timeout) => return,
+                // No image was free in time (occluded or minimized on some compositors). The display
+                // list was already consumed, so ask for a forced present instead of losing the frame.
+                Err(wgpu::SurfaceError::Timeout) => {
+                    self.frames = 0;
+                    state.window.request_redraw();
+                    return;
+                }
                 Err(e) => {
                     self.error = Some(format!("surface: {e}"));
                     event_loop.exit();

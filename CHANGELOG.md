@@ -32,6 +32,11 @@
   keeps `ended`.
 - **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
+- **A timed-out swapchain acquire no longer loses the frame.** On `SurfaceError::Timeout` the driver returned
+  without presenting, but the engine had already consumed its display list, so nothing asked for the frame
+  again and the window could stay stale after being un-minimized or un-occluded (seen as a risk on
+  Wayland/Vulkan). It now requests a forced present. Compile-checked only; the timeout needs a compositor
+  that withholds buffers to reproduce.
 
 ### Added
 - **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being
