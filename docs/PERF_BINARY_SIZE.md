@@ -104,6 +104,24 @@ The stripped binary was smoke-tested indirectly by running the full `bench 1000`
 (headless GPU render, e2e-style interaction) without issues; a dedicated panic-path check of
 the panic hook output is still outstanding.
 
+## Video decoder cost (2026-12-08)
+
+OpenH264 (BSD-2-Clause, its C source built by `cc`) plus `mp4parse` are the first native code
+compiled into the runtime beyond QuickJS and `ring`, so the feature's cost was measured rather
+than estimated. Same source revision, same machine (Windows 11 x64, RTX 3060), `CARGO_BUILD_JOBS=2`,
+release profile as configured above, only the `rendrix-media` feature changing between the two
+builds (the second build is incremental: `rendrix-media` plus the LTO relink, 3 m 30 s):
+
+| Build | `engine/target/release/rendrix-runtime.exe` |
+|---|---|
+| `rendrix-media` features `["device"]` | 18,650,112 bytes (17.79 MiB) |
+| `rendrix-media` features `["device", "h264"]` | 19,170,816 bytes (18.28 MiB) |
+
+**+520,704 bytes (+508 KiB, +2.8 %)**: the H.264 decoder, the MP4 demuxer and the glue that feeds
+the picture pipeline. The C decoder dominates it, and strip + fat LTO already drop what the runtime
+never calls. The feature is on for Windows, macOS and Linux (the targets whose C toolchain is
+proven) and off for Android, iOS and wasm, which pay nothing.
+
 ## Remaining verification
 
 1. A/B the two profiles on one source revision (separate `CARGO_TARGET_DIR`s) and record

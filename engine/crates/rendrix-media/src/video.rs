@@ -1,17 +1,21 @@
 //! Video frame decoding behind a trait.
 //!
-//! No video decoder is compiled into this build yet: [`open`] returns an
-//! [`DecodeError::Unsupported`] that names the missing piece, so a `<video>` element still plays
-//! its audio track and reports why there are no pictures. The trait and the frame format are
-//! fixed here so a decoder drops in without touching the element, the paint path or the pipeline:
-//! frames are RGBA8, decoded in presentation order, and the pipeline keeps them ahead of the
-//! playback clock.
+//! H.264 in progressive MP4 is decoded by OpenH264 behind [`open`] where the `h264` feature is on
+//! (desktop targets). Everywhere else [`open`] returns an [`DecodeError::Unsupported`] that names
+//! the missing piece, so a `<video>` element still plays its audio track and reports why there are
+//! no pictures. The trait and the frame format are fixed here so a decoder drops in without
+//! touching the element, the paint path or the pipeline: frames are RGBA8, decoded in presentation
+//! order, and the pipeline keeps them ahead of the playback clock.
 //!
 //! [`generated`] is the deterministic stand-in the tests use — it exercises the whole decode →
 //! texture → paint path with frames that carry a known colour per index, so a test can prove that
-//! what reached the GPU is the frame the clock asked for.
+//! what reached the GPU is the frame the clock asked for. [`sample_clip`] goes through the real
+//! decoder instead: it encodes a few solid frames into an MP4 at test time.
 
 use crate::decode::DecodeError;
+
+#[cfg(feature = "h264")]
+pub use crate::video_h264::H264Mp4Decoder;
 
 /// What the element needs to know about a video track before the first frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,14 +52,28 @@ pub trait VideoDecoder: Send {
 
 /// Open `bytes` as a video stream.
 ///
-/// Nothing in this build can decode video yet, which is a decision waiting on the project (see
-/// `docs/ROADMAP.md` R6.3): a pure-Rust H.264 path versus a native FFmpeg build. The error string
-/// is what a `<video>` element surfaces, so it names the gap rather than pretending to fail on the
-/// file.
-pub fn open(_bytes: Vec<u8>) -> Result<Box<dyn VideoDecoder>, DecodeError> {
-    Err(DecodeError::Unsupported(
-        "no video decoder is compiled into this build: <video> plays its audio track only (see ROADMAP R6.3)".into(),
-    ))
+/// With the `h264` feature this decodes H.264 in a progressive MP4 (see [`H264Mp4Decoder`] for the
+/// exact scope: no fragments, no VP9/AV1/WebM). Without it the error string is what a `<video>`
+/// element surfaces, so it names the gap rather than pretending to fail on the file.
+pub fn open(bytes: Vec<u8>) -> Result<Box<dyn VideoDecoder>, DecodeError> {
+    #[cfg(feature = "h264")]
+    {
+        return crate::video_h264::open(bytes);
+    }
+    #[cfg(not(feature = "h264"))]
+    {
+        let _ = bytes;
+        Err(DecodeError::Unsupported(
+            "no video decoder is compiled into this build for this target: <video> plays its audio track only".into(),
+        ))
+    }
+}
+
+/// An MP4 holding `colours` as consecutive frames at `fps`, encoded by OpenH264 when the test asks
+/// for it. Tests use it to run a real file through [`open`] without committing a binary fixture.
+#[cfg(feature = "h264")]
+pub fn sample_clip(width: u32, height: u32, fps: u32, colours: &[[u8; 3]]) -> Vec<u8> {
+    crate::mp4_fixture::solid_clip(width, height, fps, colours)
 }
 
 /// A deterministic frame source: `frames` solid-colour pictures at `fps`, cycling a palette.
@@ -136,6 +154,8 @@ mod tests {
         assert!(d.next_frame().expect("end").is_none());
     }
 
+    /// Builds without the `h264` feature have no decoder at all, and say so.
+    #[cfg(not(feature = "h264"))]
     #[test]
     fn there_is_no_video_decoder_in_this_build_yet() {
         let err = match open(vec![0, 0, 0, 0]) {

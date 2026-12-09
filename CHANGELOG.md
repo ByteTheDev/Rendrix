@@ -3,13 +3,25 @@
 ## Unreleased
 
 ### Added
+- **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
+  OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
+  `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser
+  Firefox ships). A real file now paints pictures: `videoWidth`/`videoHeight` and `duration` come from
+  the track, pictures arrive on the playback clock the audio already uses, and `currentTime = t` restarts
+  at the nearest keyframe and rolls forward to the picture playing at `t`. Scope is deliberately narrow:
+  progressive MP4 only (no fragmented MP4, HLS, VP9/AV1/WebM or subtitles), one H.264 video track, and
+  seeking through the sample tables (`stts`/`stsc`/`stsz`/`stco`/`stss`). The feature is on for
+  Windows, macOS and Linux — the targets whose C toolchain is proven — and off on Android, iOS and wasm,
+  where `<video>` still plays its audio track and names the missing decoder. A file with no audio track
+  now plays too: a silent stream gives the clock (the sink's frame count) something to count. Tests
+  encode their own clip at test time with OpenH264 and write the MP4 by hand, so no binary fixture is
+  committed, and a corrupt or non-H.264 file is a decode error rather than a panic or a hang.
 - **`<video>` picture path (R6.3):** a decoded frame becomes the element's GPU texture
   (`Engine::set_video_frame` → `Renderer::upload_video`, one texture per element however many frames
   play) and paints through the same quad as `<img>`, so intrinsic size, `object-fit`, border radii,
   clips and opacity all apply. The first picture re-solves layout once; later pictures are paint-only
   (~3 µs median at 1280×720). A decode-ahead worker paces frames to the playback clock and drops late
-  ones. No video codec is compiled in yet, so a real file still plays only its audio track — that
-  decoder is the open R6.3 decision.
+  ones. The decoder itself is the separate H.264 entry above.
 - Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
 
 ## 0.5.4 — Audio playback, web fonts, float text wrap and validation bubbles
@@ -64,6 +76,24 @@
 - `docs/COMPATIBILITY.md` records `cqw`/`cqh` container units as supported, which 0.5.3 shipped with a
   layout test behind them.
 - Engine/CLI/types packages now report version `0.5.4`.
+  still pushes boxes below preceding floats.
+- **Media playback, audio half (`<audio>`, R6.3):** a new `rendrix-media` crate decodes audio in pure
+  Rust (symphonia: WAV, FLAC, Ogg Vorbis, MP3, AAC-in-MP4) and plays it through an `AudioSink` with two
+  backends — a real OS device (cpal: WASAPI, CoreAudio, ALSA) and an in-memory sink used by headless
+  runs and every test, so CI never opens audio hardware. `HTMLMediaElement`, `HTMLAudioElement` and
+  `HTMLVideoElement` exist with the web platform surface: `src` (bundled asset, `data:` URL or
+  `http(s)`), `play()` with spec promise rejections, `pause()`, `load()`, `currentTime`
+  (seek-accurate), `duration`, `volume`/`muted`/`loop`, `paused`, `ended`, `readyState`,
+  `networkState`, `error`/`MediaError`, `canPlayType`, and the `loadstart`/`loadedmetadata`/
+  `canplay`/`canplaythrough`/`play`/`pause`/`timeupdate`/`seeking`/`seeked`/`ended`/`error` events.
+  Playback time is driven by the output device's consumed frames, not a timer.
+- **`<video>` picture path (R6.3):** a decoded frame becomes the element's GPU texture
+  (`Engine::set_video_frame` → `Renderer::upload_video`, one texture per element however many frames
+  play) and paints through the same quad as `<img>`, so intrinsic size, `object-fit`, border radii,
+  clips and opacity all apply. The first picture re-solves layout once; later pictures are paint-only
+  (~3 µs median at 1280×720). A decode-ahead worker paces frames to the playback clock and drops late
+  ones. The decoder itself is the separate H.264 entry above.
+- Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
 
 ## 0.5.3 — Desktop services, mobile support, range input, table spans and container units
 

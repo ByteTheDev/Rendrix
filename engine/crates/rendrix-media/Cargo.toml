@@ -17,9 +17,15 @@ symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "a
 # still compiles and reports a graceful error at runtime (see `sink::open`).
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
 cpal = { version = "0.18", optional = true }
+# H.264 video decoding. openh264 builds Cisco's C source through the C toolchain (BSD-2-Clause);
+# mp4parse demuxes progressive MP4 (MPL-2.0, Mozilla's parser, not GPL).
+openh264 = { version = "0.9", optional = true }
+mp4parse = { version = "0.17", optional = true }
 
 [features]
 default = []
 # Opens a real OS audio device. Off by default so tests, CI and headless runs
 # keep the in-memory sink and never touch audio hardware.
 device = ["dep:cpal"]
+# H.264-in-MP4 video decoding, enabled where the C toolchain is proven.
+h264 = ["dep:openh264", "dep:mp4parse"]
