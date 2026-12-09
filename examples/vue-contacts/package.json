@@ -1,0 +1,16 @@
+{
+  "name": "rendrix-example-vue-contacts",
+  "private": true,
+  "version": "0.0.0",
+  "description": "A list/detail/form app on Vue 3 through rendrix-vue-adapter",
+  "type": "module",
+  "scripts": {
+    "vendor": "node ../../packages/vue-adapter/scripts/vendor.mjs",
+    "build": "node ../../packages/cli/bin/rendrix.mjs build .",
+    "dev": "node ../../packages/cli/bin/rendrix.mjs dev .",
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "rendrix-vue-adapter": "workspace:*"
+  }
+}
