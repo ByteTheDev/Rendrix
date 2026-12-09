@@ -93,8 +93,9 @@ with no live wrapper are freed by a periodic sweep and their ids reused.
   position), and inline elements with box styling (padding, background…) behave as inline-blocks.
 * Each window has its own `Session` and JavaScript context; windows do not share a document or clipboard
   beyond the OS clipboard. There is one process and no isolation for hostile code.
-* Tables, floats and multi-column are laid out as grid-like approximations; CSS masks, 3D and the web
-  target are partial. See [COMPATIBILITY.md](COMPATIBILITY.md).
+* Floats are out of flow and the text in their block flows around them; tables and multi-column are laid
+  out as grid-like approximations. CSS masks, 3D and the web target are partial. See
+  [COMPATIBILITY.md](COMPATIBILITY.md).
 
 See [COMPATIBILITY.md](COMPATIBILITY.md) for exactly what is and is not supported, and
 [ROADMAP.md](ROADMAP.md) for current status. [ENGINE_ASSESSMENT.md](ENGINE_ASSESSMENT.md) is the dated

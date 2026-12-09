@@ -71,13 +71,18 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   timers, `requestAnimationFrame`, TypeScript and TSX compiled at build time, source maps and a 5 s/task
   execution-budget interrupt for runaway scripts. Dedicated Workers run in their own threads.
 * **DOM and events.** Node/Element/Document APIs, selectors (including `:has()` and `:focus-visible`),
-  forms with undo, constraint validation and pickers, text editing, capture/bubble events driven by real OS
+  forms with undo, constraint validation that paints a message bubble on a failed submit, and pickers,
+  text editing, capture/bubble events driven by real OS
   input, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, Shadow DOM, custom elements,
   `Range`/`Selection`, `contenteditable` and native file drag-and-drop.
 * **CSS.** Cascade, specificity, inheritance, `var()`, media queries, `@supports`, `@layer`, `@container`,
   nesting, `@import`, transitions, keyframes, transforms, gradients, shadows, flexbox, grid, positioning,
-  overflow/scrolling, filters, `backdrop-filter`, `clip-path` and text effects. Tables, floats and
-  multi-column are grid-like approximations; see the matrix for exact gaps.
+  overflow/scrolling, filters, `backdrop-filter`, `clip-path` and text effects. Floats are out of flow
+  and text flows around them: line boxes shorten beside a `float: left | right`, lines below it use the
+  full width again, and stacked floats narrow successive bands (auto-width floats, side-by-side packing
+  and crosses between containing blocks are still missing). Tables and multi-column remain grid-like
+  approximations. `@font-face` takes bundled TTF, OTF and TTC as well as WOFF and WOFF2, which are
+  unpacked to SFNT inside the engine. See the matrix for exact gaps.
 * **Rendering.** SDF rounded-rect/border/shadow shader, persistent glyph atlas, display list with culling,
   clipping and 2D transforms, a shared atlas that batches small images into one draw, offscreen compositing
   layers (isolated group opacity, separable Gaussian blur, real backdrop-filter), high-DPI, Canvas 2D
@@ -87,7 +92,9 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   ([measurements](docs/PERFORMANCE_AUDIT.md), single-machine observations).
 * **Web APIs.** `fetch` (with a cookie jar and `FormData`), `WebSocket`, `URL`, `localStorage`,
   `AbortController`, `TextEncoder`/`Decoder`, `matchMedia`, `structuredClone`, `crypto.getRandomValues`
-  and `crypto.subtle.digest`, images, clipboard and native dialogs.
+  and `crypto.subtle.digest`, `<audio>` playback (WAV, FLAC, Ogg Vorbis, MP3 and AAC-in-MP4 through a
+  pure-Rust decoder, clocked by the output device's consumed frames rather than a timer), images,
+  clipboard and native dialogs.
 * **Application platform.** winit window, DPI, multi-window, OS file dialogs, IME, clipboard,
   drag-and-drop, an AccessKit accessibility bridge, update checks, signing helpers, headless scripted
   testing (`--headless --script`, `--inspect`, `--screenshot`, `--pdf`, `--frame-dir`) and a frame benchmark.
@@ -98,9 +105,10 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
 Not yet: full browser parity, a manually verified screen-reader pass, macOS/Linux hardware validation,
 a browser-verified WebGL2 run (the renderer has a WebGL2 path, tested so far only under native downlevel
 limits), browser-backed WebSocket/Workers/storage on the web target,
-Service Workers, XHR, IndexedDB, video/audio playback, canvas WebGPU, a *working* React adapter (the
-experimental `packages/react-adapter` currently has a failing integration test), full table/float
-fidelity, `writing-mode`, WOFF2 and complex masks. Rendrix is not a browser and makes no browser-compatibility
+Service Workers, XHR, IndexedDB, video pictures (`<video>` plays its audio track but decodes no frame,
+so `videoWidth`/`videoHeight` stay `0`), canvas WebGPU, a *working* React adapter (the experimental
+`packages/react-adapter` currently has a failing integration test), the rest of table and float
+fidelity (auto-width floats, side-by-side float packing), `writing-mode` and complex masks. Rendrix is not a browser and makes no browser-compatibility
 claim.
 
 ## Repository
