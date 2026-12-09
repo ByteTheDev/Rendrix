@@ -407,7 +407,8 @@ routes `__native` to the host. Layout is behind `LayoutEngine`.
 ## Known limits
 
 * A mutation on a page of about 9,000 nodes costs several milliseconds in layout.
-* Tables, floats and multi-column are grid-like approximations.
+* Floats are out of flow and text flows around them (line boxes shorten beside a float); tables and
+  multi-column are grid-like approximations.
 * Auto-inset absolute boxes use the containing block origin.
 * Each window has its own document and JavaScript context. One process, no sandbox.
 </script>
