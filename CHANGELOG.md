@@ -135,14 +135,14 @@
   lines of a sibling block.
 
 ### Added
-- **`writing-mode` layout entry points (R3.3).** `TextMeasurer` gains `supports_vertical()`
-  (default `false`) and layout honours it: a vertical text box's inline limit is its `height`,
-  the measurer answers `(block extent, inline extent)` — columns by inline length — and a
-  declared `width` still wins as the block size, while an undeclared one is as wide as the
-  columns. `getComputedStyle().writing-mode` now reports the value. Nothing changes for a
-  document until a measurer reports support: text, lines and glyph runs still lay out
-  horizontally, which is what COMPATIBILITY.md's `writing-mode` row now says. The
-  `rendrix-gfx` vertical measurer is the remaining half.
+- **`writing-mode` lays text out in vertical columns (R3.3).** In `vertical-rl`/`vertical-lr` the
+  inline axis is the physical height: a paragraph takes its column length from the box's own
+  `height` (max-content when there is none) and its width is its columns, with a declared `width`
+  still winning as the block size. `TextMeasurer::measure` takes the inline limit in the content's
+  writing mode and answers the physical `(width, height)`, `rendrix-gfx`'s measurer transposes the
+  runs to match, and `getComputedStyle().writing-mode` reports the value. Glyphs inside a column
+  are still drawn on the horizontal baseline, so a vertical column reads sideways rather than
+  rotated; `text-orientation` and rotated vertical runs are the remaining gap.
 
 ### Fixed
 - **React adapter integration test (R5.1).** `packages/react-adapter`'s headless matrix now runs green,

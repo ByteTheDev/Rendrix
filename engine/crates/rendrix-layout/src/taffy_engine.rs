@@ -619,7 +619,7 @@ fn compute_with_measure(tree: &mut TaffyTree<Ctx>, root_node: NodeId, avail: Siz
                 (None, None) => Size { width: iw, height: ih },
             }
         }
-        Some(Ctx::Text(content)) if content.container.writing_mode.is_vertical() && measurer.supports_vertical() => {
+        Some(Ctx::Text(content)) if content.container.writing_mode.is_vertical() => {
             // Vertical text: the inline axis is the physical height, so the constraint and the
             // answer are transposed (see `TextMeasurer::measure`). The element's own `height`
             // is its inline size; without one the content takes its max-content length. The
@@ -1252,9 +1252,6 @@ mod tests {
                 _ => (20.0, chars * 10.0),
             }
         }
-        fn supports_vertical(&self) -> bool {
-            true
-        }
     }
 
     #[test]
@@ -1273,16 +1270,6 @@ mod tests {
         let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut VerticalText);
         assert_eq!(r.boxes[&2].height, 100.0, "10 characters of 10px advance in one column: {:?}", r.boxes[&2]);
         assert_eq!(r.boxes[&2].width, 20.0, "one column: {:?}", r.boxes[&2]);
-    }
-
-    #[test]
-    fn a_measurer_without_vertical_support_keeps_text_horizontal() {
-        // The same document with a measurer that cannot do vertical runs: the text is laid out
-        // horizontally (fit-content over its own max-content width) and no transposition happens.
-        let root = node(1, &[("width", "200px")], vec![text(2, &[("writing-mode", "vertical-rl"), ("height", "60px"), ("width", "fit-content")], "abcdefghij")]);
-        let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut FixedText);
-        assert_eq!(r.boxes[&2].width, 100.0, "10 characters of 10px advance laid out horizontally: {:?}", r.boxes[&2]);
-        assert_eq!(r.boxes[&2].height, 60.0, "the declared height: {:?}", r.boxes[&2]);
     }
 
     #[test]
