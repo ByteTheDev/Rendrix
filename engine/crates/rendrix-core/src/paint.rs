@@ -5,7 +5,7 @@ use crate::Engine;
 use rendrix_css::animation::{mat_apply, mat_invert, mat_mul, transform_matrix, Matrix, IDENTITY};
 use rendrix_css::{BackgroundImage, BackgroundRepeat, BackgroundSize, BorderStyle, ClipPath, Color, ComputedStyle, Dim, FilterOp, ObjectFit, Overflow, PointerEvents, Position, Visibility, WhiteSpace};
 use rendrix_dom::NodeId;
-use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, ImageItem, Item, LayerInfo, RectItem, Scene3DItem, ShadowItem, TextItem};
+use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, ImageItem, Item, LayerInfo, MaskInfo, RectItem, Scene3DItem, ShadowItem, TextItem};
 use rendrix_layout::{BoxLayout, InlineContent, InlineRun, LayoutKind, LayoutNode, LayoutResult};
 use std::sync::Arc;
 
@@ -423,16 +423,23 @@ impl<'a> Painter<'a> {
             }
             _ => None,
         };
-        let needs_layer = style.opacity < 1.0
+        // `mask-image`: the layer samples the image's alpha per pixel, so a spatially varying
+        // mask stays exact instead of collapsing to one average alpha. An unresolved image
+        // paints no mask.
+        let mask = style.mask_image.as_deref().and_then(|url| self.engine.image_entry(url)).map(|img| MaskInfo {
+            image: u64::from(img.id),
+            // No `mask-size`/`mask-position` yet: the mask covers the border box.
+            rect: [0.0, 0.0, b.width, b.height],
+        });
+        let needs_layer = mask.is_some()
+            || style.opacity < 1.0
             || !style.backdrop_filter.is_empty()
             || style.filter.iter().any(|o| matches!(o, FilterOp::Blur(bl) if *bl > 0.0))
             || polygon.is_some();
         if needs_layer {
             self.list.push(Item::PushLayer(LayerInfo {
                 rect,
-                // Filled in by the mask-image path (RENA-11); the layer slot exists so a
-                // mask can be attached without reshaping this record again.
-                mask: None,
+                mask,
                 radius: resolve_radii(&style, b.width, b.height)[0],
                 opacity: style.opacity,
                 filter: style.filter.clone(),
@@ -449,23 +456,12 @@ impl<'a> Painter<'a> {
                 pops.push(Item::PopFilter);
             }
         }
-        // `mask-image`: average-alpha masking through the opacity stack (uniform masks
-        // exact; spatially-varying masks approximated — see COMPATIBILITY.md).
         // `clip-path` clips the whole box (background included), so it wraps everything
         // below and pops before the markers above (pushed last, popped first).
         let mut pushed_clip_path = false;
 
         let visible = style.visibility == Visibility::Visible;
         if visible {
-            if style.mask_image.is_some() {
-                let avg = style.mask_image.as_deref().and_then(|url| self.engine.image_entry(url)).map(|e| e.avg_alpha);
-                if let Some(a) = avg {
-                    if a < 1.0 {
-                        self.list.push(Item::PushOpacity(a));
-                        pops.push(Item::PopOpacity);
-                    }
-                }
-            }
             pushed_clip_path = self.push_clip_path(&style, rect);
         }
         if visible {

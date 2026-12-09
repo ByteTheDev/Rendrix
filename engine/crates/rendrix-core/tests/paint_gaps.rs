@@ -220,25 +220,57 @@ fn gray_png(gray: u8, alpha: u8) -> Vec<u8> {
     png
 }
 
+/// A 4x4 mask that is a quarter opaque on its left half and fully opaque on its right.
+fn split_alpha_png() -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(4, 4, |x, _| if x < 2 { image::Rgba([255, 255, 255, 64]) } else { image::Rgba([255, 255, 255, 255]) });
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    png
+}
+
 #[test]
-fn mask_average_alpha_modulates_group() {
+fn mask_image_fills_the_layer_mask_slot() {
     let mut assets = MapAssets::default();
     assets.0.insert("half.png".into(), gray_png(255, 128));
+    let e = engine_with_assets(
+        r#"<div id="a"></div>"#,
+        "body{margin:0} div{width:40px;height:40px;background:#ff0000} #a{mask-image:url(half.png)}",
+        assets,
+    );
+    let mask_id = u64::from(e.image_entry("half.png").expect("mask asset decoded").id);
+    let layers: Vec<&rendrix_gfx::LayerInfo> = e
+        .display_list()
+        .items
+        .iter()
+        .filter_map(|i| if let Item::PushLayer(l) = i { Some(l) } else { None })
+        .collect();
+    let layer = layers.first().expect("a mask forces an offscreen layer");
+    let mask = layer.mask.expect("the layer carries the mask");
+    assert_eq!(mask.image, mask_id, "the mask samples the mask image");
+    assert_eq!(mask.rect, [0.0, 0.0, 40.0, 40.0], "the mask covers the border box");
+    // The average-alpha approximation is gone: no uniform opacity stands in for the mask.
+    let ops = e.display_list().items.iter().any(|i| matches!(i, Item::PushOpacity(_)));
+    assert!(!ops, "a mask is not an opacity marker");
+}
+
+#[test]
+fn a_spatially_varying_mask_varies_across_the_box() {
+    let mut assets = MapAssets::default();
+    assets.0.insert("split.png".into(), split_alpha_png());
     assets.0.insert("full.png".into(), gray_png(255, 255));
     let e = engine_with_assets(
         r#"<div id="a"></div><div id="b"></div>"#,
-        "body{margin:0} div{width:40px;height:40px;background:#ff0000} #a{mask-image:url(half.png)} #b{position:absolute;top:50px;mask-image:url(full.png)}",
+        "body{margin:0} div{width:40px;height:40px;background:#ff0000} #a{mask-image:url(split.png)} #b{position:absolute;top:50px;mask-image:url(full.png)}",
         assets,
     );
-    // A uniform 50%-alpha mask folds one PushOpacity(0.5) over the subtree.
-    let ops: Vec<f32> = e.display_list().items.iter().filter_map(|i| if let Item::PushOpacity(o) = i { Some(*o) } else { None }).collect();
-    assert!(ops.iter().any(|o| (*o - 0.5).abs() < 0.02), "half mask → opacity 0.5, got {ops:?}");
-    // A fully-opaque mask is a no-op (fast path: no marker).
-    assert!(!ops.iter().any(|o| (*o - 1.0).abs() < 1e-6), "opaque mask adds no marker: {ops:?}");
     let Some(img) = render_frame(&e) else { eprintln!("no GPU adapter, skipping"); return };
-    let masked = px(&img, 400, 20, 20);
-    assert!(masked[0] > 240 && (masked[1] as i32 - 127).abs() < 12, "50% red over white: {masked:?}");
-    assert_eq!(px(&img, 400, 20, 70), [255, 0, 0, 255], "opaque mask keeps full red");
+    // The left half of the mask is a quarter opaque, the right half fully opaque: the same
+    // red box paints two different colours instead of one averaged alpha.
+    let left = px(&img, 400, 6, 20);
+    let right = px(&img, 400, 34, 20);
+    assert!(left[0] > 240 && (left[1] as i32 - 191).abs() < 16, "left half is a quarter opaque over white: {left:?}");
+    assert_eq!(right, [255, 0, 0, 255], "right half is fully opaque red: {right:?}");
+    assert_eq!(px(&img, 400, 20, 70), [255, 0, 0, 255], "an opaque mask keeps full red");
 }
 
 #[test]
