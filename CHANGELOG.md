@@ -32,6 +32,14 @@
   keeps `ended`.
 - **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
+- **Unix: packed programs are executable and self-update works across filesystems.** `rendrix-runtime pack`
+  wrote its output with mode 0644, so a program packed directly (not through `rendrix package`, which
+  already ran `chmod`) could not be launched on Linux or macOS; the output now inherits the runtime's
+  execute bits. `update.install` renamed the download straight from the temp directory over the running
+  executable, which fails with `EXDEV` wherever `/tmp` is a separate filesystem (tmpfs on most Linux
+  distributions) and only added the execute bit after the swap; it now copies next to the executable,
+  sets the mode first, and renames atomically. Covered by a unit test; the `EXDEV` case itself needs a
+  Linux machine with tmpfs `/tmp`.
 
 ### Added
 - **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being

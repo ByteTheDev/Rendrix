@@ -1290,12 +1290,7 @@ impl DomHost {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            std::fs::rename(&staged, &current).map_err(|e| format!("cannot install update: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o755));
-            }
+            replace_executable(&staged, &current).map_err(|e| format!("cannot install update: {e}"))?;
         }
         // Relaunch, then quit this instance (`quitAndInstall` semantics).
         std::process::Command::new(&current).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("installed, but relaunch failed: {e}"))?;
@@ -1303,6 +1298,31 @@ impl DomHost {
         self.window_commands.push(WindowCommand::Quit);
         Ok(())
     }
+}
+
+/// Put `staged` in place of the running executable `current` (non-Windows).
+///
+/// The download is staged in the temp directory, which is often a different filesystem from the
+/// install location (`/tmp` is tmpfs on many Linux distributions), where `rename` fails with
+/// `EXDEV`. So the file is copied next to `current`, given the executable bits before it becomes
+/// visible, and then renamed over it, which is atomic within one directory.
+#[cfg_attr(windows, allow(dead_code))]
+fn replace_executable(staged: &std::path::Path, current: &std::path::Path) -> std::io::Result<()> {
+    let name = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let sibling = current.with_file_name(format!(".{name}.rendrix-new"));
+    std::fs::copy(staged, &sibling)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(current).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o755) | 0o111;
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(mode))?;
+    }
+    if let Err(e) = std::fs::rename(&sibling, current) {
+        let _ = std::fs::remove_file(&sibling);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(staged);
+    Ok(())
 }
 
 /// Lower-cased `host` (no port) of an `http(s)` URL, for the session cookie jar.
@@ -2609,6 +2629,26 @@ mod host_tests {
         h.echo_console = false;
         h.disable_storage_persistence();
         h
+    }
+
+    #[test]
+    fn replace_executable_installs_next_to_the_target_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("rendrix-replace-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (staged, current) = (dir.join("staged.bin"), dir.join("app"));
+        std::fs::write(&staged, b"new").unwrap();
+        std::fs::write(&current, b"old").unwrap();
+        replace_executable(&staged, &current).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new");
+        assert!(!staged.exists(), "the staged download is consumed");
+        assert!(!dir.join(".app.rendrix-new").exists(), "no temporary sibling is left behind");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(std::fs::metadata(&current).unwrap().permissions().mode() & 0o111, 0, "the installed file must be executable");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

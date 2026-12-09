@@ -210,7 +210,15 @@ impl AppBundle {
         bytes.extend_from_slice(&json);
         bytes.extend_from_slice(&(json.len() as u64).to_le_bytes());
         bytes.extend_from_slice(MAGIC);
-        std::fs::write(out, bytes).map_err(|e| format!("{}: {e}", out.display()))
+        std::fs::write(out, bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+        // `fs::write` creates 0644: without the execute bits a packed program cannot be launched on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(runtime_exe).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o755) | 0o111;
+            std::fs::set_permissions(out, std::fs::Permissions::from_mode(mode)).map_err(|e| format!("{}: {e}", out.display()))?;
+        }
+        Ok(())
     }
 }
 
@@ -280,6 +288,11 @@ mod tests {
         assert!(bytes.starts_with(b"MZ-fake-executable-bytes"));
         assert_eq!(AppBundle::load(Some(&dir.join("app2.exe"))).unwrap().name, "second");
         assert_eq!(bytes.windows(8).filter(|w| *w == MAGIC).count(), 1, "old bundle was replaced, not stacked");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(std::fs::metadata(dir.join("app.exe")).unwrap().permissions().mode() & 0o111, 0, "a packed program must be executable");
+        }
         assert!(trailer(b"short").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
