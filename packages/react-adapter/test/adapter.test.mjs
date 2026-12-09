@@ -34,9 +34,9 @@ async function buildFixture() {
 // fallback/resolve, conditional unmount + cleanup, list update, root unmount.
 const STEPS = [
   { type: 'expect', js: "document.getElementById('b').textContent + '|' + document.getElementById('sf').textContent", equals: 'n=0/0|loading' },
-  // Passive effects flush via the scheduler and the lazy retry honors React's
-  // fallback-throttle window, so this wait is longer than the one before the
-  // effect-only assertion below.
+  // The fixture's lazy leaf stays suspended until the script resolves it; the wait then
+  // lets passive effects flush (scheduler) and the retry clear React's fallback throttle.
+  { type: 'eval', js: 'resolveLazy()' },
   { type: 'wait', ms: 500 },
   { type: 'expect', js: "document.getElementById('lazy').textContent + '|' + log.join('|')", equals: 'lazy-hi|layout:0|mounted|effect:0' },
   { type: 'expect', js: "document.getElementById('child').className + '|' + document.getElementById('child').style.color + '|' + document.querySelectorAll('#list .it').length", equals: 'even|blue|2' },

@@ -1,9 +1,11 @@
 # rendrix-react-adapter
 
-> **Status: experimental, not green.** The adapter package is committed, but in this checkout its real-runtime
-> integration test fails (`packages/react-adapter/test/adapter.test.mjs`: 2 tests pass, 1 fails with
-> `cannot read property 'textContent' of null` in the headless expect step). The unit-level tests and the API
-> below describe the intended surface; do not treat the adapter as verified end to end until that test passes.
+> **Status: experimental, verified end to end.** `node --test test/*.test.mjs` in this package runs a
+> 16-step headless matrix on the real runtime — mount, Suspense fallback then resolve, a click-driven
+> update, conditional unmount with effect/layout cleanup, a keyed list update and root unmount — plus
+> the vendored-API and shim tests. It needs a built `rendrix-runtime`: run `npm run runtime` at the repo
+> root, or point `RENDRIX_RUNTIME` at one. CI does not shell into this package, so the matrix is
+> evidence from a recorded local run rather than a gated job.
 
 Run [React](https://react.dev/) components on Rendrix's DOM. A `react-reconciler` host
 config maps React's operations onto `document.createElement` / text / attribute patching —

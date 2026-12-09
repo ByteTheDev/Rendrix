@@ -105,11 +105,9 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
 Not yet: full browser parity, a manually verified screen-reader pass, macOS/Linux hardware validation,
 a browser-verified WebGL2 run (the renderer has a WebGL2 path, tested so far only under native downlevel
 limits), browser-backed WebSocket/Workers/storage on the web target,
-Service Workers, XHR, IndexedDB, video pictures (`<video>` plays its audio track but decodes no frame,
-so `videoWidth`/`videoHeight` stay `0`), canvas WebGPU, a *working* React adapter (the experimental
-`packages/react-adapter` currently has a failing integration test), the rest of table and float
-fidelity (auto-width floats, side-by-side float packing), `writing-mode` and complex masks. Rendrix is not a browser and makes no browser-compatibility
-claim.
+Service Workers, XHR, IndexedDB, canvas WebGPU, the rest of table and float fidelity (auto-width
+floats, side-by-side float packing), `writing-mode` and complex masks. Rendrix is not a browser and
+makes no browser-compatibility claim.
 
 ## Repository
 
@@ -119,7 +117,7 @@ claim.
 | `packages/cli/` | The `rendrix` command (Node): build pipeline, packaging, templates, tests |
 | `packages/types/` | TypeScript declarations and JSX types (`rendrix`, `rendrix/jsx-runtime`) |
 | `packages/solid-adapter/` | Solid reactivity adapter that renders on the Rendrix DOM |
-| `packages/react-adapter/` | Experimental `react-reconciler` adapter; its real-runtime integration test is not green |
+| `packages/react-adapter/` | Experimental `react-reconciler` adapter with a green real-runtime integration test |
 | `examples/app-counter/` | The milestone application and its scripted end-to-end test |
 | `examples/app-3d/` | 3D scene example |
 | `website/` | Marketing site, in-page documentation tabs (synced from `docs/`) and the full documentation page (`documentation.html`, built from `packages/cli/docs/` by `node website/build-docs.mjs`) |
