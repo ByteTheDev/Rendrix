@@ -10,20 +10,20 @@ export const FloatApp: React.FC<MockProps> = ({ width, height, f, compact }) => 
   const FLIP = 38;
   const right = f >= FLIP;
   const grow = interpolate(f, [4, 26], [0.55, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: theme.ease.inOut });
-  const fw = (compact ? 300 : 360) * grow;
-  const fh = (compact ? 280 : 280) * grow;
-  const fs = compact ? 40 : 37;
+  const fw = (compact ? 300 : 320) * grow;
+  const fh = (compact ? 280 : 230) * grow;
+  const fs = compact ? 40 : 32;
   const lh = 1.55;
-  const colW = compact ? width - 120 : 960;
+  const colW = compact ? width - 120 : 900;
   const tag = interpolate(f, [FLIP - 4, FLIP + 4], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
   const edgeP = interpolate(f, [24, 36], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: theme.ease.out });
 
   return (
     <WindowFrame width={width} height={height} title="Article">
-      <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: compact ? "column" : "row", background: ui.bg, padding: compact ? "34px 60px" : "44px 64px", gap: 44, alignItems: compact ? "stretch" : "center", justifyContent: compact ? "center" : undefined }}>
+      <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: compact ? "column" : "row", background: ui.bg, padding: compact ? "34px 60px" : "30px 64px", gap: 44, alignItems: compact ? "stretch" : "center", justifyContent: compact ? "center" : undefined }}>
         <div style={{ width: colW, flex: "none", position: "relative" }}>
           <Label>Layout</Label>
-          <div style={{ fontSize: compact ? 58 : 52, fontWeight: 800, letterSpacing: "-0.035em", lineHeight: 1.02, margin: "12px 0 22px" }}>Flow around the float</div>
+          <div style={{ fontSize: compact ? 58 : 46, fontWeight: 800, letterSpacing: "-0.035em", lineHeight: 1.02, margin: "12px 0 22px" }}>Flow around the float</div>
           <div style={{ position: "relative" }}>
             <div
               style={{

@@ -2,7 +2,6 @@
 import { Easing } from "remotion";
 import { loadFont as loadArchivo } from "@remotion/google-fonts/Archivo";
 import { loadFont as loadMono } from "@remotion/google-fonts/JetBrainsMono";
-import timeline from "./timeline.json";
 
 const archivo = loadArchivo("normal", { weights: ["300", "400", "500", "600", "700", "800", "900"], subsets: ["latin"] });
 loadArchivo("italic", { weights: ["800", "900"], subsets: ["latin"] });
@@ -44,14 +43,7 @@ export const theme = {
   },
 } as const;
 
+
 export const VERSION = "v0.5.4";
-export const FPS = timeline.fps;
-export const TOTAL_FRAMES = Math.round(timeline.total * FPS);
-/** seconds -> frames */
-export const sec = (s: number) => Math.round(s * FPS);
-export const scene = timeline.scenes;
-export type SceneKey = keyof typeof timeline.scenes;
-export const sceneRange = (k: SceneKey) => ({
-  from: sec(scene[k].start),
-  duration: sec(scene[k].end - scene[k].start),
-});
+/** Frame rate the app mockups were authored at; scenes pass them frames at this rate. */
+export const MOCK_FPS = 30;

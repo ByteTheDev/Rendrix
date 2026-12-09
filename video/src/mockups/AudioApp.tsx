@@ -1,6 +1,6 @@
 import React from "react";
 import { interpolate } from "remotion";
-import { theme, FPS } from "../theme";
+import { theme, MOCK_FPS as FPS } from "../theme";
 import { Icon, Label, MockProps, WindowFrame, ui } from "./ui";
 
 const SR = 44100;
@@ -73,8 +73,9 @@ export const AudioApp: React.FC<MockProps> = ({ width, height, f, compact }) => 
   const glide = interpolate(f, [SEEK_F, SEEK_F + 7], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: theme.ease.out });
   const shown = f < SEEK_F ? t : (SEEK_F - START_F) / FPS * (1 - glide) + (SEEK_TO + (f - SEEK_F) / FPS) * glide;
   const progress = shown / DURATION;
-  const visible = EVENTS.filter((e) => e.f <= f).slice(-(compact ? 5 : 7));
+  const visible = EVENTS.filter((e) => e.f <= f).slice(-(compact ? 5 : 4));
   const nBars = compact ? 80 : 120;
+  const showLibrary = !compact && width >= 1400;
 
   const waveform = (
     <div style={{ position: "relative", height: compact ? 190 : 230, display: "flex", alignItems: "center", gap: 3 }}>
@@ -177,9 +178,11 @@ export const AudioApp: React.FC<MockProps> = ({ width, height, f, compact }) => 
           <span style={{ fontWeight: strong ? 700 : 400, fontVariantNumeric: "tabular-nums", background: seekFlash > 0.02 && strong ? `rgba(255,255,255,${seekFlash * 0.25})` : "transparent", padding: "0 6px", borderRadius: 4 }}>{v}</span>
         </div>
       ))}
-      <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${ui.line}`, fontFamily: theme.fonts.mono, fontSize: 12.5, lineHeight: 1.5, letterSpacing: "0.04em", color: ui.faint }}>
-        frames consumed by the output device ÷ sample rate. not a timer.
-      </div>
+      {compact && (
+        <div style={{ marginTop: 10, paddingTop: 10, borderTop: `1px solid ${ui.line}`, fontFamily: theme.fonts.mono, fontSize: 12.5, lineHeight: 1.5, letterSpacing: "0.04em", color: ui.faint }}>
+          frames consumed by the output device ÷ sample rate. not a timer.
+        </div>
+      )}
     </Panel>
   );
 
@@ -206,13 +209,18 @@ export const AudioApp: React.FC<MockProps> = ({ width, height, f, compact }) => 
       {waveform}
       {transport}
       {chips}
+      {!compact && (
+        <div style={{ marginTop: 18, fontFamily: theme.fonts.mono, fontSize: 14, letterSpacing: "0.06em", color: ui.dim }}>
+          currentTime = frames consumed by the output device ÷ sample rate. not a timer.
+        </div>
+      )}
     </div>
   );
 
   return (
     <WindowFrame width={width} height={height} title="Soundcheck">
       <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: compact ? "column" : "row", background: ui.bg }}>
-        {!compact && (
+        {showLibrary && (
           <div style={{ width: 300, flex: "none", borderRight: `1px solid ${ui.line}`, padding: "28px 20px" }}>
             <Label style={{ marginBottom: 12 }}>Library</Label>
             {TRACKS.map((tr, i) => (

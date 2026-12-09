@@ -43,11 +43,11 @@ export const FontApp: React.FC<MockProps> = ({ width, height, f, compact }) => {
   const specimen = (
     <div style={{ position: "relative", borderRadius: 16, background: ui.panel, border: `1px solid ${ui.line2}`, padding: compact ? "30px 36px" : "34px 48px", flex: compact ? "none" : 1, minHeight: 0, overflow: "hidden", alignSelf: compact ? undefined : "stretch" }}>
       <Label>h1 · {ok ? "Display" : "fallback"}</Label>
-      <div style={{ position: "relative", marginTop: 16, height: compact ? 330 : 270 }}>
-        <div style={{ position: "absolute", inset: 0, opacity: 1 - loaded, fontFamily: "Courier New, monospace", fontSize: compact ? 78 : 96, lineHeight: 1.05, color: ui.faint }}>
+      <div style={{ position: "relative", marginTop: 16, height: compact ? 330 : 200 }}>
+        <div style={{ position: "absolute", inset: 0, opacity: 1 - loaded, fontFamily: "Courier New, monospace", fontSize: compact ? 78 : 72, lineHeight: 1.05, color: ui.faint }}>
           Sphinx of black quartz
         </div>
-        <div style={{ position: "absolute", inset: 0, opacity: loaded, transform: `translateY(${(1 - loaded) * 14}px)`, filter: `blur(${(1 - loaded) * 6}px)`, fontFamily: theme.fonts.display, fontWeight: 900, fontStyle: "italic", fontSize: compact ? 84 : 104, lineHeight: 1.02, letterSpacing: "-0.04em", color: "#fff" }}>
+        <div style={{ position: "absolute", inset: 0, opacity: loaded, transform: `translateY(${(1 - loaded) * 14}px)`, filter: `blur(${(1 - loaded) * 6}px)`, fontFamily: theme.fonts.display, fontWeight: 900, fontStyle: "italic", fontSize: compact ? 84 : 84, lineHeight: 1.02, letterSpacing: "-0.04em", color: "#fff" }}>
           Sphinx of black quartz
         </div>
       </div>
