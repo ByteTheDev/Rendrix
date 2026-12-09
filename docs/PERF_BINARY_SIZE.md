@@ -48,6 +48,25 @@ Recommendation: measure the size delta in isolation first. If it is compelling, 
 behind a dedicated `release-lto`/`release-size` profile used only for shipping, and run
 the full e2e/WPT suite plus a panic-path smoke test before adopting it broadly.
 
+## Size budget in CI
+
+Measurements in prose rot. [`size-budgets.json`](../size-budgets.json) records one byte budget per
+packaging target, and `scripts/check-binary-size.mjs` enforces it:
+
+```sh
+node scripts/check-binary-size.mjs win32-x64 engine/target/release/rendrix-runtime.exe
+node scripts/check-binary-size.mjs linux-armv7 path/to/rendrix-runtime --record   # prints an entry to paste
+```
+
+CI checks `win32-x64` on every run (the release build in the `runtime` job) and the Android and iOS
+artifacts in their own legs, and the job page gets a size table. A target with no entry is reported
+with the number to record and passes, so adding a packaging target is a one-line follow-up instead of
+a red build. Over budget fails with the delta, in bytes and MiB, and with the sound advice: shrink the
+binary, or raise the budget in a PR whose description says what grew and why.
+
+Budgets are set from a real measurement plus 2% headroom (`--record` computes it). They are ceilings
+against surprise, not targets to fill.
+
 ## Options considered but not applied
 
 - **`opt-level = "s"` / `"z"`.** Optimizing for size instead of speed could reduce the

@@ -4,52 +4,105 @@ on:
     branches: [main, dev]
   pull_request:
 
+# A force-push or a fast follow-up commit cancels the run it superseded instead of queueing
+# behind it. Every leg here is idempotent, so nothing is lost.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Incremental artifacts cost time on a fresh runner and poison a shared compile cache.
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+  # sccache is installed by mozilla-actions/sccache-action below; the wrapper env var is what
+  # makes cargo use it. It caches per-crate compilation, so the eleven legs that build the same
+  # crate graph (three OS, two shards, three cross targets, two mobile) share one another's work.
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: 'true'
+
 jobs:
   engine:
-    name: engine tests (${{ matrix.os }})
+    name: engine tests (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
+        # Two shards per OS. `gpu` is the wgpu-heavy pair, `dom` everything else; both are the
+        # same set of packages the single-leg run used to cover with --workspace minus these two.
+        shard: [gpu, dom]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          key: ${{ matrix.os }}-${{ matrix.shard }}
+      - name: Linux system libraries (windowing, clipboard, software Vulkan)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libxcb1-dev mesa-vulkan-drivers libudev-dev libasound2-dev
+      # The GPU-heavy gfx and core suites create a fresh wgpu instance/device per test. On Linux's
+      # headless software drivers (lavapipe/X11) concurrent device creation intermittently
+      # segfaults the test binary, so that shard runs serially there. It is a separate process
+      # from the rest of the workspace, which stays parallel.
+      - name: Rust tests (${{ matrix.shard }})
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ "${{ matrix.shard }}" = "gpu" ]; then
+            pkgs="-p rendrix-core -p rendrix-gfx"
+            serial=""
+            if [ "${{ runner.os }}" = "Linux" ]; then serial="-- --test-threads=1"; fi
+          else
+            pkgs="-p rendrix-css -p rendrix-dom -p rendrix-layout -p rendrix-js -p rendrix-media -p rendrix-runtime -p rendrix-web"
+            serial=""
+          fi
+          cargo test --manifest-path engine/Cargo.toml $pkgs $serial
+
+  runtime:
+    name: windows runtime (release build, CLI tests, size budget)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Linux system libraries (windowing, clipboard, software Vulkan)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libxcb1-dev mesa-vulkan-drivers libudev-dev libasound2-dev
-      # The GPU-heavy gfx and core suites create a fresh wgpu instance/device per test. On Linux's
-      # headless software drivers (lavapipe/X11) concurrent device creation intermittently
-      # segfaults the test binary, so run those packages' tests serially. They are separate
-      # processes from the rest of the workspace, which stays parallel.
-      - name: Rust tests (GPU tests skip themselves when no adapter exists)
-        run: |
-          cargo test --workspace --exclude rendrix-gfx --exclude rendrix-core --manifest-path engine/Cargo.toml
-          cargo test -p rendrix-gfx -p rendrix-core --manifest-path engine/Cargo.toml -- --test-threads=1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          key: windows-latest-release
       - name: Build the release runtime
         run: cargo build --release -p rendrix-runtime --manifest-path engine/Cargo.toml
+      # The shipped binary is the product; a silent +500 KB is the failure mode this catches.
+      - name: Binary size budget
+        shell: bash
+        run: node scripts/check-binary-size.mjs win32-x64 engine/target/release/rendrix-runtime.exe --summary
       - name: CLI tests (uses the runtime built above)
         shell: bash
         run: |
           npm install --no-audit --no-fund
-          export RENDRIX_RUNTIME="$PWD/engine/target/release/rendrix-runtime"
-          [ -f "$RENDRIX_RUNTIME.exe" ] && export RENDRIX_RUNTIME="$RENDRIX_RUNTIME.exe"
+          export RENDRIX_RUNTIME="$PWD/engine/target/release/rendrix-runtime.exe"
           node --test packages/cli/test/*.test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rendrix-runtime-win32-x64
+          path: engine/target/release/rendrix-runtime.exe
+          if-no-files-found: error
 
   windows-cross-compile:
     name: engine cross-compile check (windows ${{ matrix.arch }})
     runs-on: windows-latest
     strategy:
       fail-fast: false
+      # x86_64-pc-windows-msvc is the host default and is compiled, linked and tested by the
+      # `engine` and `runtime` jobs above, so it is not repeated here.
       matrix:
         include:
           - arch: x86
             target: i686-pc-windows-msvc
-          - arch: x64
-            target: x86_64-pc-windows-msvc
           - arch: arm64
             target: aarch64-pc-windows-msvc
     steps:
@@ -68,6 +121,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          key: windows-${{ matrix.target }}
       - name: Check rendrix-runtime compiles for windows ${{ matrix.arch }} (${{ matrix.target }})
         run: cargo check --target ${{ matrix.target }} -p rendrix-runtime --manifest-path engine/Cargo.toml
 
@@ -99,6 +157,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          key: linux-${{ matrix.target }}
       - name: Point cargo and cc at the ${{ matrix.cross }} toolchain
         run: |
           triple="$(echo '${{ matrix.target }}' | tr 'a-z-' 'A-Z_')"
@@ -120,6 +183,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          key: android
       - name: Build the Android runtimes
         run: |
           npm install --no-audit --no-fund
@@ -131,6 +199,8 @@ jobs:
           for t in android-arm64 android-x64; do
             node packages/cli/bin/rendrix.mjs package examples/app-counter --target "$t" --out "$PWD/mobile-out/counter-$t.apk"
           done
+      - name: Binary size budget
+        run: node scripts/check-binary-size.mjs android-arm64 engine/target/aarch64-linux-android/release/librendrix_runtime.so --summary
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -159,6 +229,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          key: ios
       - name: Build the iOS runtimes
         run: |
           npm install --no-audit --no-fund
@@ -169,6 +244,8 @@ jobs:
           for t in ios-arm64 ios-sim-arm64; do
             node packages/cli/bin/rendrix.mjs package examples/app-counter --target "$t" --out "$PWD/mobile-out/$t/counter.app"
           done
+      - name: Binary size budget
+        run: node scripts/check-binary-size.mjs ios-arm64 engine/target/aarch64-apple-ios/release/rendrix-runtime --summary
       - name: Launch on a simulator
         run: bash scripts/ci-ios-smoke.sh mobile-out/ios-sim-arm64/counter.app mobile-out/simulator
       - uses: actions/upload-artifact@v4

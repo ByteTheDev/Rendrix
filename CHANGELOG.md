@@ -33,6 +33,16 @@
   other version token, runs the CLI suite and `npm publish --provenance --access public`. A manual
   dispatch does the same checks plus a `--dry-run` publish. Publishing needs the `NPM_TOKEN`
   repository secret; see `docs/RELEASING.md`.
+- **CI caches compilation and shards the long legs:** `sccache` (GitHub Actions cache backend) plus
+  `Swatinem/rust-cache` for the cargo registry and target directory on every cargo leg, so the legs
+  that build the same crate graph share one another’s work instead of each starting cold. The engine
+  suite is split into two shards per OS (the wgpu pair and everything else), the Windows release build,
+  the CLI suite and the size check moved into their own job instead of running on all three desktop
+  legs, and the `x86_64-pc-windows-msvc` cross-compile leg is gone because it duplicated the Windows
+  engine leg. Superseded pull-request runs cancel instead of queueing behind the previous push.
+- **Binary size budget:** `size-budgets.json` records a byte budget per packaging target and
+  `scripts/check-binary-size.mjs` enforces it in CI, failing with the overage and naming the budget to
+  raise. An unbudgeted target is reported with the number to record rather than failing the build.
 
 ### Fixed
 - **React adapter integration test (R5.1).** `packages/react-adapter`'s headless matrix now runs green,

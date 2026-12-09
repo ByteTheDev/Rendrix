@@ -1,0 +1,9 @@
+{
+  "$comment": [
+    "Byte budgets for the shipped rendrix-runtime, per packaging target. CI checks",
+    "'win32-x64' on every run (scripts/check-binary-size.mjs) and the release workflow checks",
+    "each target it builds; a target with no entry here is reported and passes, with the number",
+    "to paste in. Raise a budget only in a PR that says what grew and why."
+  ],
+  "budgets": {}
+}
