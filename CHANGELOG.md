@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Fixed
+- **`<video>` plays real-world files.** Three things a synthetic clip never exercises now work, each
+  proven against a real ffmpeg-encoded file and covered by a committed regression fixture
+  (`engine/crates/rendrix-media/tests/assets/`, <50 KB total): B-frames (presentation order comes from
+  the `ctts` composition offsets, so pictures are handed out at their real times and `duration` is the
+  last presentation time rather than the last sample in the file), rotation metadata (the `tkhd` matrix
+  turns phone-style portrait clips upright, and `videoWidth`/`videoHeight` report the displayed size),
+  and non-square pixels (a `pasp`-style ratio is recovered from `tkhd`'s stated presentation size and
+  the picture is resampled to square pixels, so a 2:1 clip displays twice as wide instead of squashed).
+  A seek into a B-frame stream returns the same pixels sequential playback would have shown.
+- **The audio format matrix is tested, not just claimed — and it found three bugs.** MP3,
+  AAC-in-MP4, FLAC and Ogg Vorbis each have a committed half-second fixture (silence, a tone burst,
+  silence) and tests for decode, stated duration, channel layout, a seek that lands in the burst and
+  one that lands in the silence, and an orderly end of stream. `tests/assets/README.md` holds the
+  ffmpeg command that regenerates every fixture. The fixes:
+  - MP4 duration comes from the edit list (`elst`) — the presentation length and the encoder's
+    priming — instead of the sample-table sum, so a 0.5 s AAC track reports 0.5 s rather than
+    0.557 s, and the priming samples are trimmed from playback.
+  - A decoded packet's channel layout now overrides the container/codec-parameter guess (symphonia
+    reports stereo for mono AAC), and the first packet is decoded during load so the element
+    reports the real `channels` before it creates its audio sink. Mono AAC-in-MP4 used to be
+    interpreted as stereo, halving its duration and corrupting the framing.
+  - Seeking at or past the end is an orderly end of stream (the element reaches `ended`) instead of
+    a `DecodeError`, on every container.
+
 ### Added
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and

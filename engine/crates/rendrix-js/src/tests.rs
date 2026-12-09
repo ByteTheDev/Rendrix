@@ -2228,7 +2228,8 @@ fn a_real_h264_file_reports_its_size_and_paints_its_frames() {
     assert_eq!(s(&mut r, "log.join(',')").contains("error"), false, "the clip must decode: {}", s(&mut r, "vid.error.message"));
     assert_eq!(s(&mut r, "vid.videoWidth"), "64", "intrinsic width comes from the decoded track");
     assert_eq!(s(&mut r, "vid.videoHeight"), "48");
-    assert!((num_of(&mut r, "vid.duration") - 0.2).abs() < 1e-6, "duration {}", s(&mut r, "vid.duration"));
+    // Three 10 fps pictures occupy 0..0.3 s; the duration covers the last picture's display time.
+    assert!((num_of(&mut r, "vid.duration") - 0.3).abs() < 1e-6, "duration {}", s(&mut r, "vid.duration"));
 
     let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
     run(&mut r, "vid.play();");
@@ -2239,6 +2240,36 @@ fn a_real_h264_file_reports_its_size_and_paints_its_frames() {
     let centre = ((48 / 2) * 64 + 64 / 2) * 4;
     let pixel = &last.rgba[centre..centre + 3];
     assert!(pixel[0] > pixel[1] + 40 && pixel[0] > pixel[2] + 40, "the first picture is the red frame, got {pixel:?}");
+}
+
+/// Real ffmpeg-encoded files (B-frames, rotation metadata, non-square pixels) through the
+/// element: the properties a page reads come from the container, and the picture painted is the
+/// displayed (rotated, square-pixel) one.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn real_bframe_and_rotated_clips_report_display_geometry_in_the_element() {
+    for (clip, width, height, duration) in [
+        (include_bytes!("../../rendrix-media/tests/assets/video/ramp_bframes.mp4").as_slice(), "128", "96", 1.2),
+        (include_bytes!("../../rendrix-media/tests/assets/video/rotated.mp4").as_slice(), "96", "128", 0.6),
+        (include_bytes!("../../rendrix-media/tests/assets/video/anamorphic.mp4").as_slice(), "256", "96", 0.6),
+    ] {
+        let b64 = crate::host::base64_encode(clip);
+        let html = format!("<video id=\"v\" src=\"data:video/mp4;base64,{b64}\"></video>");
+        let mut r = rt_with(&html, MapAssets::default());
+        r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+        run(&mut r, "globalThis.vid = document.getElementById('v'); vid.load();");
+        r.tick();
+        assert_eq!(s(&mut r, "vid.videoWidth"), width, "videoWidth for a {width}x{height} display");
+        assert_eq!(s(&mut r, "vid.videoHeight"), height);
+        let got = num_of(&mut r, "vid.duration");
+        assert!((got - duration).abs() < 0.03, "duration was {got}, want {duration}");
+        assert_eq!(s(&mut r, "vid.error === null"), "true", "no error event");
+
+        let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+        run(&mut r, "vid.play();");
+        let size = wait_for_video_frame(&mut r, node, 5000).expect("a decoded picture reached the engine");
+        assert_eq!(size, (width.parse::<u32>().unwrap(), height.parse::<u32>().unwrap()), "the painted frame is the displayed size");
+    }
 }
 
 #[test]

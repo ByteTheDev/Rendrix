@@ -38,6 +38,78 @@ pub struct VideoFrame {
     pub pts: f64,
 }
 
+/// How a container says its picture should be turned for display.
+///
+/// The names describe the picture's orientation, matching the MP4 track matrix: a phone clip
+/// shot in portrait is usually stored landscape with a 90° turn that makes the picture upright.
+/// [`to_display`] applies it, so a [`VideoFrame`] handed to the paint path is already upright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    /// No transformation.
+    None,
+    /// The picture is turned 90° anticlockwise for display: a stored top-left pixel lands at
+    /// the bottom-left of the displayed picture.
+    Ccw90,
+    /// Upside down.
+    Deg180,
+    /// The picture is turned 90° clockwise for display: a stored top-left pixel lands at the
+    /// top-right of the displayed picture.
+    Cw90,
+}
+
+/// Resample a decoded RGBA picture into its display geometry: square pixels (`dst_w`/`dst_h`
+/// already account for a non-square sample aspect ratio) and the container's rotation.
+///
+/// Bilinear horizontally and vertically; the source is clamped at the edges. With `dst_w`/`dst_h`
+/// equal to the coded size and [`Rotation::None`] this is a straight copy, so the ordinary path
+/// pays nothing.
+pub fn to_display(rgba: &[u8], width: u32, height: u32, dst_w: u32, dst_h: u32, rotation: Rotation) -> Vec<u8> {
+    let (sw, sh) = (width as usize, height as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    if sw == dw && sh == dh && rotation == Rotation::None {
+        return rgba.to_vec();
+    }
+    // Dimensions before the rotation is applied (the SAR-corrected picture).
+    let (pw, ph) = match rotation {
+        Rotation::None | Rotation::Deg180 => (dw, dh),
+        Rotation::Ccw90 | Rotation::Cw90 => (dh, dw),
+    };
+    let mut out = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        for dx in 0..dw {
+            // Undo the rotation: (px, py) is the pixel in the unrotated picture.
+            let (px, py) = match rotation {
+                Rotation::None => (dx, dy),
+                Rotation::Ccw90 => (pw - 1 - dy, dx),
+                Rotation::Deg180 => (pw - 1 - dx, ph - 1 - dy),
+                Rotation::Cw90 => (dy, ph - 1 - dx),
+            };
+            let o = (dy * dw + dx) * 4;
+            if sw == pw && sh == ph {
+                let i = (py * sw + px) * 4;
+                out[o..o + 4].copy_from_slice(&rgba[i..i + 4]);
+                continue;
+            }
+            // Bilinear sample at the pixel centre.
+            let sx = ((px as f32 + 0.5) * sw as f32 / pw as f32 - 0.5).max(0.0);
+            let sy = ((py as f32 + 0.5) * sh as f32 / ph as f32 - 0.5).max(0.0);
+            let (x0, y0) = (sx.floor() as usize, sy.floor() as usize);
+            let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            for c in 0..4 {
+                let p00 = rgba[(y0 * sw + x0) * 4 + c] as f32;
+                let p10 = rgba[(y0 * sw + x1) * 4 + c] as f32;
+                let p01 = rgba[(y1 * sw + x0) * 4 + c] as f32;
+                let p11 = rgba[(y1 * sw + x1) * 4 + c] as f32;
+                let top = p00 + (p10 - p00) * fx;
+                let bottom = p01 + (p11 - p01) * fx;
+                out[o + c] = (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// A sequential video decoder: frames come out in presentation order, one call each.
 pub trait VideoDecoder: Send {
     fn info(&self) -> VideoInfo;
