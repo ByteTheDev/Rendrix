@@ -17,8 +17,8 @@ revision you are building for the current count.
 The last exact full-workspace count is from 2026-11-24: **410 passed / 0 failed / 2 ignored** (the two
 ignored session-level variants are superseded by engine/renderer-level tests); CLI 44/44, Solid adapter
 2/2. A later full-workspace run during 0.5.4 development was green but recorded only approximately (~450
-across the crates), and 0.5.2–0.5.4 were otherwise verified per crate. The React adapter has 2 passing
-tests and 1 failing real-runtime test. CSS at-rules, compositing, DOM APIs, canvas, forms, text, media
+across the crates), and 0.5.2–0.5.4 were otherwise verified per crate. The React adapter's 3 tests,
+including its 16-step real-runtime matrix, pass. CSS at-rules, compositing, DOM APIs, canvas, forms, text, media
 and the web target are **committed and released** in 0.5.0 through 0.5.4.
 
 Landed task IDs: R0.2, R1.1–R1.4, R2.1, R2.3, R3.1, R3.2, R3.5, R4.1–R4.3,
@@ -38,7 +38,7 @@ concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the perf
 5. Scale measurement: 50k+ nodes and a second machine/GPU.
 6. Compatibility gaps with high web value: `writing-mode`, spatially-varying masks, automatic table
    column sizing.
-7. Ecosystem: make the experimental React adapter's integration test green, and build an overlay inspector on top of the existing `--inspect` snapshot.
+7. Ecosystem: build an overlay inspector on top of the existing `--inspect` snapshot (the React adapter's integration test is green as of 0.5.5 development).
 
 ## Phase 0 — Stabilize and measure
 
@@ -154,11 +154,12 @@ last-good tree. `--no-hot` restores restart behaviour.
 
 ## Phase 5 — Developer ecosystem
 
-### R5.1 Framework adapters — Solid done; React present but not green; Vue not started
+### R5.1 Framework adapters — Solid and React done; Vue not started
 `packages/solid-adapter` runs upstream `solid-js` on the Rendrix DOM (mount/update/cleanup/events/`Show`/`For`,
-14-step headless matrix). `packages/react-adapter` is an experimental `react-reconciler` host config: 2 of its
-3 tests pass, but the real-runtime integration test fails (`cannot read property 'textContent' of null` in the
-headless expect step). A Vue adapter has not been started.
+14-step headless matrix). `packages/react-adapter` is an experimental `react-reconciler` host config whose
+3 tests pass, including a 16-step headless matrix (mount, events, update, Suspense fallback → resolve,
+conditional unmount + cleanup, keyed list update, root unmount). CI does not run the adapter packages'
+tests, so both matrices are recorded local runs. A Vue adapter has not been started.
 
 ### R5.2 Devtools / inspector — snapshot done, overlay open
 `rendrix-runtime --inspect out.json` dumps DOM, computed styles, layout rects, engine stats and console tail
@@ -187,7 +188,7 @@ sequence (the handoff to the video pipeline).
 | 3 | Browser verification of the WebGL2 fallback and web-target API gaps | Browser target viability |
 | 4 | 50k-node and second-machine benchmarks | Scaling knowledge |
 | 5 | CSS/API gap list (R3.3/R3.4) | Web compatibility |
-| 6 | Fix the experimental React adapter's integration test + overlay inspector | Ecosystem |
+| 6 | Overlay inspector (the React adapter's integration test is green) | Ecosystem |
 
 ## What Rendrix is NOT close to today
 

@@ -24,6 +24,16 @@
   ones. The decoder itself is the separate H.264 entry above.
 - Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
 
+### Fixed
+- **React adapter integration test (R5.1).** `packages/react-adapter`'s headless matrix now runs green,
+  all 16 steps. The failure was in the test, not the adapter: its first step asserted the `Suspense`
+  fallback, but the fixture's `lazy()` resolved from a microtask and the runtime settles pending
+  microtasks and timers in the frame a headless step runs, so the fallback was always replaced before
+  step 1 read the tree (`#sf` was `null`, which is where the `textContent` error came from). The
+  fixture now holds the module behind an explicit `resolveLazy()` that the script calls, so the
+  fallback is observable and the resolve path runs in order. The README and ROADMAP claims that the
+  adapter's real-runtime test fails are gone.
+
 ## 0.5.4 — Audio playback, web fonts, float text wrap and validation bubbles
 
 ### Added
