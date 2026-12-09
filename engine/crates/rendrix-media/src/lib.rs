@@ -13,11 +13,13 @@
 pub mod decode;
 pub mod player;
 pub mod sink;
+pub mod video;
 pub mod wav;
 
 pub use decode::{AudioDecoder, AudioInfo, DecodeError};
 pub use player::{PlaybackError, Player};
 pub use sink::{AudioSink, MemorySink, SinkError};
+pub use video::{VideoDecoder, VideoFrame, VideoInfo};
 
 #[cfg(feature = "device")]
 pub use sink::open_device;

@@ -16,6 +16,13 @@ pub fn canvas_image_id(node: u32) -> ImageId {
     0x8000_0000 | (node & 0x7FFF_FFFF)
 }
 
+/// The GPU texture a `<video>` element shows, keyed by node so each new frame overwrites the
+/// previous picture instead of allocating a texture per frame (and so it never collides with
+/// decoded-image ids, which count up from 1).
+pub fn video_image_id(node: u32) -> ImageId {
+    0xC000_0000 | (node & 0x7FFF_FFFF)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fill {
     None,

@@ -5,6 +5,7 @@ pub mod desktop;
 pub mod engine_trait;
 pub mod host;
 pub mod media;
+pub mod video_pipeline;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod quickjs;
 pub mod runtime;

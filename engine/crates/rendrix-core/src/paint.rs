@@ -9,6 +9,38 @@ use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, ImageItem, Item, L
 use rendrix_layout::{BoxLayout, InlineContent, InlineRun, LayoutKind, LayoutNode, LayoutResult};
 use std::sync::Arc;
 
+/// Place a replaced element's picture inside its content box, honouring `object-fit`.
+/// `<img>` and `<video>` both paint through this, so they cannot drift apart.
+fn replaced_quad(image: u32, iw: f32, ih: f32, content: [f32; 4], radii: [f32; 4], style: &ComputedStyle) -> Option<Item> {
+    let [content_x, content_y, dw, dh] = content;
+    if iw <= 0.0 || ih <= 0.0 || dw <= 0.0 || dh <= 0.0 {
+        return None;
+    }
+    let (mut r, mut uv) = ([content_x, content_y, dw, dh], [0.0, 0.0, 1.0, 1.0]);
+    match style.object_fit {
+        ObjectFit::Fill => {}
+        ObjectFit::Contain | ObjectFit::ScaleDown => {
+            let mut k = (dw / iw).min(dh / ih);
+            if style.object_fit == ObjectFit::ScaleDown {
+                k = k.min(1.0);
+            }
+            let (w, h) = (iw * k, ih * k);
+            r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
+        }
+        ObjectFit::None => {
+            let (w, h) = (iw.min(dw), ih.min(dh));
+            r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
+            uv = [(iw - w) / 2.0 / iw, (ih - h) / 2.0 / ih, w / iw, h / ih];
+        }
+        ObjectFit::Cover => {
+            let k = (dw / iw).max(dh / ih);
+            let (vw, vh) = (dw / k, dh / k);
+            uv = [(iw - vw) / 2.0 / iw, (ih - vh) / 2.0 / ih, vw / iw, vh / ih];
+        }
+    }
+    Some(Item::Image(ImageItem { image, rect: r, radii, uv }))
+}
+
 #[derive(Debug, Clone)]
 pub struct HitEntry {
     pub node: NodeId,
@@ -676,33 +708,20 @@ impl<'a> Painter<'a> {
                 let tag = node.id as NodeId;
                 if engine.doc.tag(tag) == Some("img") {
                     if let Some(img) = engine.doc.get_attr(tag, "src").and_then(|s| engine.image_entry(s)) {
-                        let (iw, ih) = (img.width as f32, img.height as f32);
-                        let (dw, dh) = (content_w, content_h);
-                        if iw > 0.0 && ih > 0.0 && dw > 0.0 && dh > 0.0 {
-                            let (mut r, mut uv) = ([content_x, content_y, dw, dh], [0.0, 0.0, 1.0, 1.0]);
-                            match style.object_fit {
-                                ObjectFit::Fill => {}
-                                ObjectFit::Contain | ObjectFit::ScaleDown => {
-                                    let mut k = (dw / iw).min(dh / ih);
-                                    if style.object_fit == ObjectFit::ScaleDown {
-                                        k = k.min(1.0);
-                                    }
-                                    let (w, h) = (iw * k, ih * k);
-                                    r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
-                                }
-                                ObjectFit::None => {
-                                    let (w, h) = (iw.min(dw), ih.min(dh));
-                                    r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
-                                    uv = [(iw - w) / 2.0 / iw, (ih - h) / 2.0 / ih, w / iw, h / ih];
-                                }
-                                ObjectFit::Cover => {
-                                    let k = (dw / iw).max(dh / ih);
-                                    let (vw, vh) = (dw / k, dh / k);
-                                    uv = [(iw - vw) / 2.0 / iw, (ih - vh) / 2.0 / ih, vw / iw, vh / ih];
-                                }
-                            }
-                            let radii = resolve_radii(style, b.width, b.height);
-                            self.list.push(Item::Image(ImageItem { image: img.id, rect: r, radii, uv }));
+                        let radii = resolve_radii(style, b.width, b.height);
+                        if let Some(item) = replaced_quad(img.id, img.width as f32, img.height as f32, [content_x, content_y, content_w, content_h], radii, style) {
+                            self.list.push(item);
+                        }
+                    }
+                }
+                // A playing <video>: its current picture is a GPU texture keyed by the node, so it
+                // paints exactly like <img> — intrinsic size from the frame (which layout already
+                // used) and the same `object-fit` geometry.
+                if engine.doc.tag(tag) == Some("video") {
+                    if let Some((vw, vh)) = engine.video_size(tag) {
+                        let radii = resolve_radii(style, b.width, b.height);
+                        if let Some(item) = replaced_quad(rendrix_gfx::video_image_id(tag), vw as f32, vh as f32, [content_x, content_y, content_w, content_h], radii, style) {
+                            self.list.push(item);
                         }
                     }
                 }

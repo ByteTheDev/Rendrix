@@ -413,6 +413,9 @@ impl App {
                 for img in engine.take_image_uploads() {
                     state.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
                 }
+                for frame in engine.take_video_uploads() {
+                    state.renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
+                }
                 // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
                 for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
                     if up.rgba.is_empty() { state.renderer.remove_canvas(up.node); continue; }
