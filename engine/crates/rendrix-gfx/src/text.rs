@@ -1407,6 +1407,13 @@ impl TextMeasurer for TextSystem {
             return (0.0, 0.0);
         }
         let p = self.paragraph(content, max_width);
+        // Vertical writing modes lay the inline axis down the page: `max_width` limits the
+        // column's inline extent (its physical height) and the paragraph's stacked lines run
+        // across the block axis (physical width). Measurement therefore reports physical
+        // width = block extent, height = inline extent.
+        if content.container.writing_mode.is_vertical() {
+            return (p.height.ceil(), p.width.ceil());
+        }
         // A wrapped paragraph is as wide as its widest line; ceil avoids sub-pixel re-wrapping at the final size.
         (p.width.ceil(), p.height.ceil())
     }
@@ -1484,6 +1491,25 @@ mod tests {
         assert!(h >= h_one * 2.5, "wrapped to several lines: {h} vs {h_one}");
         let (_, h_big) = t.measure(&content("hello world this wraps over several lines", 32.0), None);
         assert!(h_big > h_one * 1.6, "bigger font is taller");
+    }
+
+    #[test]
+    fn vertical_writing_mode_measures_in_physical_axes() {
+        let mut t = TextSystem::new();
+        let text = "vertical columns of text";
+        let mut s = ComputedStyle::default();
+        s.font_size = 16.0;
+        s.writing_mode = rendrix_css::WritingMode::VerticalRl;
+        let s = Arc::new(s);
+        let runs = vec![InlineRun { text: text.into(), style: s.clone(), node: 1, is_break: false }];
+        // Same glyphs, axes swapped: the size parameter bounds the reported *height* (the
+        // inline extent, i.e. one column's length), and the stacked lines become the width.
+        let (w, h) = t.measure(&InlineContent::new(runs.clone(), s.clone()), Some(60.0));
+        assert!(h <= 61.0, "the column limit bounds the reported height: {w}x{h}");
+        assert!(w > 30.0, "sixty-pixel columns of 16px text need more than one: {w}x{h}");
+        // Unconstrained, the same content is one long column: tall and one line wide.
+        let (w1, h1) = t.measure(&InlineContent::new(runs, s), None);
+        assert!(h1 > h && w1 < w, "no limit means a single long column: {w1}x{h1}");
     }
 
     #[test]

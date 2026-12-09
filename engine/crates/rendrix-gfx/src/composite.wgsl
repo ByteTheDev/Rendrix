@@ -26,6 +26,8 @@ struct LayerU {
     params: vec4<f32>,         // opacity, content sigma, backdrop sigma, corner radius
     fx: vec4<f32>,         // grayscale, brightness, has-backdrop, polygon point count
     fx2: vec4<f32>,            // xy = backdrop grayscale / brightness from backdrop-filter
+    mask: vec4<f32>,           // mask box in layer-local device px (xy = origin, zw = size); zw <= 0 = no mask
+    mask_uv: vec4<f32>,        // xy = mask texture origin, zw = extent (atlas slots land inside)
 };
 
 // `viewport.w` selects the compositing mode in fs_main:
@@ -44,6 +46,7 @@ const MODE_REPLACE_PLAIN: f32 = 2.0;
 @group(1) @binding(1) var backdrop_tex: texture_2d<f32>;
 @group(1) @binding(2) var raw_backdrop_tex: texture_2d<f32>;
 @group(1) @binding(3) var samp: sampler;
+@group(1) @binding(4) var mask_tex: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -168,7 +171,7 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
         out = out + backdrop * (1.0 - out.a);
         if (mode > 0.5) {
             let raw = textureSampleLevel(raw_backdrop_tex, samp, screen_uv, 0.0);
-            let resolved = out * u.params.x;
+            let resolved = out * u.params.x * mask_alpha(v);
             let cov = coverage(v);
             if (mode > 1.5) {
                 return resolved;
@@ -179,7 +182,22 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
 
     // Rounded corners: symmetric SDF in device space.
     let cov = coverage(v);
-    return out * u.params.x * cov;
+    return out * u.params.x * cov * mask_alpha(v);
+}
+
+// Alpha mask (`mask-image`): the mask box is in layer-local device px, so the sample UV is
+// the fragment's offset from that box. Outside the box alpha is 0; inside it the mask's
+// alpha multiplies the premultiplied layer colour (the caller uploads a white 1x1 when no
+// mask is set, and `u.mask.zw <= 0` skips the sample entirely).
+fn mask_alpha(v: VOut) -> f32 {
+    if (u.mask.z <= 0.0 || u.mask.w <= 0.0) {
+        return 1.0;
+    }
+    let local = (v.pos.xy - u.rect.xy - u.mask.xy) / u.mask.zw;
+    if (local.x < 0.0 || local.y < 0.0 || local.x > 1.0 || local.y > 1.0) {
+        return 0.0;
+    }
+    return textureSampleLevel(mask_tex, samp, u.mask_uv.xy + local * u.mask_uv.zw, 0.0).a;
 }
 
 fn coverage(v: VOut) -> f32 {
