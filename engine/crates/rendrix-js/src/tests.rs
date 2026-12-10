@@ -2031,14 +2031,18 @@ fn audio_element_loads_plays_seeks_and_fires_events() {
     r.tick();
     assert!(s(&mut r, "log.join(',')").ends_with("seeking,seeked,timeupdate"), "log {}", s(&mut r, "log.join(',')"));
 
-    // Playing past the end pauses and reports ended once.
+    // Playing past the end reports ended once and leaves `paused` false, as the web platform
+    // does: only `ended` turns true, and `pause()` is what makes a finished element paused.
     for _ in 0..10 {
         r.host.borrow_mut().media_advance(50.0);
         r.tick();
     }
-    assert_eq!(s(&mut r, "a.paused"), "true");
+    assert_eq!(s(&mut r, "a.paused"), "false", "a finished element is still not paused");
     assert_eq!(s(&mut r, "a.ended"), "true");
     assert_eq!(s(&mut r, "log.filter(t => t === 'ended').length"), "1");
+    run(&mut r, "a.pause();");
+    assert_eq!(s(&mut r, "a.paused"), "true", "pause() pauses a finished element");
+    assert_eq!(s(&mut r, "a.ended"), "true", "pause() does not clear ended");
 }
 
 #[test]
@@ -2228,7 +2232,8 @@ fn a_real_h264_file_reports_its_size_and_paints_its_frames() {
     assert_eq!(s(&mut r, "log.join(',')").contains("error"), false, "the clip must decode: {}", s(&mut r, "vid.error.message"));
     assert_eq!(s(&mut r, "vid.videoWidth"), "64", "intrinsic width comes from the decoded track");
     assert_eq!(s(&mut r, "vid.videoHeight"), "48");
-    assert!((num_of(&mut r, "vid.duration") - 0.2).abs() < 1e-6, "duration {}", s(&mut r, "vid.duration"));
+    // Three 10 fps pictures occupy 0..0.3 s; the duration covers the last picture's display time.
+    assert!((num_of(&mut r, "vid.duration") - 0.3).abs() < 1e-6, "duration {}", s(&mut r, "vid.duration"));
 
     let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
     run(&mut r, "vid.play();");
@@ -2239,6 +2244,78 @@ fn a_real_h264_file_reports_its_size_and_paints_its_frames() {
     let centre = ((48 / 2) * 64 + 64 / 2) * 4;
     let pixel = &last.rgba[centre..centre + 3];
     assert!(pixel[0] > pixel[1] + 40 && pixel[0] > pixel[2] + 40, "the first picture is the red frame, got {pixel:?}");
+}
+
+/// Real ffmpeg-encoded files (B-frames, rotation metadata, non-square pixels) through the
+/// element: the properties a page reads come from the container, and the picture painted is the
+/// displayed (rotated, square-pixel) one.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn real_bframe_and_rotated_clips_report_display_geometry_in_the_element() {
+    for (clip, width, height, duration) in [
+        (include_bytes!("../../rendrix-media/tests/assets/video/ramp_bframes.mp4").as_slice(), "128", "96", 1.2),
+        (include_bytes!("../../rendrix-media/tests/assets/video/rotated.mp4").as_slice(), "96", "128", 0.6),
+        (include_bytes!("../../rendrix-media/tests/assets/video/anamorphic.mp4").as_slice(), "256", "96", 0.6),
+    ] {
+        let b64 = crate::host::base64_encode(clip);
+        let html = format!("<video id=\"v\" src=\"data:video/mp4;base64,{b64}\"></video>");
+        let mut r = rt_with(&html, MapAssets::default());
+        r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+        run(&mut r, "globalThis.vid = document.getElementById('v'); vid.load();");
+        r.tick();
+        assert_eq!(s(&mut r, "vid.videoWidth"), width, "videoWidth for a {width}x{height} display");
+        assert_eq!(s(&mut r, "vid.videoHeight"), height);
+        let got = num_of(&mut r, "vid.duration");
+        assert!((got - duration).abs() < 0.03, "duration was {got}, want {duration}");
+        assert_eq!(s(&mut r, "vid.error === null"), "true", "no error event");
+
+        let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+        run(&mut r, "vid.play();");
+        let size = wait_for_video_frame(&mut r, node, 5000).expect("a decoded picture reached the engine");
+        assert_eq!(size, (width.parse::<u32>().unwrap(), height.parse::<u32>().unwrap()), "the painted frame is the displayed size");
+    }
+}
+
+/// A real B-frame clip keeps painting while it plays, not just after a seek. `ctts` puts the
+/// first decoded picture at a later presentation time than 0, so a pipeline that only uploads
+/// when a picture is exactly due can sit on one frame for the whole clip.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_real_bframe_clip_keeps_painting_while_it_plays() {
+    let bytes = include_bytes!("../../rendrix-media/tests/assets/video/ramp_bframes.mp4");
+    let b64 = crate::host::base64_encode(bytes);
+    let html = format!("<video id=\"v\" src=\"data:video/mp4;base64,{b64}\" muted></video>");
+    let mut r = rt_with(&html, MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.vid = document.getElementById('v'); vid.load();");
+    r.tick();
+    run(&mut r, "vid.play();");
+    let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+    assert!(wait_for_video_frame(&mut r, node, 10_000).is_some(), "the clip decodes");
+    let first = r.engine.borrow_mut().take_video_uploads().last().map(|u| u.rgba[..4].to_vec());
+
+    // Play into the clip and watch what reaches the GPU. Bounded by the condition, not by a
+    // count of sleeps: the decode-ahead worker is a thread, and a loaded machine may schedule
+    // it late — the assertion must be about pictures, not about elapsed time.
+    let mut last = first.clone();
+    let mut distinct = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        r.host.borrow_mut().media_advance(40.0);
+        r.tick();
+        for upload in r.engine.borrow_mut().take_video_uploads() {
+            let px = upload.rgba[..4].to_vec();
+            if Some(&px) != last.as_ref() {
+                last = Some(px);
+                distinct += 1;
+            }
+        }
+        if distinct >= 3 && num_of(&mut r, "vid.currentTime") >= 0.4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(distinct >= 3, "the picture keeps advancing during playback: {distinct} new pictures, first {first:?}");
 }
 
 #[test]

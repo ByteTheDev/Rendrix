@@ -41,6 +41,8 @@ pub struct Player {
     base_played: u64,
     paused: bool,
     ended: bool,
+    /// Playback ran out: nothing is queued and the clock sits at the end until a seek.
+    stopped: bool,
     looping: bool,
     volume: f32,
     muted: bool,
@@ -62,6 +64,7 @@ impl Player {
             base_played: 0,
             paused: true,
             ended: false,
+            stopped: false,
             looping: false,
             volume: 1.0,
             muted: false,
@@ -87,7 +90,7 @@ impl Player {
 
     /// Media time of the sample the device is playing now.
     pub fn position(&self) -> f64 {
-        let raw = if self.paused {
+        let raw = if self.paused || self.stopped {
             self.base_time
         } else {
             let rate = self.sink.rate().max(1) as f64;
@@ -146,11 +149,12 @@ impl Player {
         if let Some(e) = self.error.clone() {
             return Err(PlaybackError::Unsupported(e));
         }
-        if !self.paused {
-            return Ok(());
-        }
+        // `play()` on a finished element restarts from the beginning, as the web platform does.
         if self.ended {
             self.seek(0.0)?;
+        }
+        if !self.paused {
+            return Ok(());
         }
         // Frames the device "played" while paused were silence, not our samples: resync the queue
         // baseline so the buffer filled next counts as queued.
@@ -169,6 +173,7 @@ impl Player {
         }
         let pos = self.position();
         self.paused = true;
+        self.stopped = false;
         self.base_time = pos;
         self.sink.flush();
         self.pending.clear();
@@ -189,6 +194,7 @@ impl Player {
         self.pending.clear();
         self.eof = false;
         self.ended = false;
+        self.stopped = false;
         self.base_time = target;
         self.base_played = self.sink.frames_played();
         if !self.paused {
@@ -200,7 +206,7 @@ impl Player {
     /// Feed the sink, detect end of stream, and restart when looping. Cheap when the buffer is
     /// full; the frame loop calls it every frame while playing.
     pub fn pump(&mut self) {
-        if self.paused {
+        if self.paused || self.stopped {
             return;
         }
         if self.error.is_none() {
@@ -258,8 +264,10 @@ impl Player {
                     self.pump();
                 }
             } else {
+                // The web platform keeps `paused` false once playback runs out: only `ended`
+                // turns true, and a seek from there keeps playing.
                 let end = self.position();
-                self.paused = true;
+                self.stopped = true;
                 self.ended = true;
                 self.sink.flush();
                 self.base_time = match self.info.duration {
