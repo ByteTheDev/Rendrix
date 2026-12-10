@@ -15,9 +15,13 @@ import { build, findRuntime } from '../packages/cli/src/app/commands.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const examples = path.join(root, 'examples');
 const argv = process.argv.slice(2);
+// `E2E_SKIP=app-3d,other` drops examples a machine cannot run: the 3D walkthrough probes pixels a
+// software adapter (Microsoft Basic Render Driver on a CI runner) does not draw.
+const skip = new Set((process.env.E2E_SKIP || '').split(',').map((s) => s.trim()).filter(Boolean));
 const names = argv.includes('--all')
-  ? readdirSync(examples).filter((n) => existsSync(path.join(examples, n, 'e2e.json'))).sort()
+  ? readdirSync(examples).filter((n) => existsSync(path.join(examples, n, 'e2e.json')) && !skip.has(n)).sort()
   : [argv.find((a) => !a.startsWith('--')) || 'app-counter'];
+for (const name of skip) if (existsSync(path.join(examples, name, 'e2e.json'))) console.log(`[e2e] ${name}: skipped (E2E_SKIP)`);
 
 const runtime = findRuntime();
 if (!runtime) { console.error('runtime not built: npm run runtime'); process.exit(2); }

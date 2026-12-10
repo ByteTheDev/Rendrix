@@ -137,6 +137,9 @@ jobs:
         shell: bash
         run: |
           export RENDRIX_RUNTIME="$PWD/engine/target/release/rendrix-runtime.exe"
+          # app-3d probes a pixel the scene draws; the runner only offers Microsoft Basic Render
+          # Driver, so it asserts nothing there. Everything else with an e2e.json runs.
+          export E2E_SKIP=app-3d
           node scripts/e2e.mjs --all
 
   windows-cross-compile:

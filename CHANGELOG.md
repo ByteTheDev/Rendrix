@@ -47,7 +47,8 @@
   replays each example's own `e2e.json` (`node scripts/e2e.mjs --all`), against the runtime binary
   built by the `runtime` job rather than building a second one. React, Solid and any adapter added
   later are covered by the directory glob; the suites previously ran nowhere and skipped themselves
-  for want of a runtime.
+  for want of a runtime. `app-3d` is skipped there (`E2E_SKIP`): its walkthrough probes a pixel the scene draws,
+  and a CI runner only offers the Microsoft Basic Render Driver, so that check asserts nothing on it.
 - **Linux cross-compile legs pinned to `ubuntu-24.04`** with a retried cross-toolchain install: a
   runner-image roll left `gcc-riscv64-linux-gnu` (and, in the same image, `libudev-dev`) unresolvable,
   so that leg died in twelve seconds at apt before compiling anything.
