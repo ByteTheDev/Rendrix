@@ -40,6 +40,9 @@
   the CLI suite and the size check moved into their own job instead of running on all three desktop
   legs, and the `x86_64-pc-windows-msvc` cross-compile leg is gone because it duplicated the Windows
   engine leg. Superseded pull-request runs cancel instead of queueing behind the previous push.
+  A `wasm-check` leg now runs `cargo check --target wasm32-unknown-unknown -p rendrix-web`, which is the
+  first CI evidence the browser build has ever had — nothing built `rendrix-web` for wasm32 before, so it
+  could stop compiling on `main` unnoticed.
 - **Binary size budget:** `size-budgets.json` records a byte budget per packaging target and
   `scripts/check-binary-size.mjs` enforces it in CI, failing with the overage and naming the budget to
   raise. An unbudgeted target is reported with the number to record rather than failing the build.

@@ -137,6 +137,24 @@ jobs:
       - name: Check rendrix-runtime compiles for windows ${{ matrix.arch }} (${{ matrix.target }})
         run: cargo check --target ${{ matrix.target }} -p rendrix-runtime --manifest-path engine/Cargo.toml
 
+  wasm-check:
+    name: engine check (wasm32, rendrix-web)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The browser build had no CI leg at all: rendrix-web could stop compiling for wasm32 without
+      # anyone noticing. `cargo check` produces no binary, so this is minutes, not a release build.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          key: wasm32-unknown-unknown
+      - name: Check rendrix-web compiles for wasm32
+        run: cargo check --target wasm32-unknown-unknown -p rendrix-web --manifest-path engine/Cargo.toml
+
   linux-cross-compile:
     name: engine cross-compile check (linux ${{ matrix.arch }})
     runs-on: ubuntu-latest
