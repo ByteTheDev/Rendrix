@@ -22,7 +22,7 @@ including its 16-step real-runtime matrix, pass. CSS at-rules, compositing, DOM 
 and the web target are **committed and released** in 0.5.0 through 0.5.4.
 
 Landed task IDs: R0.2, R1.1–R1.4, R2.1, R2.3, R3.1, R3.2, R3.5, R4.1–R4.3,
-R5.1 (Solid), R5.2 (snapshot inspector), plus 3D scenes, the wasm web target and mobile-input scaffolding.
+R5.1 (Solid, React, Vue experimental), R5.2 (snapshot inspector), plus 3D scenes, the wasm web target and mobile-input scaffolding.
 Partial: R3.3, R3.4, R2.3 (real-OS verification of notifications/shortcuts/tray), R6.3 (audio landed;
 the video frame pipeline is in place, but no codec is compiled in), R6.4 distribution. Open: R2.2, the web-target follow-ups,
 manual accessibility verification, a quiet-machine cold-start absolute and scale measurement. A
@@ -155,12 +155,17 @@ last-good tree. `--no-hot` restores restart behaviour.
 
 ## Phase 5 — Developer ecosystem
 
-### R5.1 Framework adapters — Solid and React done; Vue not started
+### R5.1 Framework adapters — React and Solid done, Vue experimental
 `packages/solid-adapter` runs upstream `solid-js` on the Rendrix DOM (mount/update/cleanup/events/`Show`/`For`,
 14-step headless matrix). `packages/react-adapter` is an experimental `react-reconciler` host config whose
 3 tests pass, including a 16-step headless matrix (mount, events, update, Suspense fallback → resolve,
-conditional unmount + cleanup, keyed list update, root unmount). CI does not run the adapter packages'
-tests, so both matrices are recorded local runs. A Vue adapter has not been started.
+conditional unmount + cleanup, keyed list update, root unmount). `packages/vue-adapter` is a new
+experimental `createRenderer` custom renderer over the same DOM (Composition API, `watch` cleanups,
+components/props/emits, keyed lists), runtime-only — no templates. Each of the three ships a runnable
+example app (`examples/{react,solid,vue}-contacts`) whose walk-through its test suite replays. A `.tsx`
+file can now target an adapter's JSX runtime with a per-file `@jsxImportSource` pragma (the build resolves
+the import the transform synthesizes). CI still does not run the adapter packages' tests, so every matrix
+is a recorded local run.
 
 ### R5.2 Devtools / inspector — snapshot and overlay done; no devtools protocol
 `rendrix-runtime --inspect out.json` dumps DOM, computed styles, layout rects, engine stats and console tail
@@ -206,7 +211,8 @@ sequence (the handoff to the video pipeline).
 
 - Cold-start and mutation work depend on trustworthy measurements, not on new architecture.
 - Web-target features are independent of native features but must not regress the 1 ms hover/scroll path.
-- Framework adapters beyond Solid depend on DOM fidelity (R3.3/R3.4) and stable hot reload (R4.3).
+- Framework adapters depend on DOM fidelity (R3.3/R3.4) and stable hot reload (R4.3); a template compiler
+  for the Vue adapter would additionally need a build-pipeline hook.
 - macOS/Linux validation and the AT pass need hardware/CI runs, not code changes alone.
 
 ## Tests required per phase
@@ -215,4 +221,5 @@ sequence (the handoff to the video pipeline).
 - Platform: `tests/platform.rs`, `tests/mobile.rs`, plus recorded manual runs per OS.
 - Rendering: `tests/paint_gaps.rs` and renderer pixel tests for every compositing change.
 - Web platform: `rendrix-js` tests plus the curated WPT subset (`node scripts/wpt.mjs`).
-- Developer ecosystem: CLI tests, hot-reload session tests, Solid adapter matrix.
+- Developer ecosystem: CLI tests, hot-reload session tests, the React/Solid/Vue adapter matrices and
+  their example walk-throughs.

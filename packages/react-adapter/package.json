@@ -5,8 +5,14 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    ".": "./src/index.js",
-    "./jsx-runtime": "./src/jsx-runtime.js"
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./jsx-runtime": {
+      "types": "./src/jsx-runtime.d.ts",
+      "default": "./src/jsx-runtime.js"
+    }
   },
   "scripts": {
     "pretest": "node scripts/vendor.mjs",

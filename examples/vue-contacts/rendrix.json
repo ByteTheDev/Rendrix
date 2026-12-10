@@ -1,0 +1,5 @@
+{
+  "name": "vue-contacts",
+  "window": { "title": "Contacts (Vue)", "width": 960, "height": 640 },
+  "permissions": { "network": false }
+}

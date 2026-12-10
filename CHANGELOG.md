@@ -34,6 +34,21 @@
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
 
 ### Added
+- **Runnable adapter examples and a Vue 3 adapter (R5.1):** `examples/react-contacts` and
+  `examples/solid-contacts` are small but real apps — an async `fetch` of a bundled asset, a
+  filtered list, a detail pane and a validated form that adds and deletes contacts — built and
+  run through the CLI (`rendrix check` / `run --headless --script`). Each adapter's test suite
+  builds its example with the type-check on and replays its `e2e.json` in the real runtime, so
+  the examples are proof rather than decoration. `packages/vue-adapter` is a new **experimental**
+  package: a `createRenderer` custom renderer (`nodeOps` + `patchProp`) runs the pinned
+  `vue@3.5.24` runtime over Rendrix's real DOM, with `examples/vue-contacts` as its walk-through.
+  The Vue runtime is vendored from the self-contained browser ESM build because `vue`'s package
+  entry reads `process.env`. `docs/ADAPTERS.md` and the new Framework adapters section of
+  `docs/COMPATIBILITY.md` state the pinned version and the gaps for each adapter.
+- **JSX runtime per file:** a `.tsx`/`.jsx` source can choose its JSX runtime with a leading
+  `/** @jsxImportSource <pkg> */` comment, overriding the build's pinned `rendrix`. The import
+  the transform synthesizes (`<pkg>/jsx-runtime`) is now resolved and bundled like a written
+  one, which is what lets a React component file target `rendrix-react-adapter` under the CLI.
 - **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being
   a Blinn-Phong demo:
   - **Shadow maps.** `"shadows": true` (or `{enabled, mapSize, bias, point}`) renders the first
