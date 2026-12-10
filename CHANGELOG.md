@@ -55,6 +55,27 @@
   `data:` URI or a bufferView), `emissiveFactor`, `alphaMode: BLEND` and `doubleSided`. Skinning,
   morph targets, animation, glTF cameras/lights, sparse accessors, Draco/meshopt/KTX2 and external
   `.bin` files are out of scope and are rejected or ignored with a named error.
+- **Accessibility: ARIA reflected to the AccessKit tree, incremental pushes (R2.1).** The tree now
+  reads the state authors actually write: `aria-expanded`, `aria-checked` (including `mixed`),
+  `aria-pressed`, `aria-selected`, `aria-disabled`, `aria-required`, `aria-invalid`, `aria-live`
+  (plus the implicit politeness of `status`/`alert`), `aria-level`, `aria-setsize`/`aria-posinset`,
+  `aria-current` and `aria-haspopup`, with `aria-labelledby`/`aria-describedby`/`aria-controls`/
+  `aria-activedescendant` exposed as node relations and `aria-describedby` carried as a description
+  instead of being flattened into the name. `<img alt="">` is decorative and no longer announced.
+  Repaints push a diff of the tree rather than the whole thing: a repaint that changes nothing sends
+  nothing, and flipping one `aria-expanded` sends that one node.
+- **Accessibility: focus management (R2.1).** `tabindex="-1"` elements take programmatic focus but
+  are no longer tab stops; `aria-modal="true"` traps Tab/Shift+Tab and pulls focus inside when it
+  opens; removing the focused element — or the dialog holding it — returns focus to the control that
+  held it before. `role="button"`-style elements respond to Enter and Space like the native controls
+  they imitate. `Document::focused()` reads a maintained field instead of scanning the tree.
+- **Accessibility: the engine-painted pickers are keyboard operable (R2.1).** The select popup is a
+  `listbox` of `option`s driven by arrows/Home/End with `aria-activedescendant`, Enter/Space
+  commits, Escape closes without committing, Tab closes and moves on, and the control reports
+  `aria-expanded`/`aria-controls` while it is open. The date picker is a modal `dialog` with a live
+  month label: it focuses the selected day, moves with the arrow keys, announces each day by its full
+  date, picks with Enter, and closes with Escape — both ways returning focus to the field. Escape
+  also dismisses the constraint-validation bubble.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser

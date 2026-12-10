@@ -767,12 +767,14 @@ function reportValidityOf(el) {
 // Picker UIs. File inputs use the real OS dialog; select/date render an in-engine popup
 // (there is no OS-level list/calendar widget in the native runtime).
 function fileNameOf(p) { return String(p).replace(/\\/g, '/').split('/').pop() || 'file'; }
-function dismissOnOutside(popup) {
+let pickerSeq = 0;
+function dismissOnOutside(popup, onClose) {
   setTimeout(() => {
     const close = e => {
       if (!popup.contains(e.target)) {
         popup.remove();
         document.removeEventListener('pointerdown', close, true);
+        if (onClose) onClose();
       }
     };
     document.addEventListener('pointerdown', close, true);
@@ -792,6 +794,7 @@ function openFilePicker(input) {
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }).catch(() => {});
 }
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 function openDatePicker(input) {
   const r = input.getBoundingClientRect();
   let year, month;
@@ -799,60 +802,152 @@ function openDatePicker(input) {
     const d = new Date(input.value + 'T00:00:00'); year = d.getFullYear(); month = d.getMonth();
   } else { const d = new Date(); year = d.getFullYear(); month = d.getMonth(); }
   const popup = document.createElement('div');
+  popup.setAttribute('role', 'dialog');
+  popup.setAttribute('aria-modal', 'true');
+  popup.setAttribute('aria-label', 'Choose a date');
   Object.assign(popup.style, { position: 'fixed', left: r.left + 'px', top: r.bottom + 'px', zIndex: '10000',
     background: '#fff', border: '1px solid #888', padding: '6px', boxShadow: '0 2px 8px #0004', font: '12px sans-serif', color: '#000' });
   const title = document.createElement('div');
+  title.setAttribute('aria-live', 'polite');
+  title.setAttribute('aria-atomic', 'true');
   const grid = document.createElement('div');
+  grid.setAttribute('role', 'group');
   Object.assign(grid.style, { display: 'grid', gridTemplateColumns: 'repeat(7, 24px)', gap: '2px' });
+  let days = [];
+  let focusedDay = null;
+  const close = (refocus) => {
+    popup.remove();
+    document.removeEventListener('keydown', onKey, true);
+    if (refocus) { try { input.focus(); } catch (_) {} }
+  };
   const render = () => {
-    title.textContent = year + '-' + String(month + 1).padStart(2, '0');
+    title.textContent = MONTHS[month] + ' ' + year;
+    const keep = focusedDay;
     grid.textContent = '';
-    for (const [label, step] of [['<', -1], ['>', 1]]) {
-      const b = document.createElement('button'); b.textContent = label;
+    days = [];
+    const nav = (label, text, step) => {
+      const b = document.createElement('button'); b.textContent = text;
+      b.setAttribute('aria-label', label);
       b.onclick = () => { month += step; if (month < 0) { month = 11; year--; } if (month > 11) { month = 0; year++; } render(); };
       grid.appendChild(b);
-    }
+    };
+    nav('Previous month', '<', -1);
+    nav('Next month', '>', 1);
     grid.appendChild(document.createElement('span'));
     const first = new Date(year, month, 1).getDay();
     for (let i = 0; i < first; i++) grid.appendChild(document.createElement('span'));
-    const days = new Date(year, month + 1, 0).getDate();
-    for (let d = 1; d <= days; d++) {
+    const count = new Date(year, month + 1, 0).getDate();
+    const want = /^\d{4}-\d{2}-\d{2}$/.test(input.value) ? input.value : null;
+    for (let d = 1; d <= count; d++) {
       const b = document.createElement('button'); b.textContent = String(d);
+      const iso = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      b.setAttribute('aria-label', `${d} ${MONTHS[month]} ${year}`);
+      if (iso === want) b.setAttribute('aria-current', 'date');
       b.onclick = () => {
-        input.value = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        input.value = iso;
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
-        popup.remove();
+        close(true);
       };
       grid.appendChild(b);
+      days.push(b);
     }
+    const idx = keep !== null && keep < days.length ? keep : (want ? Number(want.slice(8)) - 1 : 0);
+    focusedDay = Math.max(0, Math.min(idx, days.length - 1));
+    if (days[focusedDay]) { try { days[focusedDay].focus(); } catch (_) {} }
   };
-  popup.appendChild(title); popup.appendChild(grid); render();
+  const moveTo = (i) => {
+    if (!days.length) return;
+    focusedDay = Math.max(0, Math.min(i, days.length - 1));
+    try { days[focusedDay].focus(); } catch (_) {}
+  };
+  const onKey = (e) => {
+    const k = e.key;
+    if (k === 'Escape') { e.preventDefault(); close(true); return; }
+    let step = 0;
+    if (k === 'ArrowRight') step = 1;
+    else if (k === 'ArrowLeft') step = -1;
+    else if (k === 'ArrowDown') step = 7;
+    else if (k === 'ArrowUp') step = -7;
+    else if (k === 'Home') step = -(focusedDay || 0);
+    else if (k === 'End') step = days.length - 1 - (focusedDay || 0);
+    if (step) { e.preventDefault(); moveTo(focusedDay + step); }
+  };
+  popup.appendChild(title); popup.appendChild(grid);
+  // In the document before the first render: the render focuses a day, and focus needs a
+  // connected element.
   document.body.appendChild(popup);
-  dismissOnOutside(popup);
+  render();
+  popup.addEventListener('keydown', onKey, true);
+  dismissOnOutside(popup, () => close(false));
 }
 function openSelectPicker(select) {
   const r = select.getBoundingClientRect();
   const opts = [...select.options];
   if (!opts.length) return;
+  const popupId = 'rendrix-listbox-' + (++pickerSeq);
   const popup = document.createElement('div');
+  popup.id = popupId;
+  popup.setAttribute('role', 'listbox');
+  const label = select.getAttribute('aria-label') || select.getAttribute('name');
+  if (label) popup.setAttribute('aria-label', label);
   Object.assign(popup.style, { position: 'fixed', left: r.left + 'px', top: r.bottom + 'px', minWidth: Math.max(r.width, 60) + 'px',
     zIndex: '10000', background: '#fff', border: '1px solid #888', boxShadow: '0 2px 8px #0004', font: '13px sans-serif', color: '#000' });
-  const current = select.selectedIndex;
-  opts.forEach((o, i) => {
+  let active = Math.max(select.selectedIndex, 0);
+  const items = opts.map((o, i) => {
     const item = document.createElement('div');
+    item.id = popupId + '-' + i;
+    item.setAttribute('role', 'option');
     item.textContent = o.textContent;
-    Object.assign(item.style, { padding: '3px 8px', cursor: 'pointer', background: i === current ? '#06f' : 'transparent', color: i === current ? '#fff' : '#000' });
-    item.onclick = () => {
-      select.selectedIndex = i;
-      select.dispatchEvent(new Event('input', { bubbles: true }));
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      popup.remove();
-    };
+    item.onclick = () => commit(i);
     popup.appendChild(item);
+    return item;
   });
+  const paint = () => {
+    items.forEach((item, i) => {
+      const on = i === active;
+      item.setAttribute('aria-selected', i === select.selectedIndex ? 'true' : 'false');
+      Object.assign(item.style, { padding: '3px 8px', cursor: 'pointer', background: on ? '#06f' : 'transparent', color: on ? '#fff' : '#000' });
+    });
+    const current = items[active];
+    if (current) select.setAttribute('aria-activedescendant', current.id);
+  };
+  const close = () => {
+    popup.remove();
+    select.setAttribute('aria-expanded', 'false');
+    select.removeAttribute('aria-activedescendant');
+    select.removeAttribute('aria-controls');
+    select.removeEventListener('keydown', onKey, true);
+  };
+  const commit = (i) => {
+    select.selectedIndex = i;
+    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    close();
+    try { select.focus(); } catch (_) {}
+  };
+  const onKey = (e) => {
+    const k = e.key;
+    if (k === 'Escape') { e.preventDefault(); close(); return; }
+    if (k === 'Tab') { close(); return; }
+    let next = active;
+    if (k === 'ArrowDown') next = Math.min(active + 1, items.length - 1);
+    else if (k === 'ArrowUp') next = Math.max(active - 1, 0);
+    else if (k === 'Home') next = 0;
+    else if (k === 'End') next = items.length - 1;
+    else if (k === 'Enter' || k === ' ') { e.preventDefault(); commit(active); return; }
+    else return;
+    e.preventDefault();
+    active = next;
+    paint();
+  };
   document.body.appendChild(popup);
-  dismissOnOutside(popup);
+  select.setAttribute('aria-expanded', 'true');
+  select.setAttribute('aria-controls', popupId);
+  select.addEventListener('keydown', onKey, true);
+  paint();
+  try { select.focus(); } catch (_) {}
+  dismissOnOutside(popup, close);
 }
 
 class HTMLInputElement extends HTMLElement {
@@ -984,8 +1079,10 @@ class HTMLSelectElement extends HTMLElement {
   get form() { return formOf(this); }
   add(o, before) { this.insertBefore(o, before || null); }
   showPicker() {
-    // Render an in-engine popup list anchored to the select. Keyboard arrows/Home/End
-    // still work directly on the focused control (see the runtime input driver).
+    // Render an in-engine popup list anchored to the select. Arrows/Home/End move the active
+    // option, Enter/Space commits, Escape closes; the keys are handled by the popup's listener
+    // on the focused control (the default select handling is cancelled while it is open).
+    try { this.focus(); } catch (_) {}
     openSelectPicker(this);
   }
   get validity() { return validityStateFor(this); }

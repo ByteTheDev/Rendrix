@@ -37,6 +37,8 @@ struct WindowState {
     /// Screen-reader bridge. `Some` once the adapter is attached; updates are pushed only when
     /// assistive technology is active (`update_if_active`) and only on repainted frames.
     a11y: Option<Adapter>,
+    /// The tree handed to the adapter last, so a repaint only sends what changed.
+    a11y_cache: Option<rendrix_js::host::a11y::TreeCache>,
     /// A file drag is hovering this window (for `dragenter` vs `dragover` synthesis).
     hovered_file: bool,
     /// Soft keyboard / IME currently requested (mobile toggles it with the focused control).
@@ -284,7 +286,7 @@ impl App {
         let a11y = self.a11y_proxy.clone().map(|proxy| Adapter::with_event_loop_proxy(event_loop, &window, proxy));
         window.set_visible(true);
         window.request_redraw();
-        self.windows.insert(id, WindowState { window, surface: Some(surface), instance, config, renderer, session, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: false, a11y });
+        self.windows.insert(id, WindowState { window, surface: Some(surface), instance, config, renderer, session, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: false, a11y, a11y_cache: None });
         let state = self.windows.get_mut(&id).expect("just inserted");
         if let Some(d) = self.devtools.as_mut() {
             d.install(&mut state.session)?;
@@ -457,11 +459,13 @@ impl App {
                 }
             }
         }
-        // Fresh display list → push the accessibility tree, but only while AT is listening.
+        // Fresh display list → push the accessibility tree, but only while AT is listening, and
+        // only the nodes whose semantics changed since the last push.
         if info.repainted {
             if let Some(adapter) = state.a11y.as_mut() {
-                let update = rendrix_js::host::a11y::build_tree(&state.session.js.host.borrow());
-                adapter.update_if_active(|| update);
+                if let Some(update) = rendrix_js::host::a11y::update(&state.session.js.host.borrow(), &mut state.a11y_cache) {
+                    adapter.update_if_active(|| update);
+                }
             }
         }
         if info.continuous {
@@ -727,11 +731,13 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
         match event.window_event {
             accesskit_winit::WindowEvent::ActionRequested(req) => self.a11y_action(event.window_id, req),
             accesskit_winit::WindowEvent::InitialTreeRequested => {
-                // A platform adapter wants the tree now instead of on the next repaint.
+                // A platform adapter wants the whole tree now instead of on the next repaint.
                 if let Some(state) = self.windows.get_mut(&event.window_id) {
+                    state.a11y_cache = None;
                     if let Some(a) = state.a11y.as_mut() {
-                        let update = rendrix_js::host::a11y::build_tree(&state.session.js.host.borrow());
-                        a.update_if_active(|| update);
+                        if let Some(update) = rendrix_js::host::a11y::update(&state.session.js.host.borrow(), &mut state.a11y_cache) {
+                            a.update_if_active(|| update);
+                        }
                     }
                 }
             }

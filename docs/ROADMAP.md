@@ -75,9 +75,13 @@ Least-recently-used eviction replaces the full clear; overflow recovery is cover
 
 ## Phase 2 — Accessibility and platform
 
-### R2.1 Accessibility tree (AccessKit) — code done, verification open
-`rendrix-js` builds role/name/state/bounds from the DOM; `accesskit_winit` bridges UIA/NSAccessibility/AT-SPI
-and routes AT actions into `Session`. `tests/platform.rs` and `tests/regression.rs` assert tree shape.
+### R2.1 Accessibility tree (AccessKit) — tree and focus tested, manual verification open
+`rendrix-js` builds role/name/state/bounds from the DOM, reflects the ARIA state and relation
+attributes to the tree, and pushes a diff instead of the whole tree on each repaint;
+`accesskit_winit` bridges UIA/NSAccessibility/AT-SPI and routes AT actions into `Session`. Tab order,
+`tabindex=-1`, `aria-modal` focus trapping, focus restore on removal, and keyboard operation of the
+engine-painted select popup and date picker are covered by `tests/a11y.rs`, with tree shape in
+`tests/platform.rs` and `tests/regression.rs`.
 **No manual Narrator/NVDA/VoiceOver/Orca pass has been recorded** — see [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md).
 
 ### R2.2 macOS and Linux validation — open
