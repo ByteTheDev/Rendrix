@@ -134,7 +134,7 @@ subset only — no browser parity is claimed, and it is not the full web-platfor
 
 | Capability | Status |
 |---|---|
-| Native window (winit), DPI scaling, resize, title, close | ✅ Windows x64 (manually verified); macOS/Linux built and tested in CI, not manually GPU-verified; Windows ARM64/x86 compile-checked, not run on hardware here |
+| Native window (winit), DPI scaling, resize, title, close | ✅ Windows x64 (manually verified); macOS/Linux built and tested in CI, not manually GPU-verified (Linux also enables the GL backend and a software-adapter fallback for machines without Vulkan; adapter limits and backend ranking are unit-tested, the GL path itself has never drawn a frame); Windows ARM64/x86 compile-checked, not run on hardware here |
 | Mouse, keyboard, wheel, text input, IME commit | ✅ Windows x64 (IME composition itself untested) |
 | System clipboard | ✅ via `arboard` (text) |
 | Single standalone executable (`rendrix package`) | ✅ Windows x64 (no external runtime; the bare `rendrix-runtime.exe` measured ~15–16 MB under the current release profile — see [PERF_BINARY_SIZE.md](PERF_BINARY_SIZE.md)); Windows ARM64/x86 packages plus macOS `.app` bundle and Linux binary layouts are wired in the CLI (compile-checked in CI, not run here) |

@@ -32,6 +32,13 @@
   keeps `ended`.
 - **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
+- **Linux and BSD: a GPU without Vulkan no longer stops the window opening.** The wgpu backend set for
+  desktops was `PRIMARY` (Vulkan, Metal, D3D12), which leaves out GL, so a machine whose only usable driver
+  is Mesa GL/EGL found no adapter. Linux and the BSDs now also enable GL (a working Vulkan GPU still wins,
+  wgpu ranks by device type), retry with a software adapter when no hardware one exists, and request only
+  the limits the adapter reports instead of always asking for the full desktop set. Unchanged on Windows
+  and macOS for any adapter that meets the defaults. Not run on a Linux GPU: the GL path is compile-checked
+  in CI only.
 
 ### Added
 - **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being
