@@ -249,42 +249,6 @@ export async function mount(target, bundle, options = {}) {
   };
   cleanup.push(() => { for (const [id, n] of [...notes]) { forget(id); n.close(); } });
 
-  // ---- Web Storage ------------------------------------------------------------------------------
-  // `localStorage` is unavailable in a worker, so the page owns the real thing: it seeds the engine
-  // with the app's keys at mount and applies each write the engine forwards. Keys are namespaced
-  // per app so two apps on one origin cannot read each other's state.
-  let appName = 'app';
-  try { appName = String(JSON.parse(json).name || 'app'); } catch (_) { /* a bundle that fails to parse is reported by the engine */ }
-  const STORE_PREFIX = 'rendrix:' + appName + ':';
-  const areaFor = (area) => { try { return area === 'session' ? sessionStorage : localStorage; } catch (_) { return null; } };
-  const readArea = (area) => {
-    const s = areaFor(area), out = {};
-    if (!s) return out;
-    try {
-      for (let i = 0; i < s.length; i++) {
-        const k = s.key(i);
-        if (k && k.startsWith(STORE_PREFIX)) out[k.slice(STORE_PREFIX.length)] = s.getItem(k);
-      }
-    } catch (_) { /* storage disabled (private mode, no quota): start empty */ }
-    return out;
-  };
-  const storageSnapshot = () => ({ local: readArea('local'), session: readArea('session') });
-  const applyStorage = (m) => {
-    const s = areaFor(m.area);
-    if (!s) return;
-    try {
-      if (m.t === 'storageClear') {
-        const drop = [];
-        for (let i = 0; i < s.length; i++) { const k = s.key(i); if (k && k.startsWith(STORE_PREFIX)) drop.push(k); }
-        for (const k of drop) s.removeItem(k);
-      } else if (m.value === null || m.value === undefined) {
-        s.removeItem(STORE_PREFIX + m.key);
-      } else {
-        s.setItem(STORE_PREFIX + m.key, m.value);
-      }
-    } catch (_) { /* the page's own quota refused the mirror; the engine's limit still applies */ }
-  };
-
   // ---- messages from the engine ----------------------------------------------------------------
   const evalWaiters = new Map();
   let evalSeq = 0;
@@ -327,8 +291,6 @@ export async function mount(target, bundle, options = {}) {
         if (controller.logs.length > 500) controller.logs.shift();
         events.dispatchEvent(Object.assign(new Event('console'), { level: m.level, message: m.msg }));
         if (options.echoConsole !== false) (console[m.level] || console.log)('[app]', m.msg);
-      } else if (m.t === 'storage' || m.t === 'storageClear') {
-        applyStorage(m);
       } else if (m.t === 'evalResult') {
         const w = evalWaiters.get(m.id); if (w) { evalWaiters.delete(m.id); w(m.value); }
       } else if (m.t === 'error') {
@@ -367,6 +329,6 @@ export async function mount(target, bundle, options = {}) {
 
   const s = sizeNow();
   const offscreen = canvas.transferControlToOffscreen();
-  send({ t: 'init', canvas: offscreen, bundle: json, w: s.w, h: s.h, dpr: s.dpr, permission: permission(), storage: storageSnapshot() }, [offscreen]);
+  send({ t: 'init', canvas: offscreen, bundle: json, w: s.w, h: s.h, dpr: s.dpr, permission: permission() }, [offscreen]);
   return result;
 }

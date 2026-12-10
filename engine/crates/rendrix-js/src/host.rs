@@ -201,15 +201,6 @@ pub type HttpBackend = Rc<dyn Fn(HttpRequest)>;
 /// the quota a browser gives one origin. Enforced on every write (see docs/STORAGE.md).
 pub const STORAGE_QUOTA: u64 = 5 * 1024 * 1024;
 
-/// Durable backing for storage on the web target. The engine runs in a worker, which has no Web
-/// Storage of its own, so `rendrix-web` installs a mirror that forwards every mutation to the page
-/// and seeds both areas at startup. Native builds commit to SQLite instead (see [`crate::store`]).
-pub trait WebStorage {
-    fn set(&mut self, area: &str, key: &str, value: &str);
-    fn remove(&mut self, area: &str, key: &str);
-    fn clear(&mut self, area: &str);
-}
-
 #[derive(Default)]
 struct Storage {
     local: BTreeMap<String, String>,
@@ -220,8 +211,6 @@ struct Storage {
     /// blocked would.
     #[cfg(not(target_arch = "wasm32"))]
     db: Option<crate::store::Store>,
-    /// Web only: the page-backed mirror behind both areas.
-    web: Option<Box<dyn WebStorage>>,
 }
 
 impl Storage {
@@ -258,10 +247,7 @@ impl Storage {
                 db.put(&key, &value).map_err(|e| e.message(&key))?;
             }
         }
-        self.area(area).insert(key.clone(), value.clone());
-        if let Some(web) = &mut self.web {
-            web.set(area, &key, &value);
-        }
+        self.area(area).insert(key, value);
         Ok(())
     }
 
@@ -273,9 +259,6 @@ impl Storage {
             }
         }
         self.area(area).remove(key);
-        if let Some(web) = &mut self.web {
-            web.remove(area, key);
-        }
         Ok(())
     }
 
@@ -287,9 +270,6 @@ impl Storage {
             }
         }
         self.area(area).clear();
-        if let Some(web) = &mut self.web {
-            web.clear(area);
-        }
         Ok(())
     }
 }
@@ -470,8 +450,8 @@ impl DomHost {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut storage = Storage::default();
         // Native: localStorage is a SQLite database in the per-user data directory, keyed by app
-        // name (see `crate::store` and docs/STORAGE.md). The web target installs a page-backed
-        // mirror instead (see `install_web_storage`).
+        // name (see `crate::store` and docs/STORAGE.md). The web target keeps its areas in memory
+        // and backs them with the page's own Web Storage (`rendrix-web`).
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(dir) = durable.then(|| storage_dir(app_name)).flatten() {
             match crate::store::Store::open(&dir.join("storage.db")) {
@@ -759,15 +739,6 @@ impl DomHost {
         {
             self.storage.db = None;
         }
-        self.storage.web = None;
-    }
-
-    /// Install the web target's page-backed store and seed both areas from it, before the app's
-    /// script runs (`rendrix-web` reads the page's `localStorage`/`sessionStorage` at mount).
-    pub fn install_web_storage(&mut self, backend: Box<dyn WebStorage>, local: Vec<(String, String)>, session: Vec<(String, String)>) {
-        self.storage.local = local.into_iter().collect();
-        self.storage.session = session.into_iter().collect();
-        self.storage.web = Some(backend);
     }
 
     pub fn now_ms(&self) -> f64 {

@@ -16,7 +16,7 @@ behave as before. `sessionStorage` is per-process and is not written to disk, as
 | macOS / BSD | `$HOME/.local/share/Rendrix/<app name>/storage.db` (`XDG_DATA_HOME` first when set) |
 | Linux | `$XDG_DATA_HOME/Rendrix/<app name>/storage.db`, else `$HOME/.local/share/Rendrix/<app name>/` |
 | Android / iOS | the app's private data directory (`storage.db`), as before |
-| Web (wasm) | the page's own `localStorage`/`sessionStorage`, keys namespaced `rendrix:<app>:<key>` |
+| Web (wasm) | the page's own `localStorage`/`sessionStorage`, owned by `rendrix-web` |
 
 `<app name>` is `AppBundle::name` with everything outside `[A-Za-z0-9-_]` replaced by `_`. Set
 `RENDRIX_STORAGE_DIR` to override the base directory (portable installs, tests).
@@ -65,9 +65,10 @@ interrupted import simply repeats on the next start. A file that cannot be parse
 
 ## Web target
 
-A worker has no Web Storage, so the engine keeps the values in memory and the page owns the real
-`localStorage`/`sessionStorage`: it seeds the engine at mount with the app's keys and applies each
-change the engine posts. Two apps served from one origin cannot read each other's state.
+A worker has no Web Storage, so on the web target the engine keeps both areas in memory and the page
+owns the real `localStorage`/`sessionStorage`; the browser's own quota is the hard limit there. The
+5 MiB check described here lives in the host's in-memory mirror, so it applies to every target,
+including the page-backed one.
 
 ## Known gaps
 

@@ -15,7 +15,7 @@ mod desktop;
 mod engine;
 
 use desktop::{WebDesktop, WebDesktopState};
-use engine::{console_log, do_fetch, random_f64, BrowserEngine, PageStorage};
+use engine::{console_log, do_fetch, random_f64, BrowserEngine};
 use rendrix_gfx::{GpuContext, Renderer};
 use rendrix_js::host::{FetchResult, HttpRequest};
 use rendrix_runtime::session::{Clipboard, GamepadState, KeyInput, Mods};
@@ -58,22 +58,6 @@ pub struct WebApp {
     desktop: WebDesktopState,
 }
 
-/// `{"local":{...},"session":{...}}` from the page; anything unreadable starts both areas empty.
-fn storage_seed(json: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
-    let value: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return (Vec::new(), Vec::new()),
-    };
-    let area = |name: &str| -> Vec<(String, String)> {
-        value
-            .get(name)
-            .and_then(|a| a.as_object())
-            .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
-            .unwrap_or_default()
-    };
-    (area("local"), area("session"))
-}
-
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| console_log("error", &format!("[rendrix] panic: {info}"))));
 }
@@ -108,7 +92,7 @@ fn http_backend(req: HttpRequest) {
 /// as produced by `rendrix build`. Sizes are CSS pixels; `dpr` is the device pixel ratio;
 /// `notification_permission` is the page's `Notification.permission`.
 #[wasm_bindgen]
-pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w: f32, css_h: f32, dpr: f32, notification_permission: String, storage_json: String) -> Result<WebApp, JsValue> {
+pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w: f32, css_h: f32, dpr: f32, notification_permission: String) -> Result<WebApp, JsValue> {
     install_panic_hook();
     let bundle = AppBundle::from_json(&bundle_json).map_err(|e| JsValue::from_str(&format!("invalid app bundle: {e}")))?;
     let size = (((css_w * dpr).round() as u32).max(1), ((css_h * dpr).round() as u32).max(1));
@@ -135,17 +119,13 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
     let clipboard = Box::new(WebClipboard { text: clip_text.clone(), pending: clip_pending.clone() });
     let desktop = WebDesktopState::new(&notification_permission);
     let backend = WebDesktop(desktop.clone());
-    // The page seeded us with its `localStorage`/`sessionStorage` contents at mount; writes go
-    // back through it (a worker has no Web Storage of its own).
-    let seed = storage_seed(&storage_json);
-    let session = Session::new_with_engine(&bundle, clipboard, (css_w, css_h, dpr), move |host| {
+    let session = Session::new_with_engine(&bundle, clipboard, (css_w, css_h, dpr), |host| {
         {
             let mut h = host.borrow_mut();
             h.echo_console = false;
             h.rng = Some(Box::new(random_f64));
             h.http_backend = Some(Rc::new(http_backend));
             h.set_desktop_backend(Box::new(backend));
-            h.install_web_storage(Box::new(PageStorage), seed.0, seed.1);
         }
         Ok(Box::new(BrowserEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
     })
