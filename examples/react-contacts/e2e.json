@@ -1,42 +1,178 @@
 [
-  { "type": "wait", "ms": 400 },
-  { "type": "expect", "js": "document.getElementById('count').textContent", "equals": "8 of 8 shown" },
-  { "type": "expect", "js": "document.querySelectorAll('#list .contact').length", "equals": "8" },
-  { "type": "expect", "js": "document.getElementById('detail-name').textContent", "equals": "Ada Lovelace" },
-
-  { "type": "click", "selector": ".contact[data-id=\"c3\"]" },
-  { "type": "expect", "js": "document.getElementById('detail-name').textContent", "equals": "Margaret Hamilton" },
-  { "type": "expect", "js": "document.getElementById('detail-meta').textContent", "equals": "Engineering · MIT Instrumentation" },
-  { "type": "expect", "js": "document.querySelectorAll('#detail-tags .tag').length", "equals": "2" },
-  { "type": "expect", "js": "document.querySelector('#list .contact.selected').getAttribute('data-id')", "equals": "c3" },
-
-  { "type": "click", "selector": "#form-submit" },
-  { "type": "expect", "js": "document.getElementById('form-error').textContent", "equals": "Name needs at least two characters" },
-  { "type": "click", "selector": "#form-name" },
-  { "type": "type", "text": "Noor Haddad" },
-  { "type": "expect", "js": "document.getElementById('form-error').textContent", "equals": "Email needs a name@host.tld shape" },
-  { "type": "click", "selector": "#form-email" },
-  { "type": "type", "text": "noor@acme.dev" },
-  { "type": "expect", "js": "document.getElementById('form-error').textContent", "equals": "" },
-  { "type": "click", "selector": "#form-submit" },
-  { "type": "expect", "js": "document.getElementById('count').textContent", "equals": "9 of 9 shown" },
-  { "type": "expect", "js": "document.querySelectorAll('#list .contact').length", "equals": "9" },
-  { "type": "expect", "js": "document.getElementById('detail-name').textContent", "equals": "Noor Haddad" },
-  { "type": "expect", "js": "document.getElementById('detail-email').textContent", "equals": "noor@acme.dev" },
-  { "type": "expect", "js": "document.getElementById('form-name').value", "equals": "" },
-  { "type": "wait", "ms": 200 },
-  { "type": "screenshot", "path": "react-detail.png" },
-
-  { "type": "click", "selector": "#delete" },
-  { "type": "expect", "js": "document.getElementById('count').textContent", "equals": "8 of 8 shown" },
-  { "type": "expect", "js": "document.getElementById('detail-name').textContent", "equals": "Ada Lovelace" },
-
-  { "type": "click", "selector": "#search" },
-  { "type": "type", "text": "nasa" },
-  { "type": "wait", "ms": 120 },
-  { "type": "expect", "js": "document.getElementById('count').textContent", "equals": "1 of 8 shown" },
-  { "type": "expect", "js": "document.querySelectorAll('#list .contact').length", "equals": "1" },
-  { "type": "expect", "js": "document.getElementById('detail-name').textContent", "equals": "Katherine Johnson" },
-  { "type": "wait", "ms": 200 },
-  { "type": "screenshot", "path": "react-filter.png" }
+  {
+    "type": "wait",
+    "ms": 400
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('count').textContent",
+    "equals": "8 of 8 shown"
+  },
+  {
+    "type": "expect",
+    "js": "document.querySelectorAll('#list .contact').length",
+    "equals": "8"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('detail-name').textContent",
+    "equals": "Ada Lovelace"
+  },
+  {
+    "type": "click",
+    "selector": ".contact[data-id=\"c3\"]"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('detail-name').textContent",
+    "equals": "Margaret Hamilton"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('detail-meta').textContent",
+    "equals": "Engineering · MIT Instrumentation"
+  },
+  {
+    "type": "expect",
+    "js": "document.querySelectorAll('#detail-tags .tag').length",
+    "equals": "2"
+  },
+  {
+    "type": "expect",
+    "js": "document.querySelector('#list .contact.selected').getAttribute('data-id')",
+    "equals": "c3"
+  },
+  {
+    "type": "eval",
+    "js": "document.getElementById('form').scrollIntoView()"
+  },
+  {
+    "type": "click",
+    "selector": "#form-submit"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('form-error').textContent",
+    "equals": "Name needs at least two characters"
+  },
+  {
+    "type": "click",
+    "selector": "#form-name"
+  },
+  {
+    "type": "type",
+    "text": "Noor Haddad"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('form-error').textContent",
+    "equals": "Email needs a name@host.tld shape"
+  },
+  {
+    "type": "click",
+    "selector": "#form-email"
+  },
+  {
+    "type": "type",
+    "text": "noor@acme.dev"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('form-error').textContent",
+    "equals": ""
+  },
+  {
+    "type": "click",
+    "selector": "#form-submit"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('count').textContent",
+    "equals": "9 of 9 shown"
+  },
+  {
+    "type": "expect",
+    "js": "document.querySelectorAll('#list .contact').length",
+    "equals": "9"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('detail-name').textContent",
+    "equals": "Noor Haddad"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('detail-email').textContent",
+    "equals": "noor@acme.dev"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('form-name').value",
+    "equals": ""
+  },
+  {
+    "type": "wait",
+    "ms": 200
+  },
+  {
+    "type": "eval",
+    "js": "document.getElementById('detail').scrollIntoView()"
+  },
+  {
+    "type": "screenshot",
+    "path": "react-detail.png"
+  },
+  {
+    "type": "click",
+    "selector": "#delete"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('count').textContent",
+    "equals": "8 of 8 shown"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('detail-name').textContent",
+    "equals": "Ada Lovelace"
+  },
+  {
+    "type": "click",
+    "selector": "#search"
+  },
+  {
+    "type": "type",
+    "text": "nasa"
+  },
+  {
+    "type": "wait",
+    "ms": 120
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('count').textContent",
+    "equals": "1 of 8 shown"
+  },
+  {
+    "type": "expect",
+    "js": "document.querySelectorAll('#list .contact').length",
+    "equals": "1"
+  },
+  {
+    "type": "expect",
+    "js": "document.getElementById('detail-name').textContent",
+    "equals": "Katherine Johnson"
+  },
+  {
+    "type": "wait",
+    "ms": 200
+  },
+  {
+    "type": "eval",
+    "js": "document.getElementById('detail').scrollIntoView()"
+  },
+  {
+    "type": "screenshot",
+    "path": "react-filter.png"
+  }
 ]

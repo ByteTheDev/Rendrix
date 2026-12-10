@@ -170,3 +170,13 @@ body {
 #form-submit:hover { background: #3468d4; }
 
 .error { color: #ff8f8f; margin: 4px 0 0 0; font-size: 12px; min-height: 16px; }
+
+/* The CI walkthrough runs every example at 560x520; keep the form reachable there. */
+@media (max-width: 760px) {
+  .panes { grid-template-columns: 200px 1fr; }
+  .detail-pane { padding: 16px; }
+  #detail-note { display: none; }
+  .contact { padding: 10px 12px; }
+  .top { padding: 10px 12px; gap: 10px; }
+  #search { width: 220px; }
+}
