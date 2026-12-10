@@ -867,7 +867,8 @@ impl Engine {
     }
 
     /// Hide the bubble, either for one control (`Some(node)`) or unconditionally (`None`).
-    pub fn dismiss_validation_bubble(&mut self, node: Option<NodeId>) {
+    /// Returns whether a bubble was showing.
+    pub fn dismiss_validation_bubble(&mut self, node: Option<NodeId>) -> bool {
         let matches = match (&self.validation_bubble, node) {
             (Some(b), Some(n)) => b.node == n,
             (Some(_), None) => true,
@@ -877,6 +878,7 @@ impl Engine {
             self.validation_bubble = None;
             self.force_repaint = true;
         }
+        matches
     }
 
     /// The live bubble `(control, message)`, for the accessibility tree and for tests.

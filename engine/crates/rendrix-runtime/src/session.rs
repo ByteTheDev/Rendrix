@@ -196,6 +196,21 @@ pub struct Session {
     last_cursor: Option<Cursor>,
     title: String,
     pub bundle_name: String,
+    /// The modal container (`aria-modal="true"`) that currently owns the keyboard, if any.
+    modal_scope: Option<NodeId>,
+    /// `Document::tree_epoch` at the last focus/semantics sync.
+    synced_tree_epoch: u64,
+}
+
+/// Does this element act as a control through `role` alone (a `<div role=button>` and friends)?
+/// Such elements take the same activation keys as the native controls they imitate.
+fn aria_control_role(doc: &rendrix_dom::Document, n: NodeId) -> bool {
+    doc.get_attr(n, "role").map(|r| r.trim().to_ascii_lowercase()).is_some_and(|r| {
+        matches!(
+            r.as_str(),
+            "button" | "checkbox" | "switch" | "tab" | "link" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "option" | "radio"
+        )
+    })
 }
 
 fn normalize(p: &str) -> String {
@@ -254,7 +269,7 @@ impl Session {
         for (path, map) in &bundle.source_maps {
             js.add_source_map(path, &map.to_string());
         }
-        let mut session = Session { engine, js, input: InputState { window_focused: true, ..Default::default() }, clipboard, last_cursor: None, title: bundle.window_title(), bundle_name: bundle.name.clone() };
+        let mut session = Session { engine, js, input: InputState { window_focused: true, ..Default::default() }, clipboard, last_cursor: None, title: bundle.window_title(), bundle_name: bundle.name.clone(), modal_scope: None, synced_tree_epoch: 0 };
         let script_start = Instant::now();
         session.run_document_scripts(bundle)?;
         SCRIPT_RUN_NANOS.with(|c| c.set(script_start.elapsed().as_nanos() as u64));
@@ -981,17 +996,23 @@ impl Session {
         match e.doc.tag(n) {
             Some("button") => true,
             Some("input") => matches!(e.doc.get_attr(n, "type").map(|t| t.to_ascii_lowercase()).as_deref(), Some("checkbox" | "radio" | "button" | "submit" | "reset")),
-            _ => false,
+            _ => aria_control_role(&e.doc, n),
         }
     }
 
-    fn focusables(&self) -> Vec<NodeId> {
+    /// The Tab order, restricted to `scope` (a modal container) when one is open.
+    fn focusables_within(&self, scope: Option<NodeId>) -> Vec<NodeId> {
         let e = self.engine.borrow();
         let mut positive: Vec<(i32, NodeId)> = Vec::new();
         let mut zero: Vec<NodeId> = Vec::new();
         for n in e.doc.depth_first(e.doc.root()) {
-            if !e.doc.is_focusable(n) || e.element_rect(n).is_none() {
+            if !e.doc.is_tab_focusable(n) || e.element_rect(n).is_none() {
                 continue;
+            }
+            if let Some(s) = scope {
+                if !e.doc.contains(s, n) {
+                    continue;
+                }
             }
             match e.doc.get_attr(n, "tabindex").and_then(|t| t.trim().parse::<i32>().ok()) {
                 Some(t) if t > 0 => positive.push((t, n)),
@@ -1003,11 +1024,51 @@ impl Session {
         positive.into_iter().map(|(_, n)| n).chain(zero).collect()
     }
 
+    /// The topmost modal container (`aria-modal="true"`) that is painted. While one is open the
+    /// Tab order stays inside it; the topmost wins when dialogs nest.
+    pub fn modal_scope(&self) -> Option<NodeId> {
+        let e = self.engine.borrow();
+        let doc = &e.doc;
+        let mut scope = None;
+        for n in doc.depth_first(doc.root()) {
+            if doc.get_attr(n, "aria-modal").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) && e.element_rect(n).is_some() {
+                scope = Some(n);
+            }
+        }
+        scope
+    }
+
+    /// Keep focus meaningful across DOM mutation: if the focused element (or the dialog holding it)
+    /// went away, hand focus back to the control that opened it, and when a modal dialog is open
+    /// pull focus into it. Runs only when the document's semantics may have changed.
+    fn sync_focus(&mut self) {
+        let epoch = self.engine.borrow().doc.tree_epoch;
+        if epoch == self.synced_tree_epoch {
+            return;
+        }
+        self.synced_tree_epoch = epoch;
+        self.engine.borrow_mut().doc.repair_focus();
+        let scope = self.modal_scope();
+        let opened = scope.is_some() && scope != self.modal_scope;
+        self.modal_scope = scope;
+        let Some(scope) = scope.filter(|_| opened) else { return };
+        let outside = {
+            let e = self.engine.borrow();
+            e.doc.focused().is_none_or(|f| !e.doc.contains(scope, f))
+        };
+        if outside {
+            if let Some(first) = self.focusables_within(Some(scope)).first().copied() {
+                self.engine.borrow_mut().doc.focus_modality_keyboard = true;
+                self.move_focus(Some(first));
+            }
+        }
+    }
+
     fn default_key_action(&mut self, k: &KeyInput, target: Option<NodeId>) {
         let m = k.mods;
         if k.key == "Tab" && !m.ctrl && !m.alt {
             self.engine.borrow_mut().doc.focus_modality_keyboard = true;
-            let list = self.focusables();
+            let list = self.focusables_within(self.modal_scope());
             if list.is_empty() {
                 return;
             }
@@ -1020,6 +1081,10 @@ impl Session {
                 (None, true) => list[list.len() - 1],
             };
             self.move_focus(Some(next));
+            return;
+        }
+        // Escape dismisses the constraint-validation bubble, as it does in a browser.
+        if k.key == "Escape" && !m.ctrl && !m.alt && !m.meta && self.engine.borrow_mut().dismiss_validation_bubble(None) {
             return;
         }
         let Some(t) = target else { return };
@@ -1124,7 +1189,9 @@ impl Session {
                 }
             }
         }
-        // Activation keys on buttons, checkboxes, radios and links.
+        // Activation keys on buttons, checkboxes, radios and links, including elements that
+        // only carry the role.
+        let role_control = aria_control_role(&self.engine.borrow().doc, t);
         match (k.key.as_str(), tag.as_deref()) {
             ("Enter", Some("button" | "a")) => {
                 self.dispatch("click", Some(t), json!({ "detail": 0 }));
@@ -1134,6 +1201,9 @@ impl Session {
                 if matches!(ty.as_deref(), Some("button" | "submit" | "reset" | "checkbox" | "radio")) {
                     self.dispatch("click", Some(t), json!({ "detail": 0 }));
                 }
+            }
+            ("Enter", _) if role_control => {
+                self.dispatch("click", Some(t), json!({ "detail": 0 }));
             }
             (" ", Some(_)) if self.is_click_on_space(t) => self.input.space_down_on = Some(t),
             _ => {}
@@ -1287,6 +1357,7 @@ impl Session {
             info.animating |= second.animating;
             info.next_wake = second.next_wake.or(info.next_wake);
         }
+        self.sync_focus();
         let mut out = FrameInfo { repainted: info.repainted, ..Default::default() };
         let tick = self.js.tick_info();
         out.continuous = info.animating || tick.wants_frame || self.engine.borrow().needs_update() || flinging;

@@ -1332,7 +1332,9 @@ fn date_input_show_picker_opens_a_calendar() {
          globalThis.popup = document.body.lastElementChild;
          globalThis.title = popup.children[0].textContent;",
     );
-    assert_eq!(s(&mut r, "title"), "2024-05");
+    // The month heading is a live region now, and it says the month in words rather than ISO digits
+    // so a screen reader announces "May 2024".
+    assert_eq!(s(&mut r, "title"), "May 2024");
 }
 
 #[test]

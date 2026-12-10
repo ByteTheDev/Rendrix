@@ -170,9 +170,20 @@ pub struct Document {
     pub inline_container_units: bool,
     /// Bumped whenever a node leaves its parent (lets wrapper caches know to re-check connectivity).
     pub detach_epoch: u64,
+    /// Bumped for attribute, text and child-list mutations — the changes that can alter the shape
+    /// or the semantics of the accessibility tree. Hover and other style-only state changes do not
+    /// bump it, so consumers can sync semantics without paying for every pointer move.
+    pub tree_epoch: u64,
     /// Last input modality: true for keyboard/a11y/programmatic focus (shows `:focus-visible`),
     /// false for pointer focus. Set by the window driver before `set_focus`.
     pub focus_modality_keyboard: bool,
+    /// Elements that held focus earlier, most recent last (bounded). A structural change that
+    /// removes the focused element restores focus from here, and so does closing a dialog the
+    /// app opened from a control.
+    focus_trail: Vec<NodeId>,
+    /// The focused element, or `None`. `Document::focused` reads this instead of scanning the
+    /// tree, so focus queries cost O(depth) rather than O(nodes).
+    focused_node: Option<NodeId>,
 }
 
 impl Default for Document {
@@ -214,7 +225,10 @@ impl Document {
             inline_viewport_units: false,
             inline_container_units: false,
             detach_epoch: 0,
+            tree_epoch: 0,
             focus_modality_keyboard: true,
+            focus_trail: Vec::new(),
+            focused_node: None,
         }
     }
 
@@ -882,6 +896,17 @@ impl Document {
     }
 
     pub fn set_focus(&mut self, target: Option<NodeId>) {
+        let previous = self.focused();
+        if previous != target {
+            if let Some(p) = previous {
+                self.focus_trail.retain(|n| *n != p);
+                self.focus_trail.push(p);
+                if self.focus_trail.len() > 32 {
+                    self.focus_trail.remove(0);
+                }
+            }
+        }
+        self.focused_node = target;
         let want_within: HashSet<NodeId> = target.map(|t| self.event_path(t).into_iter().collect()).unwrap_or_default();
         let visible = self.focus_modality_keyboard;
         for n in self.depth_first(self.root) {
@@ -900,20 +925,75 @@ impl Document {
     }
 
     pub fn focused(&self) -> Option<NodeId> {
-        self.depth_first(self.root).into_iter().find(|n| self.element(*n).is_some_and(|e| e.flags.focus))
+        let id = self.focused_node?;
+        if self.is_connected(id) && self.element(id).is_some_and(|e| e.flags.focus) {
+            Some(id)
+        } else {
+            None
+        }
     }
 
-    /// Can this element receive keyboard focus?
-    pub fn is_focusable(&self, id: NodeId) -> bool {
+    /// The elements that held focus before the current one, oldest first.
+    pub fn focus_trail(&self) -> &[NodeId] {
+        &self.focus_trail
+    }
+
+    /// A structural change can delete the focused element (or a dialog containing it). When the
+    /// element that held focus is no longer in the document, move focus to the newest trail entry
+    /// that still exists and can take focus, the way a browser returns focus to the control that
+    /// opened a closing dialog. An explicit `blur` leaves focus on nothing and is not undone here.
+    pub fn repair_focus(&mut self) -> Option<NodeId> {
+        let owner = self.focused_node?;
+        if self.is_connected(owner) {
+            return None;
+        }
+        if let Some(e) = self.element_mut(owner) {
+            e.flags.focus = false;
+            e.flags.focus_visible = false;
+            e.flags.focus_within = false;
+        }
+        self.focused_node = None;
+        let trail = self.focus_trail.clone();
+        let restore = trail.into_iter().rev().find(|n| *n != owner && self.is_connected(*n) && self.is_focusable(*n));
+        if let Some(n) = restore {
+            self.set_focus(Some(n));
+        }
+        restore
+    }
+
+    fn natively_focusable(&self, id: NodeId) -> bool {
         let Some(e) = self.element(id) else { return false };
-        if self.has_attr(id, "disabled") {
+        match e.tag.as_str() {
+            "button" | "input" | "select" | "textarea" => self.get_attr(id, "type") != Some("hidden"),
+            "a" | "area" => self.has_attr(id, "href"),
+            "summary" | "iframe" => true,
+            "audio" | "video" => self.has_attr(id, "controls"),
+            _ => self.get_attr(id, "contenteditable").is_some_and(|v| v.trim().to_ascii_lowercase() != "false"),
+        }
+    }
+
+    fn tabindex(&self, id: NodeId) -> Option<i32> {
+        self.get_attr(id, "tabindex").and_then(|t| t.trim().parse::<i32>().ok())
+    }
+
+    /// Can this element take focus at all? A `tabindex` of any value (including `-1`) makes an
+    /// element programmatically focusable; click and assistive-technology focus use this.
+    pub fn is_focusable(&self, id: NodeId) -> bool {
+        if self.element(id).is_none() || self.has_attr(id, "disabled") {
             return false;
         }
-        if let Some(t) = self.get_attr(id, "tabindex") {
-            return t.trim().parse::<i32>().map(|n| n >= 0).unwrap_or(false);
+        self.get_attr(id, "tabindex").is_some() || self.natively_focusable(id)
+    }
+
+    /// Is this element in the Tab order? `tabindex="-1"` is focusable but skipped by Tab.
+    pub fn is_tab_focusable(&self, id: NodeId) -> bool {
+        if !self.is_focusable(id) {
+            return false;
         }
-        matches!(e.tag.as_str(), "button" | "input" | "select" | "textarea") && self.get_attr(id, "type") != Some("hidden")
-            || (e.tag == "a" && self.has_attr(id, "href"))
+        match self.tabindex(id) {
+            Some(t) => t >= 0,
+            None => true,
+        }
     }
 
     pub fn is_text_control(&self, id: NodeId) -> bool {
@@ -942,6 +1022,7 @@ impl Document {
     /// A child list changed: the parent's own style and (if structural selectors exist) its children's
     /// styles may change; the engine decides how deep to go.
     pub fn mark_child_list_dirty(&mut self, id: NodeId) {
+        self.tree_epoch += 1;
         self.mark_state_dirty(id);
     }
 
@@ -970,6 +1051,7 @@ impl Document {
     }
 
     fn touch(&mut self, id: NodeId, layout_only: bool) {
+        self.tree_epoch += 1;
         if matches!(self.tag(id), Some("style") | Some("link")) || self.node(id).parent.is_some_and(|p| self.tag(p) == Some("style")) {
             self.sheets_dirty = true;
         }
