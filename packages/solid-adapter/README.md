@@ -50,12 +50,6 @@ rendering needs engine support and is out of scope.
 
 ## Divergences and limits
 
-- **Console noise on delegated clicks.** Solid redefines `currentTarget` as a getter-only
-  accessor on the in-flight event; the prelude's strict-mode dispatch then throws `no setter
-  for property` while cleaning up *after* every listener has run. Clicks work and state
-  updates — the `[error] __rendrix_dispatch` line is benign noise. The engine-side fix is a
-  one-liner in `prelude/events.js` (`event.currentTarget = null` → tolerant assignment);
-  until then it is documented here, not hidden.
 - **No SSR / hydration.** `renderToString`/`hydrate` exist in `solid-js/web` but there is no
   Rendrix host for them; only `render` is re-exported.
 - **No TSX pragma.** `buildApp` pins `jsxImportSource` to `rendrix`, so `.tsx` always
