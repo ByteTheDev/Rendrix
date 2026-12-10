@@ -217,7 +217,8 @@ const ON_EVENTS = ['click', 'dblclick', 'mousedown', 'mouseup', 'mousemove', 'mo
   'pointerdown', 'pointerup', 'pointermove', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'pointercancel',
   'keydown', 'keyup', 'keypress', 'input', 'change', 'submit', 'reset', 'focus', 'blur', 'focusin', 'focusout', 'wheel', 'scroll',
   'load', 'error', 'abort', 'resize', 'select', 'invalid', 'drag', 'drop', 'touchstart', 'touchend', 'touchmove', 'animationend', 'transitionend',
-  'beforeunload', 'unload', 'hashchange', 'popstate', 'message', 'visibilitychange', 'readystatechange'];
+  'beforeunload', 'unload', 'hashchange', 'popstate', 'message', 'visibilitychange', 'readystatechange',
+  'progress', 'loadstart', 'loadend', 'timeout'];
 for (const type of ON_EVENTS) {
   Object.defineProperty(EventTarget.prototype, 'on' + type, {
     configurable: true,

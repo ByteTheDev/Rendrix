@@ -115,6 +115,35 @@
   by the engine itself — no renderer changes — and its computed-style list shows only the properties
   this engine implements.
 
+- **`localStorage` is durable.** Local storage is one SQLite database per app
+  (`%LOCALAPPDATA%\Rendrix\<app>\storage.db`; `$XDG_DATA_HOME`/`~/.local/share` elsewhere) instead of
+  a JSON file rewritten on every write. Every mutation is a transaction on a WAL database with
+  `synchronous = FULL`, so a value is on disk before `setItem` returns: a process killed at any point
+  reads back exactly what it was told was saved, never a half-written file. A test spawns a child
+  that writes and then aborts mid-run, and a second process reads the values back. SQLite is compiled
+  from its bundled C source, so no system library is required on any target; `rusqlite` has no wasm32
+  backend, so the web target keeps its in-memory areas. 5 MiB per app, counted as UTF-8 bytes over
+  keys and values, is enforced with a `QuotaExceededError`, and `rendrix.store.quota` /
+  `rendrix.store.usage()` report the limit and current usage on every target. A pre-existing
+  `localStorage.json` is imported once and renamed `localStorage.json.imported`; a corrupt database or
+  a refused write leaves the app running and tells script instead of pretending it saved. New
+  [docs/STORAGE.md](docs/STORAGE.md) documents the file, the quota and the crash model.
+- **`XMLHttpRequest` (XHR 2.0).** `open`/`send`/`setRequestHeader`/`getResponseHeader`/
+  `getAllResponseHeaders`/`overrideMimeType`/`abort`, `readyState` 0 to 1 to 2 to 3 to 4 with
+  `readystatechange` and the `loadstart`/`progress`/`load`/`error`/`abort`/`timeout`/`loadend`
+  sequence (plus `xhr.upload` events when a body is sent), `responseType` `""`/`text`/`json`/
+  `arraybuffer`/`blob`, `status`/`statusText`/`responseURL`/`responseXML` and a configurable
+  `timeout`. It rides the same host request as `fetch`, so `permissions.network`, `data:` URLs and
+  bundled asset paths behave identically, and forbidden request headers are dropped as a browser
+  drops them. Gaps, all in the compatibility matrix: synchronous requests throw `NotSupportedError`
+  (they would stall the frame loop), the transport buffers so states 2 and 3 arrive with the body,
+  `responseType = "document"` is ignored, and workers still do not define XHR.
+
+### Changed
+- **Local storage format.** `localStorage` moved from `localStorage.json` to `storage.db` (SQLite), and
+  the old file is imported on first start. Storage writes now fail loudly (`QuotaExceededError`,
+  `UnknownError`) instead of being silently dropped.
+
 ### Added
 - **Shrink-to-fit tables and `table-layout` (R3.3).** `width` accepts the `fit-content` keyword and
   layout resolves it: a box takes `max(min-content, min(available, max-content))` measured from its

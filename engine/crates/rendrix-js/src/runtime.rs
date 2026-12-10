@@ -65,7 +65,16 @@ impl JsRuntime {
     /// Native runtime on the bundled QuickJS engine.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> Result<JsRuntime, JsError> {
-        Self::new_with_engine(engine, app_name, permissions, |host| Ok(Box::new(QuickJsEngine::new(host)?) as Box<dyn JsEngine>))
+        Self::build(engine, app_name, permissions, true)
+    }
+
+    /// A runtime with no durable storage and no data-directory side effects (tests and benchmarks).
+    pub fn in_memory(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> Result<JsRuntime, JsError> {
+        Self::build(engine, app_name, permissions, false)
+    }
+
+    fn build(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions, durable: bool) -> Result<JsRuntime, JsError> {
+        Self::new_with_engine_durable(engine, app_name, permissions, durable, |host| Ok(Box::new(QuickJsEngine::new(host)?) as Box<dyn JsEngine>))
     }
 
     /// Runtime on any [`JsEngine`]: `make_engine` receives the host the engine must route
@@ -76,7 +85,17 @@ impl JsRuntime {
         permissions: Permissions,
         make_engine: impl FnOnce(Rc<RefCell<DomHost>>) -> Result<Box<dyn JsEngine>, JsError>,
     ) -> Result<JsRuntime, JsError> {
-        let host = Rc::new(RefCell::new(DomHost::new(engine.clone(), app_name, permissions)));
+        Self::new_with_engine_durable(engine, app_name, permissions, true, make_engine)
+    }
+
+    fn new_with_engine_durable(
+        engine: Rc<RefCell<Engine>>,
+        app_name: &str,
+        permissions: Permissions,
+        durable: bool,
+        make_engine: impl FnOnce(Rc<RefCell<DomHost>>) -> Result<Box<dyn JsEngine>, JsError>,
+    ) -> Result<JsRuntime, JsError> {
+        let host = Rc::new(RefCell::new(DomHost::build(engine.clone(), app_name, permissions, durable)));
         let mut js: Box<dyn JsEngine> = make_engine(host.clone())?;
         let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n}})(globalThis);");
         js.eval_script("rendrix:prelude", &prelude)?;

@@ -197,11 +197,31 @@ pub struct HttpRequest {
 
 pub type HttpBackend = Rc<dyn Fn(HttpRequest)>;
 
+/// Size limit for one app's `localStorage`: 5 MiB of UTF-8 bytes counted over every key and value,
+/// the quota a browser gives one origin. Enforced on every write (see docs/STORAGE.md).
+pub const STORAGE_QUOTA: u64 = 5 * 1024 * 1024;
+
+/// Durable backing for storage on the web target. The engine runs in a worker, which has no Web
+/// Storage of its own, so `rendrix-web` installs a mirror that forwards every mutation to the page
+/// and seeds both areas at startup. Native builds commit to SQLite instead (see [`crate::store`]).
+pub trait WebStorage {
+    fn set(&mut self, area: &str, key: &str, value: &str);
+    fn remove(&mut self, area: &str, key: &str);
+    fn clear(&mut self, area: &str);
+}
+
 #[derive(Default)]
 struct Storage {
     local: BTreeMap<String, String>,
     session: BTreeMap<String, String>,
-    path: Option<PathBuf>,
+    /// Native only: the SQLite database behind `localStorage`. `None` when persistence is disabled
+    /// (tests, `disable_storage_persistence`) or the file could not be opened — then storage still
+    /// works for the life of the process and the app is told nothing, as a browser with storage
+    /// blocked would.
+    #[cfg(not(target_arch = "wasm32"))]
+    db: Option<crate::store::Store>,
+    /// Web only: the page-backed mirror behind both areas.
+    web: Option<Box<dyn WebStorage>>,
 }
 
 impl Storage {
@@ -212,23 +232,78 @@ impl Storage {
             &mut self.local
         }
     }
-    fn persist(&self) {
-        // The web target keeps storage in memory only (a browser-localStorage hook is follow-up
-        // work); the file write below is native-only.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(p) = &self.path {
-                if let Some(dir) = p.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = std::fs::write(p, serde_json::to_string(&self.local).unwrap_or_default());
+
+    /// Bytes the `local` area holds: every key plus value, UTF-8 (the quota's unit).
+    fn local_bytes(&self) -> u64 {
+        self.local.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum()
+    }
+
+    /// Store one pair. Fails (and leaves memory and disk untouched) on quota or I/O, so script sees
+    /// a `QuotaExceededError`/`UnknownError` instead of a value that silently never persisted.
+    fn put(&mut self, area: &str, key: String, value: String) -> Result<(), String> {
+        if area != "session" {
+            let replaced = self.local.get(&key).map(|v| (key.len() + v.len()) as u64).unwrap_or(0);
+            let total = self.local_bytes().saturating_sub(replaced) + (key.len() + value.len()) as u64;
+            if total > STORAGE_QUOTA {
+                return Err(format!(
+                    "QuotaExceededError: localStorage holds {} of {STORAGE_QUOTA} bytes; '{key}' needs {} more",
+                    total - (key.len() + value.len()) as u64,
+                    (key.len() + value.len()) as u64
+                ));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = &self.path;
+        #[cfg(not(target_arch = "wasm32"))]
+        if area != "session" {
+            if let Some(db) = &mut self.db {
+                db.put(&key, &value).map_err(|e| e.message(&key))?;
+            }
         }
+        self.area(area).insert(key.clone(), value.clone());
+        if let Some(web) = &mut self.web {
+            web.set(area, &key, &value);
+        }
+        Ok(())
     }
+
+    fn remove(&mut self, area: &str, key: &str) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if area != "session" {
+            if let Some(db) = &mut self.db {
+                db.remove(key).map_err(|e| e.message(key))?;
+            }
+        }
+        self.area(area).remove(key);
+        if let Some(web) = &mut self.web {
+            web.remove(area, key);
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self, area: &str) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if area != "session" {
+            if let Some(db) = &mut self.db {
+                db.clear().map_err(|e| e.message(""))?;
+            }
+        }
+        self.area(area).clear();
+        if let Some(web) = &mut self.web {
+            web.clear(area);
+        }
+        Ok(())
+    }
+}
+
+/// `<base>/Rendrix/<app>`: the per-app data directory. `RENDRIX_STORAGE_DIR` overrides the base so
+/// tests and portable installs can keep an app's state next to it.
+#[cfg(not(target_arch = "wasm32"))]
+fn storage_dir(app_name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("RENDRIX_STORAGE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    let safe: String = app_name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    Some(base.join("Rendrix").join(safe))
 }
 
 pub struct DomHost {
@@ -380,25 +455,57 @@ fn rect_val(r: Option<[f32; 4]>) -> Val {
 
 impl DomHost {
     pub fn new(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> DomHost {
+        DomHost::build(engine, app_name, permissions, true)
+    }
+
+    /// A host with no durable storage and no data-directory side effects (tests and benchmarks).
+    pub fn in_memory(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> DomHost {
+        DomHost::build(engine, app_name, permissions, false)
+    }
+
+    pub(crate) fn build(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions, durable: bool) -> DomHost {
         let (fetch_tx, fetch_rx) = channel();
         let (cookie_tx, cookie_rx) = channel();
-        // `mut` is needed only where the file-backed store is wired up (native).
+        // `mut` is needed only where a durable store is wired up (native, or the web hook).
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut storage = Storage::default();
-        // Native-only: localStorage lives in the per-user data directory, keyed by app name. The
-        // web target keeps storage in memory (browser-localStorage hook is follow-up work).
+        // Native: localStorage is a SQLite database in the per-user data directory, keyed by app
+        // name (see `crate::store` and docs/STORAGE.md). The web target installs a page-backed
+        // mirror instead (see `install_web_storage`).
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-            if let Some(base) = base {
-                let safe: String = app_name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-                let p = base.join("Rendrix").join(safe).join("localStorage.json");
-                if let Ok(text) = std::fs::read_to_string(&p) {
-                    if let Ok(m) = serde_json::from_str(&text) {
-                        storage.local = m;
+        if let Some(dir) = durable.then(|| storage_dir(app_name)).flatten() {
+            match crate::store::Store::open(&dir.join("storage.db")) {
+                Ok(mut db) => {
+                    // One-time import of the JSON file the previous format wrote. Existing keys win,
+                    // and the file is renamed only after the transaction commits, so a crash in the
+                    // middle repeats the (idempotent) import next start instead of losing data.
+                    if !db.marked("legacy-json") {
+                        let legacy = dir.join("localStorage.json");
+                        match std::fs::read_to_string(&legacy) {
+                            Ok(text) => match serde_json::from_str::<BTreeMap<String, String>>(&text) {
+                                Ok(entries) => match db.import(&entries) {
+                                    Ok(n) => {
+                                        let _ = std::fs::rename(&legacy, dir.join("localStorage.json.imported"));
+                                        let _ = db.mark("legacy-json");
+                                        eprintln!("rendrix: imported {n} localStorage entries from localStorage.json");
+                                    }
+                                    Err(e) => eprintln!("rendrix: could not import {}: {}", legacy.display(), e.message("")),
+                                },
+                                Err(e) => {
+                                    eprintln!("rendrix: {} is not readable ({e}); kept as localStorage.json.unreadable", legacy.display());
+                                    let _ = std::fs::rename(&legacy, dir.join("localStorage.json.unreadable"));
+                                    let _ = db.mark("legacy-json");
+                                }
+                            },
+                            Err(_) => {
+                                let _ = db.mark("legacy-json");
+                            }
+                        }
                     }
+                    storage.local = db.load().unwrap_or_default();
+                    storage.db = Some(db);
                 }
-                storage.path = Some(p);
+                Err(e) => eprintln!("rendrix: localStorage will not survive this run: {e}"),
             }
         }
         DomHost {
@@ -646,9 +753,21 @@ impl DomHost {
         }
     }
 
-    /// Disable persistence of localStorage (tests).
+    /// Disable persistence of localStorage (tests): values live in memory only.
     pub fn disable_storage_persistence(&mut self) {
-        self.storage.path = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.storage.db = None;
+        }
+        self.storage.web = None;
+    }
+
+    /// Install the web target's page-backed store and seed both areas from it, before the app's
+    /// script runs (`rendrix-web` reads the page's `localStorage`/`sessionStorage` at mount).
+    pub fn install_web_storage(&mut self, backend: Box<dyn WebStorage>, local: Vec<(String, String)>, session: Vec<(String, String)>) {
+        self.storage.local = local.into_iter().collect();
+        self.storage.session = session.into_iter().collect();
+        self.storage.web = Some(backend);
     }
 
     pub fn now_ms(&self) -> f64 {
@@ -1928,30 +2047,22 @@ impl Host for DomHost {
             // ---- storage ----
             "storage_get" => self.storage.area(&s(a, 0)).get(&s(a, 1)).cloned().map(Val::Str).unwrap_or(Val::Null),
             "storage_set" => {
-                let area = s(a, 0);
-                self.storage.area(&area).insert(s(a, 1), s(a, 2));
-                if area != "session" {
-                    self.storage.persist();
-                }
+                let (area, key, value) = (s(a, 0), s(a, 1), s(a, 2));
+                self.storage.put(&area, key, value)?;
                 Val::Undefined
             }
             "storage_remove" => {
-                let area = s(a, 0);
-                self.storage.area(&area).remove(&s(a, 1));
-                if area != "session" {
-                    self.storage.persist();
-                }
+                let (area, key) = (s(a, 0), s(a, 1));
+                self.storage.remove(&area, &key)?;
                 Val::Undefined
             }
             "storage_clear" => {
                 let area = s(a, 0);
-                self.storage.area(&area).clear();
-                if area != "session" {
-                    self.storage.persist();
-                }
+                self.storage.clear(&area)?;
                 Val::Undefined
             }
             "storage_keys" => Val::List(self.storage.area(&s(a, 0)).keys().cloned().map(Val::Str).collect()),
+            "storage_quota" => Val::Num(STORAGE_QUOTA as f64),
             // ---- network ----
             "fetch_start" => {
                 let headers: Vec<(String, String)> = match a.get(3) {
@@ -2605,9 +2716,8 @@ mod host_tests {
     fn host() -> DomHost {
         let doc = rendrix_dom::Document::parse("<html><body><p>x</p></body></html>");
         let engine = Engine::with_document(doc, Box::new(rendrix_core::MapAssets::default()));
-        let mut h = DomHost::new(std::rc::Rc::new(RefCell::new(engine)), "test-app", Permissions::allow_all());
+        let mut h = DomHost::in_memory(std::rc::Rc::new(RefCell::new(engine)), "test-app", Permissions::allow_all());
         h.echo_console = false;
-        h.disable_storage_persistence();
         h
     }
 

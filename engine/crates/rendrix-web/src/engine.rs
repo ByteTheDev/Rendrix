@@ -32,6 +32,12 @@ extern "C" {
     fn error_info(e: &JsValue) -> js_sys::Array;
     #[wasm_bindgen(js_name = doFetch)]
     pub fn do_fetch(url: &str, method: &str, headers: &js_sys::Array, body: &JsValue) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = storageSet)]
+    pub fn storage_set(area: &str, key: &str, value: &str);
+    #[wasm_bindgen(js_name = storageRemove)]
+    pub fn storage_remove(area: &str, key: &str);
+    #[wasm_bindgen(js_name = storageClear)]
+    pub fn storage_clear(area: &str);
 
     pub type ModuleLoader;
     #[wasm_bindgen(constructor)]
@@ -46,6 +52,22 @@ extern "C" {
     fn pending(this: &ModuleLoader) -> u32;
     #[wasm_bindgen(method, js_name = takeErrors)]
     fn take_errors(this: &ModuleLoader) -> js_sys::Array;
+}
+
+/// The page's own `localStorage`/`sessionStorage`, reached through `capture.js`: this code runs in a
+/// worker, which has no Web Storage, so every mutation is forwarded to the page that seeded us.
+pub struct PageStorage;
+
+impl rendrix_js::host::WebStorage for PageStorage {
+    fn set(&mut self, area: &str, key: &str, value: &str) {
+        storage_set(area, key, value);
+    }
+    fn remove(&mut self, area: &str, key: &str) {
+        storage_remove(area, key);
+    }
+    fn clear(&mut self, area: &str) {
+        storage_clear(area);
+    }
 }
 
 fn to_val(v: &JsValue) -> Val {

@@ -134,9 +134,9 @@ real WebGL shaders/framebuffers. This is not a full 3D engine.
 The same engine compiled to wasm runs in a Worker using the browser's JS engine. Pointer/touch/keyboard/IME,
 fetch, canvas and rendering work under SwiftShader WebGPU. The renderer now has a WebGL2 fallback
 (uniform-backed instances and polygon clip, selected from device limits) covered by a native
-downlevel-limits pixel test; a browser run without WebGPU is still unrecorded. Open: browser-backed
-WebSocket/Workers/localStorage persistence, static import cycles, and a runaway-script interrupt
-(native QuickJS has a 5 s/task budget).
+downlevel-limits pixel test; a browser run without WebGPU is still unrecorded. Storage now persists
+through the page's own `localStorage`/`sessionStorage`. Open: browser-backed WebSocket/Workers, static
+import cycles, and a runaway-script interrupt (native QuickJS has a 5 s/task budget).
 
 ## Phase 4 — JavaScript and TypeScript parity
 

@@ -141,7 +141,7 @@ addMessageListener('message', async (e) => {
     try {
       await wasmReady;
       if (wasmError) throw wasmError;
-      app = await start(m.canvas, m.bundle, m.w, m.h, m.dpr, m.permission);
+      app = await start(m.canvas, m.bundle, m.w, m.h, m.dpr, m.permission, m.storage ? JSON.stringify(m.storage) : '');
       post({ t: 'ready', adapter: app.adapter() });
       for (const q of early.splice(0)) handle(q);
       settle = 5;

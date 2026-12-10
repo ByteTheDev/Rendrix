@@ -48,6 +48,17 @@ export function makeNative(call) {
   return (...a) => call(a);
 }
 
+/** Web Storage write-through: the page owns the real `localStorage`/`sessionStorage`. */
+export function storageSet(area, key, value) {
+  if (realPost) realPost({ t: 'storage', area, key, value });
+}
+export function storageRemove(area, key) {
+  if (realPost) realPost({ t: 'storage', area, key, value: null });
+}
+export function storageClear(area) {
+  if (realPost) realPost({ t: 'storageClear', area });
+}
+
 /** Unhandled promise rejections (the page-level event; the app cannot swallow it). */
 export function installRejectionListener(cb) {
   if (!realAdd) return;
