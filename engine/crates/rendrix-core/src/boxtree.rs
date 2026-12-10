@@ -251,6 +251,21 @@ impl<'a> Builder<'a> {
             }
         }
 
+        // An auto-width float shrinks to fit its content (CSS 2.1 §10.3.5). `float` does
+        // nothing inside a flex or grid container, so a layout item is left alone.
+        if style.float != rendrix_css::Float::None && style.width == Dim::Auto && !Self::is_replaced(tag) {
+            let layout_item = engine
+                .doc
+                .parent(id)
+                .and_then(|p| engine.style_of(p))
+                .is_some_and(|ps| matches!(ps.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
+            if !layout_item {
+                let mut s = (*style).clone();
+                s.width = Dim::FitContent;
+                style = Arc::new(s);
+            }
+        }
+
         if matches!(style.display, Display::TableCell | Display::TableCaption) {
             if let Some(placed) = self.place_table_item(id, &style) {
                 style = placed;

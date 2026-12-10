@@ -1570,6 +1570,8 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
             // is what lets text start at the top of the block and flow *beside* the float.
             let mut pull = 0.0f32;
             let (mut left_bottom, mut right_bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            // Floats placed in this block so far: floats pack side by side on a line.
+            let mut placed: Vec<FloatRect> = Vec::new();
             for (id, _, _) in kids {
                 let Some(st) = parent.children.iter().find(|c| c.id == id).map(|c| c.style.clone()) else { continue };
                 let floating = st.float != Float::None;
@@ -1587,14 +1589,17 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
                     push += dy;
                 }
                 match st.float {
-                    Float::Left => {
-                        b.x = cx;
-                        left_bottom = left_bottom.max(b.y + b.height);
-                        pull += b.height;
-                    }
-                    Float::Right => {
-                        b.x = cx + cw - b.width;
-                        right_bottom = right_bottom.max(b.y + b.height);
+                    Float::Left | Float::Right => {
+                        // The in-flow y the float would have without the siblings above it: a
+                        // float starts from the top of the block, not below the previous float.
+                        let (x, y) = place_float(b.width, b.height, b.y - push - pull, st.float, &placed, cx, cw);
+                        b.x = x;
+                        b.y = y;
+                        placed.push(FloatRect { x, y, w: b.width, h: b.height });
+                        match st.float {
+                            Float::Left => left_bottom = left_bottom.max(y + b.height),
+                            _ => right_bottom = right_bottom.max(y + b.height),
+                        }
                         pull += b.height;
                     }
                     Float::None => {}
@@ -1632,6 +1637,56 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
     }
 
     adjust(tree, out)
+}
+
+/// A placed float, in containing-block coordinates.
+#[derive(Debug, Clone, Copy)]
+struct FloatRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Where a float of `w` x `h` goes: the highest line at or below `top` with room for it on its
+/// side, beside the floats already placed (CSS 2.1 float placement — a float's top is never
+/// above an earlier float's top, and it takes the first gap on that line that fits).
+fn place_float(w: f32, h: f32, top: f32, side: rendrix_css::Float, placed: &[FloatRect], cx: f32, cw: f32) -> (f32, f32) {
+    use rendrix_css::Float;
+    let left = side == Float::Left;
+    // Candidate lines: the float's own in-flow top, and the bottom edge of every float that
+    // could still be in the way.
+    let mut lines: Vec<f32> = vec![top];
+    lines.extend(placed.iter().filter(|p| p.y + p.h > top).map(|p| p.y + p.h));
+    lines.sort_by(f32::total_cmp);
+    lines.dedup();
+    for y in lines {
+        let mut x = if left { cx } else { cx + cw - w };
+        // Slide along the line past every float that overlaps it vertically.
+        for _ in 0..64 {
+            let mut blocked = false;
+            for p in placed {
+                if p.y < y + h && p.y + p.h > y {
+                    let overlaps = p.x < x + w && x < p.x + p.w;
+                    if overlaps {
+                        x = if left { p.x + p.w } else { p.x - w };
+                        blocked = true;
+                    }
+                }
+            }
+            if !blocked {
+                break;
+            }
+        }
+        let fits = if left { x + w <= cx + cw + 0.01 } else { x >= cx - 0.01 };
+        if fits {
+            return (x, y);
+        }
+    }
+    // No line has room: under the last float on this side.
+    let (x, y) = (if left { cx } else { cx + cw - w }, top);
+    let bottom = placed.iter().map(|p| p.y + p.h).fold(top, f32::max);
+    (x, bottom)
 }
 
 /// Give the text inside a block that sits next to floats the exclusion bands its lines flow

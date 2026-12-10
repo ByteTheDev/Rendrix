@@ -34,6 +34,15 @@
   and declared cell widths with no content floor, and the undeclared ones share the remaining width
   equally.
 
+### Added
+- **Floats pack side by side, and shrink to their content (R3.3).** A float now takes the highest
+  line where its side has room beside the floats already placed, so several floats fit one line
+  until the block's width runs out instead of each one starting a new line below the last; a
+  float's top is never above an earlier float's top. `clear` still drops a box below every
+  preceding float on its side. An auto-width float shrinks to fit its content instead of sizing
+  like a block. What remains is the containing-block boundary: floats still do not narrow the
+  lines of a sibling block.
+
 ### Fixed
 - **React adapter integration test (R5.1).** `packages/react-adapter`'s headless matrix now runs green,
   all 16 steps. The failure was in the test, not the adapter: its first step asserted the `Suspense`
