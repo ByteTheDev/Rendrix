@@ -123,6 +123,7 @@ function handle(m) {
       break;
     case 'pad': app.set_gamepad(m.i, m.id, Float32Array.from(m.buttons), Float32Array.from(m.axes)); break;
     case 'padOff': app.clear_gamepad(m.i); break;
+    case 'prefs': app.set_media_prefs(!!m.reducedMotion, !!m.contrastMore, !!m.contrastLess); break;
     case 'notification': app.notification_event(m.id, m.k); break;
     case 'permission': app.set_notification_permission(m.v); break;
     case 'eval': post({ t: 'evalResult', id: m.id, value: app.eval(m.expr) }); break;
@@ -141,7 +142,7 @@ addMessageListener('message', async (e) => {
     try {
       await wasmReady;
       if (wasmError) throw wasmError;
-      app = await start(m.canvas, m.bundle, m.w, m.h, m.dpr, m.permission);
+      app = await start(m.canvas, m.bundle, m.w, m.h, m.dpr, m.permission, JSON.stringify(m.prefs || {}));
       post({ t: 'ready', adapter: app.adapter() });
       for (const q of early.splice(0)) handle(q);
       settle = 5;

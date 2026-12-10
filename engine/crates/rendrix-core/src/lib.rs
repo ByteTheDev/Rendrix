@@ -123,6 +123,9 @@ pub struct Engine {
     pub viewport: (f32, f32),
     pub scale: f32,
     pub dark: bool,
+    /// The user's "reduce motion" preference, what `@media (prefers-reduced-motion: reduce)`
+    /// matches against. The platform owns the real value (an OS setting, or the browser's).
+    pub reduced_motion: bool,
     /// Safe-area insets (top, right, bottom, left) in CSS px, exposed as `env(safe-area-inset-*)`.
     pub safe_area: [f32; 4],
     /// On-screen keyboard height in CSS px, exposed as `env(keyboard-inset-height)`.
@@ -130,7 +133,7 @@ pub struct Engine {
 
     pub(crate) rules: RuleSet,
     pub(crate) rules_dirty: bool,
-    pub(crate) rules_media_sig: Option<(u32, u32, u32, bool)>,
+    pub(crate) rules_media_sig: Option<(u32, u32, u32, bool, bool)>,
     pub(crate) adopted_sheets: Vec<String>,
     pub(crate) loaded_fonts: HashSet<String>,
     pub(crate) styles: Vec<Option<Arc<ComputedStyle>>>,
@@ -185,6 +188,7 @@ impl Engine {
             viewport: (800.0, 600.0),
             scale: 1.0,
             dark: false,
+            reduced_motion: false,
             safe_area: [0.0; 4],
             keyboard_h: 0.0,
             rules: RuleSet::new(),
@@ -246,6 +250,15 @@ impl Engine {
     pub fn set_dark(&mut self, dark: bool) {
         if self.dark != dark {
             self.dark = dark;
+            self.rules_dirty = true;
+        }
+    }
+
+    /// The user's reduced-motion preference: re-filters rules so `@media (prefers-reduced-motion)`
+    /// blocks follow it.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        if self.reduced_motion != reduced {
+            self.reduced_motion = reduced;
             self.rules_dirty = true;
         }
     }

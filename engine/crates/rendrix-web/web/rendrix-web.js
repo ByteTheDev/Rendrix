@@ -94,6 +94,19 @@ export async function mount(target, bundle, options = {}) {
     const h = window.innerHeight - vv.height - vv.offsetTop;
     return h > 80 ? Math.round(h) : 0; // small deltas are browser chrome, not a keyboard
   };
+  // Accessibility preferences: the browser owns them, so it is the page that reads them — an
+  // environment variable on the engine's side would be a lie on the web.
+  const mediaPrefs = () => ({
+    reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
+    contrastMore: matchMedia('(prefers-contrast: more)').matches,
+    contrastLess: matchMedia('(prefers-contrast: less)').matches,
+  });
+  const pushPrefs = () => send({ t: 'prefs', ...mediaPrefs() });
+  for (const q of ['(prefers-reduced-motion: reduce)', '(prefers-contrast: more)', '(prefers-contrast: less)']) {
+    const m = matchMedia(q);
+    on(m, 'change', () => ready && pushPrefs());
+  }
+
   const pushEnv = (extra = {}) => send({ t: 'env', safe: safeArea(), kb: keyboardHeight(), dark: matchMedia('(prefers-color-scheme: dark)').matches, touchPoints: navigator.maxTouchPoints || 0, ...extra });
   const pushSize = () => { const s = sizeNow(); send({ t: 'resize', ...s }); pushEnv(); };
 
@@ -329,6 +342,6 @@ export async function mount(target, bundle, options = {}) {
 
   const s = sizeNow();
   const offscreen = canvas.transferControlToOffscreen();
-  send({ t: 'init', canvas: offscreen, bundle: json, w: s.w, h: s.h, dpr: s.dpr, permission: permission() }, [offscreen]);
+  send({ t: 'init', canvas: offscreen, bundle: json, w: s.w, h: s.h, dpr: s.dpr, permission: permission(), prefs: mediaPrefs() }, [offscreen]);
   return result;
 }

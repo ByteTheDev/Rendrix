@@ -55,6 +55,11 @@
   `data:` URI or a bufferView), `emissiveFactor`, `alphaMode: BLEND` and `doubleSided`. Skinning,
   morph targets, animation, glTF cameras/lights, sparse accessors, Draco/meshopt/KTX2 and external
   `.bin` files are out of scope and are rejected or ignored with a named error.
+- **Web target: `prefers-reduced-motion` and `prefers-contrast` follow the browser.** `matchMedia`
+  answers from the page's own media queries instead of an environment variable, updates when the
+  browser reports a change (a `change` event, no `resize`), and the same preference now re-filters
+  stylesheets, so `@media (prefers-reduced-motion: reduce)` matches. `prefers-contrast` is tracked
+  as `more`/`less`/`no-preference` rather than the previous single boolean.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser

@@ -265,6 +265,19 @@ impl Session {
         Ok(session)
     }
 
+    /// The user's accessibility preferences as the platform sees them — the web target asks the
+    /// browser, native targets start from the environment. `MediaQueryList` listeners fire
+    /// `change` when a value moves.
+    pub fn set_media_prefs(&mut self, reduced_motion: bool, contrast_more: bool, contrast_less: bool) {
+        let host = self.js.host.borrow();
+        let changed = (host.prefs_reduced_motion, host.prefs_contrast_more, host.prefs_contrast_less) != (reduced_motion, contrast_more, contrast_less);
+        drop(host);
+        self.js.host.borrow_mut().set_media_prefs(reduced_motion, contrast_more, contrast_less);
+        if changed {
+            self.js.media_prefs_changed();
+        }
+    }
+
     /// D2 hot swap: validate + commit `changed` (the full bundle.modules map) without
     /// dropping the DOM. Returns re-run entry labels; on Err the session is last-good.
     #[cfg(not(target_arch = "wasm32"))]

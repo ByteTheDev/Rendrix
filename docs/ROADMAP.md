@@ -34,7 +34,7 @@ concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the perf
    first-frame goal (81.0 ms), but no quiet absolute has been recorded.
 2. Mutation latency under 3 ms (120 FPS): residual Taffy re-solve + `InlineContent::key` rehashing.
 3. macOS/Linux validation on real hardware plus the manual screen-reader pass in [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md).
-4. Web-target gaps: browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage, import cycles, runaway-script interrupt.
+4. Web-target gaps: browser verification of the WebGL2 fallback, import cycles, runaway-script interrupt.
 5. Scale measurement: 50k+ nodes and a second machine/GPU.
 6. Compatibility gaps with high web value: `writing-mode`, spatially-varying masks, automatic table
    column sizing.
@@ -134,9 +134,11 @@ real WebGL shaders/framebuffers. This is not a full 3D engine.
 The same engine compiled to wasm runs in a Worker using the browser's JS engine. Pointer/touch/keyboard/IME,
 fetch, canvas and rendering work under SwiftShader WebGPU. The renderer now has a WebGL2 fallback
 (uniform-backed instances and polygon clip, selected from device limits) covered by a native
-downlevel-limits pixel test; a browser run without WebGPU is still unrecorded. Open: browser-backed
-WebSocket/Workers/localStorage persistence, static import cycles, and a runaway-script interrupt
-(native QuickJS has a 5 s/task budget).
+downlevel-limits pixel test; a browser run without WebGPU is still unrecorded. `prefers-reduced-motion`
+and `prefers-contrast` now follow the page's media queries, and adaptive stylesheets follow
+`prefers-reduced-motion` too. Open: browser verification of a real GPU-page load, static import
+cycles, and a runaway-script interrupt (native QuickJS has a 5 s/task budget; the browser's engine
+has none).
 
 ## Phase 4 — JavaScript and TypeScript parity
 

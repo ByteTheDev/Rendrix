@@ -522,6 +522,38 @@ fn resize_observer_and_media_queries_follow_the_viewport() {
     assert_eq!(s(&mut r, "[innerWidth, innerHeight, devicePixelRatio]"), "[250,300,1]");
 }
 
+#[test]
+fn reduced_motion_and_contrast_follow_the_platform() {
+    let mut r = rt("<style>body{margin:0} #a { width: 50px; height: 10px } @media (prefers-reduced-motion: reduce) { #a { width: 10px; height: 10px } }</style><div id=a></div>");
+    run(
+        &mut r,
+        "globalThis.mq = []; globalThis.m = matchMedia('(prefers-reduced-motion: reduce)');
+         mq.push(m.matches); m.addEventListener('change', e => mq.push([e.matches, e.media]));
+         globalThis.more = matchMedia('(prefers-contrast: more)'); globalThis.less = matchMedia('(prefers-contrast: less)');
+         globalThis.none = matchMedia('(prefers-contrast: no-preference)'); globalThis.width = () => getComputedStyle(document.getElementById('a')).width;",
+    );
+    assert_eq!(s(&mut r, "[mq, width()]"), r#"[[false],"50px"]"#);
+    assert_eq!(s(&mut r, "[more.matches, less.matches, none.matches]"), "[false,false,true]");
+
+    // The platform reports "reduce motion" + "more contrast": matchMedia answers and fires a single
+    // change event, and stylesheets re-filter so the reduced-motion block now wins.
+    r.host.borrow_mut().set_media_prefs(true, true, false);
+    r.media_prefs_changed();
+    assert_eq!(s(&mut r, "mq"), r#"[false,[true,"(prefers-reduced-motion: reduce)"]]"#);
+    assert_eq!(s(&mut r, "[more.matches, less.matches, none.matches]"), "[true,false,false]");
+    assert_eq!(s(&mut r, "width()"), "10px");
+
+    // And back: no change event when nothing moved, one when it does.
+    r.host.borrow_mut().set_media_prefs(true, true, false);
+    r.media_prefs_changed();
+    assert_eq!(s(&mut r, "mq.length"), "2");
+    r.host.borrow_mut().set_media_prefs(false, false, true);
+    r.media_prefs_changed();
+    assert_eq!(s(&mut r, "mq"), r#"[false,[true,"(prefers-reduced-motion: reduce)"],[false,"(prefers-reduced-motion: reduce)"]]"#);
+    assert_eq!(s(&mut r, "[more.matches, less.matches, none.matches]"), "[false,true,false]");
+    assert_eq!(s(&mut r, "width()"), "50px");
+}
+
 fn a_resize(r: &mut JsRuntime) {
     run(r, "document.getElementById('a').style.width = '80px';");
     r.run_animation_frame(32.0);
