@@ -90,8 +90,9 @@ timer is cleaned up by `watch`. Build and run it with the CLI:
 ```
 bun install                                                   # workspace links + vue
 node packages/vue-adapter/scripts/vendor.mjs                  # generate src/vendor/vue.js
+mkdir -p .rendrix-shots                                # where the walk-through writes PNGs
 node packages/cli/bin/rendrix.mjs run examples/vue-contacts --headless \
-  --script examples/vue-contacts/e2e.json --screenshot examples/vue-contacts/screenshots/final.png
+  --script examples/vue-contacts/e2e.json --screenshot .rendrix-shots/vue/final.png
 ```
 
 (`rendrix dev examples/vue-contacts` opens the same app in a window.)

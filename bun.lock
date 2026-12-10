@@ -12,21 +12,21 @@
       "name": "rendrix-example-react-contacts",
       "version": "0.0.0",
       "dependencies": {
-        "rendrix-react-adapter": "workspace:*",
+        "rendrix-react-adapter": "0.1.0",
       },
     },
     "examples/solid-contacts": {
       "name": "rendrix-example-solid-contacts",
       "version": "0.0.0",
       "dependencies": {
-        "rendrix-solid-adapter": "workspace:*",
+        "rendrix-solid-adapter": "0.1.0",
       },
     },
     "examples/vue-contacts": {
       "name": "rendrix-example-vue-contacts",
       "version": "0.0.0",
       "dependencies": {
-        "rendrix-vue-adapter": "workspace:*",
+        "rendrix-vue-adapter": "0.1.0",
       },
     },
     "packages/cli": {

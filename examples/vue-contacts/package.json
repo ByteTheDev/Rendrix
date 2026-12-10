@@ -11,6 +11,6 @@
     "test": "node --test test.mjs"
   },
   "dependencies": {
-    "rendrix-vue-adapter": "workspace:*"
+    "rendrix-vue-adapter": "0.1.0"
   }
 }

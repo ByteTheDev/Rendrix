@@ -58,7 +58,10 @@ with the type-check on and replays its `e2e.json` in the real runtime:
 
 ```
 bun install
-node packages/cli/bin/rendrix.mjs run examples/solid-contacts --headless   --script examples/solid-contacts/e2e.json   --screenshot examples/solid-contacts/screenshots/final.png
+mkdir -p .rendrix-shots                       # where the walk-through writes its PNGs
+node packages/cli/bin/rendrix.mjs run examples/solid-contacts --headless \
+  --script examples/solid-contacts/e2e.json \
+  --screenshot .rendrix-shots/solid/final.png
 ```
 
 (`rendrix dev examples/solid-contacts` opens the same app in a window.)

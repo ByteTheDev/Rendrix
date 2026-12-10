@@ -86,7 +86,10 @@ type-check on and replays its `e2e.json` in the real runtime:
 ```
 bun install
 node packages/cli/bin/rendrix.mjs check examples/react-contacts     # type-check (TSX)
-node packages/cli/bin/rendrix.mjs run examples/react-contacts --headless   --script examples/react-contacts/e2e.json   --screenshot examples/react-contacts/screenshots/final.png
+mkdir -p .rendrix-shots                       # where the walk-through writes its PNGs
+node packages/cli/bin/rendrix.mjs run examples/react-contacts --headless \
+  --script examples/react-contacts/e2e.json \
+  --screenshot .rendrix-shots/react/final.png
 ```
 
 (`rendrix dev examples/react-contacts` opens the same app in a window.)

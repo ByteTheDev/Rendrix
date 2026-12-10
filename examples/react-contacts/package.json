@@ -11,6 +11,6 @@
     "test": "node --test test.mjs"
   },
   "dependencies": {
-    "rendrix-react-adapter": "workspace:*"
+    "rendrix-react-adapter": "0.1.0"
   }
 }

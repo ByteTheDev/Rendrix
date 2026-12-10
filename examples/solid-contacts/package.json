@@ -10,6 +10,6 @@
     "test": "node --test test.mjs"
   },
   "dependencies": {
-    "rendrix-solid-adapter": "workspace:*"
+    "rendrix-solid-adapter": "0.1.0"
   }
 }
