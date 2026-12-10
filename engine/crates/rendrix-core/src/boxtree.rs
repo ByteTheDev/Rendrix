@@ -7,7 +7,7 @@
 
 use crate::table::{self, TableSlots};
 use crate::Engine;
-use rendrix_css::{Align, ComputedStyle, Dim, Display, GridLine, RepeatCount, TextAlign, TrackItem, TrackSize, WhiteSpace};
+use rendrix_css::{Align, ComputedStyle, Dim, Display, GridLine, RepeatCount, TableLayout, TextAlign, TrackItem, TrackSize, WhiteSpace};
 use rendrix_dom::{NodeId, NodeKind};
 use rendrix_layout::{InlineContent, InlineRun, LayoutKind, LayoutNode};
 use std::collections::{HashMap, HashSet};
@@ -83,8 +83,13 @@ impl<'a> Builder<'a> {
     fn table_grid_style(&mut self, id: NodeId, style: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
         let mut s = (**style).clone();
         s.display = Display::Grid;
+        // An auto-width table shrinks to fit its columns instead of filling the block.
+        let auto_width = s.width == Dim::Auto;
         if s.grid_template_columns.is_empty() {
-            s.grid_template_columns = table::tracks(&self.table_slots(id).widths);
+            s.grid_template_columns = table::tracks(&self.table_slots(id).widths, s.table_layout, auto_width);
+        }
+        if auto_width {
+            s.width = Dim::FitContent;
         }
         Arc::new(s)
     }
@@ -785,8 +790,12 @@ fn needs_table_rebuild(engine: &Engine, old_root: &LayoutNode, id: NodeId) -> bo
     if slots.spanned {
         return true;
     }
-    let authored = engine.style_of(t).is_some_and(|s| !s.grid_template_columns.is_empty());
-    !authored && find_node(old_root, t as u64).is_some_and(|n| n.style.grid_template_columns != table::tracks(&slots.widths))
+    let Some(table_style) = engine.style_of(t) else { return false };
+    if !table_style.grid_template_columns.is_empty() {
+        return false;
+    }
+    let tracks = table::tracks(&slots.widths, table_style.table_layout, table_style.width == Dim::Auto);
+    find_node(old_root, t as u64).is_some_and(|n| n.style.grid_template_columns != tracks)
 }
 
 fn contains(engine: &Engine, anc: NodeId, desc: NodeId) -> bool {

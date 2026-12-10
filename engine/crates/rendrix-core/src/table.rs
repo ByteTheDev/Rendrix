@@ -2,7 +2,7 @@
 //! are applied (the HTML "forming a table" algorithm), and the column tracks.
 
 use crate::Engine;
-use rendrix_css::{BoxSizing, ComputedStyle, Dim, Display, TrackItem, TrackSize};
+use rendrix_css::{BoxSizing, ComputedStyle, Dim, Display, TableLayout, TrackItem, TrackSize};
 use rendrix_dom::NodeId;
 use std::collections::{HashMap, HashSet};
 
@@ -109,17 +109,31 @@ pub(crate) fn cell_width(style: &ComputedStyle) -> ColumnWidth {
 }
 
 /// Grid tracks for the columns: sized by content, steered by requested widths.
-pub(crate) fn tracks(widths: &[ColumnWidth]) -> Vec<TrackItem> {
+///
+/// `table-layout: fixed` takes the columns from the declarations alone: an explicit width is
+/// used as-is (no content floor) and the columns that declare nothing share the rest equally.
+///
+/// `auto_width` is a table with no `width` of its own: it shrinks to fit (see
+/// `boxtree::table_grid_style`), so a column's declared width is a ceiling over its content
+/// rather than a share of a width the table does not have yet. Percentage columns have no
+/// basis until the table's own width exists, so they size to their content.
+pub(crate) fn tracks(widths: &[ColumnWidth], layout: TableLayout, auto_width: bool) -> Vec<TrackItem> {
     let any_auto = widths.iter().any(|w| w.px.is_none() && w.percent.is_none());
     let content_floor = |max: TrackSize| TrackSize::MinMax(Box::new(TrackSize::MinContent), Box::new(max));
     widths
         .iter()
         .map(|w| {
             TrackItem::Single(match (w.percent, w.px) {
+                (Some(_), _) if auto_width => TrackSize::Auto,
                 (Some(p), _) => TrackSize::Percent(p),
+                (None, Some(px)) if layout == TableLayout::Fixed => TrackSize::Px(px),
+                // An auto-width table treats a declared width as a floor the column may still
+                // grow past for its content (a browser column's width is a minimum preference).
+                (None, Some(px)) if auto_width => TrackSize::MinMax(Box::new(TrackSize::Px(px)), Box::new(TrackSize::Auto)),
                 (None, Some(px)) if any_auto => content_floor(TrackSize::Px(px)),
                 // Every column is sized: share the table width in proportion.
                 (None, Some(px)) => TrackSize::Fr(px.max(1.0)),
+                (None, None) if layout == TableLayout::Fixed => TrackSize::Fr(1.0),
                 (None, None) => TrackSize::Auto,
             })
         })

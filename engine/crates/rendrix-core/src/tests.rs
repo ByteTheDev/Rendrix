@@ -858,6 +858,92 @@ fn table_columns_size_to_their_content() {
 }
 
 #[test]
+fn auto_width_table_shrinks_to_fit_its_columns() {
+    // No `width` on the table: it takes the sum of its columns, not the body width.
+    let e = engine(
+        r#"<table id="t"><colgroup><col width="60"><col width="40"></colgroup><tr><td id="a">a</td><td id="b">b</td></tr></table>"#,
+        "body{margin:0} td{height:10px;padding:0;font-size:0}",
+        800.0,
+        600.0,
+    );
+    let (t, a, b) = (rect(&e, "t"), rect(&e, "a"), rect(&e, "b"));
+    assert!(near(t[2], 100.0), "shrunk to the declared columns, not the 800px body: {t:?}");
+    assert!(near(a[2], 60.0) && near(b[0], 60.0) && near(b[2], 40.0), "{a:?} {b:?}");
+}
+
+#[test]
+fn auto_width_table_sizes_to_its_content() {
+    // Content-sized columns: the table is as wide as the text needs at max-content.
+    let e = engine(
+        r#"<table id="t"><tr><td id="a">wide text here</td></tr></table><span id="ref">wide text here</span>"#,
+        "body{margin:0} table,td{padding:0;margin:0} td,#ref{white-space:nowrap;font-size:13px}",
+        800.0,
+        600.0,
+    );
+    let (t, a, r) = (rect(&e, "t"), rect(&e, "a"), rect(&e, "ref"));
+    assert!(t[2] > 40.0 && t[2] < 300.0, "content-sized, far narrower than the body: {t:?}");
+    assert!(near(t[2], a[2]), "the single column is the table: {t:?} {a:?}");
+    assert!((a[2] - r[2]).abs() < 2.0, "same text as the reference span: {a:?} {r:?}");
+}
+
+#[test]
+fn auto_width_table_clamps_to_a_narrow_container() {
+    // Content wider than the container: the table takes the container, not max-content.
+    let e = engine(
+        r#"<div id="wrap"><table id="t"><tr><td id="a">one two three four five six seven eight</td></tr></table></div>"#,
+        "body{margin:0} #wrap{width:120px} td{padding:0;font-size:13px}",
+        800.0,
+        600.0,
+    );
+    let (t, a) = (rect(&e, "t"), rect(&e, "a"));
+    assert!(near(t[2], 120.0), "min(available, max-content): {t:?}");
+    assert!(near(a[2], 120.0), "the column takes the clamped width: {a:?}");
+    assert!(t[3] > 20.0, "the text wraps inside it: {t:?}");
+}
+
+#[test]
+fn table_layout_fixed_ignores_content_widths() {
+    let e = engine(
+        r#"<table id="t"><colgroup><col width="60"><col></colgroup>
+           <tr><td id="a">a very long cell that would widen its column</td><td id="b">b</td></tr></table>"#,
+        "body{margin:0} #t{table-layout:fixed;width:200px} td{padding:0;height:10px;font-size:0}",
+        800.0,
+        600.0,
+    );
+    let (a, b) = (rect(&e, "a"), rect(&e, "b"));
+    assert!(near(a[2], 60.0), "the declared column keeps its width: {a:?}");
+    assert!(near(b[2], 140.0) && near(b[0], 60.0), "the rest goes to the undeclared column: {b:?}");
+}
+
+#[test]
+fn table_layout_fixed_shares_the_width_equally_without_declarations() {
+    let e = engine(
+        r#"<table id="t"><tr><td id="a">a</td><td id="b">b</td><td id="c">c</td></tr></table>"#,
+        "body{margin:0} #t{table-layout:fixed;width:300px} td{padding:0;height:10px;font-size:0}",
+        800.0,
+        600.0,
+    );
+    let cols: Vec<f32> = ["a", "b", "c"].iter().map(|id| rect(&e, id)[2]).collect();
+    assert!(cols.iter().all(|w| near(*w, 100.0)), "three equal columns: {cols:?}");
+}
+
+#[test]
+fn computed_width_and_table_layout_are_reported() {
+    let e = engine(
+        r#"<table id="t"><tr><td>x</td></tr></table>"#,
+        "body{margin:0} #t{table-layout:fixed}",
+        800.0,
+        600.0,
+    );
+    let t = by_id(&e, "t");
+    // `width` reports the used width (as browsers do), which is the shrink-to-fit result.
+    assert_eq!(e.computed_value(t, "width"), format!("{}px", rect(&e, "t")[2]));
+    let w = rect(&e, "t")[2];
+    assert!(w > 0.0 && w < 24.0, "shrunk to its one short cell, not the 800px body: {w} (font metrics differ per platform)");
+    assert_eq!(e.computed_value(t, "table-layout"), "fixed");
+}
+
+#[test]
 fn table_column_widths_come_from_cols_and_cells() {
     let mut e = engine(
         r#"<table id="t"><colgroup><col id="c1" width="50"><col style="width: 25%"><col></colgroup>

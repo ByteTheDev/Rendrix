@@ -123,6 +123,7 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "column-count" => cp!(column_count),
         "column-width" => cp!(column_width),
         "column-span" => cp!(column_span_all),
+        "table-layout" => cp!(table_layout),
         "columns" => cp!(column_count, column_width),
         "position" => cp!(position),
         "top" => {
@@ -328,6 +329,7 @@ fn apply_inner(
                 Some(v.parse::<u16>().ok().filter(|n| *n >= 1)?)
             };
         }
+        "table-layout" => st.table_layout = TableLayout::parse(v)?,
         "column-width" => {
             st.column_width = if v.eq_ignore_ascii_case("auto") { Dim::Auto } else { non_negative(parse_length(v, cx)?)? };
         }
@@ -414,8 +416,8 @@ fn apply_inner(
         }
         "user-select" => st.user_select = UserSelect::parse(v)?,
         "touch-action" => st.touch_action = parse_touch_action(v)?,
-        "width" => st.width = non_negative(parse_length(v, cx)?)?,
-        "height" => st.height = non_negative(parse_length(v, cx)?)?,
+        "width" => st.width = non_negative(parse_size(v, cx)?)?,
+        "height" => st.height = non_negative(parse_size(v, cx)?)?,
         "min-width" => st.min_width = non_negative(parse_length(v, cx)?)?,
         "min-height" => st.min_height = non_negative(parse_length(v, cx)?)?,
         "max-width" => st.max_width = if v.eq_ignore_ascii_case("none") { Dim::Auto } else { non_negative(parse_length(v, cx)?)? },
@@ -1033,7 +1035,7 @@ fn parse_track(t: &str, cx: &LengthContext) -> Option<TrackSize> {
         Dim::Percent(p) => Some(TrackSize::Percent(p)),
         Dim::Auto => Some(TrackSize::Auto),
         // Mixed calc() in tracks would need layout-time resolution; reject for now.
-        Dim::Calc(..) => None,
+        Dim::Calc(..) | Dim::FitContent => None,
     }
 }
 
@@ -1801,6 +1803,15 @@ mod tests {
         ] {
             assert_eq!(apply(&[("display", kw)]).display, expect, "{kw}");
         }
+        // table-layout.
+        assert_eq!(apply(&[("table-layout", "fixed")]).table_layout, TableLayout::Fixed);
+        assert_eq!(apply(&[("table-layout", "AUTO")]).table_layout, TableLayout::Auto);
+        assert_eq!(apply(&[("table-layout", "spaced")]).table_layout, TableLayout::Auto, "invalid value is ignored");
+        // `width: fit-content` (the shrink-to-fit keyword); min/max keep lengths only.
+        assert_eq!(apply(&[("width", "fit-content")]).width, Dim::FitContent);
+        assert_eq!(apply(&[("height", "fit-content")]).height, Dim::FitContent);
+        assert_eq!(apply(&[("width", "40px")]).width, Dim::Px(40.0));
+        assert_eq!(apply(&[("max-width", "fit-content")]).max_width, Dim::Auto, "not a min/max value");
         // float / clear.
         let s = apply(&[("float", "left"), ("clear", "both")]);
         assert!(matches!(s.float, Float::Left) && matches!(s.clear, Clear::Both));
