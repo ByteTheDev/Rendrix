@@ -13,10 +13,12 @@
 
 mod desktop;
 mod engine;
+mod sockets;
 mod storage;
 
 use desktop::{WebDesktop, WebDesktopState};
 use engine::{console_log, do_fetch, random_f64, BrowserEngine};
+use sockets::WebSockets;
 use storage::{StorageWrite, WebStorage};
 use rendrix_gfx::{GpuContext, Renderer};
 use rendrix_js::host::{FetchResult, HttpRequest};
@@ -60,6 +62,8 @@ pub struct WebApp {
     desktop: WebDesktopState,
     /// `localStorage`/`sessionStorage` writes the page has not applied yet.
     storage_writes: Rc<RefCell<Vec<StorageWrite>>>,
+    /// The page's own sockets; freed of finished listeners once per frame.
+    sockets: Rc<WebSockets>,
 }
 
 fn install_panic_hook() {
@@ -127,6 +131,7 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
     let backend = WebDesktop(desktop.clone());
     let web_storage = WebStorage::new(serde_json::from_str(&storage_json).unwrap_or_else(|_| json!({})));
     let storage_writes = web_storage.writes();
+    let sockets = WebSockets::new();
     let session = Session::new_with_engine(&bundle, clipboard, (css_w, css_h, dpr), |host| {
         {
             let mut h = host.borrow_mut();
@@ -134,12 +139,13 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
             h.rng = Some(Box::new(random_f64));
             h.http_backend = Some(Rc::new(http_backend));
             h.set_storage_backend(Rc::new(web_storage));
+            h.set_socket_backend(sockets.clone());
             h.set_desktop_backend(Box::new(backend));
         }
         Ok(Box::new(BrowserEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
     })
     .map_err(|e| JsValue::from_str(&e))?;
-    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop, storage_writes })
+    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop, storage_writes, sockets })
 }
 
 fn cursor_css(c: rendrix_css::Cursor) -> &'static str {
@@ -170,6 +176,7 @@ impl WebApp {
     /// Run one frame: timers, rAF, style, layout, paint, present. Returns a JSON report telling the
     /// page what to do next (see the doc on the module).
     pub fn frame(&mut self) -> String {
+        self.sockets.reap();
         let info = self.session.frame();
         let console = self.session.js.host.borrow_mut().take_console();
         for (level, msg) in console {
