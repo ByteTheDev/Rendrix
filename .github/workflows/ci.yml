@@ -100,6 +100,45 @@ jobs:
           path: engine/target/release/rendrix-runtime.exe
           if-no-files-found: error
 
+  # Framework adapters and the example apps that prove them, run against the runtime the job above
+  # built. They are skipped silently today because nothing builds an adapter in CI: a broken adapter
+  # (React, Solid, Vue) reaches main and is only noticed by whoever runs the suite by hand.
+  adapters:
+    name: framework adapters and example walkthroughs
+    needs: runtime
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: rendrix-runtime-win32-x64
+          path: engine/target/release
+      - name: Install the workspace
+        run: npm install --no-audit --no-fund
+      # Every package under packages/*-adapter, so a new adapter is covered without touching this
+      # file. The suites skip themselves when an adapter has no tests yet.
+      - name: Adapter test suites
+        shell: bash
+        run: |
+          export RENDRIX_RUNTIME="$PWD/engine/target/release/rendrix-runtime.exe"
+          status=0
+          for dir in packages/*-adapter; do
+            [ -e "$dir"/test/*.test.mjs ] || continue
+            echo "::group::$dir"
+            node --test "$dir"/test/*.test.mjs || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+      # Each example with an e2e.json replays its own walkthrough in the real runtime.
+      - name: Example walkthroughs
+        shell: bash
+        run: |
+          export RENDRIX_RUNTIME="$PWD/engine/target/release/rendrix-runtime.exe"
+          node scripts/e2e.mjs --all
+
   windows-cross-compile:
     name: engine cross-compile check (windows ${{ matrix.arch }})
     runs-on: windows-latest
@@ -157,7 +196,10 @@ jobs:
 
   linux-cross-compile:
     name: engine cross-compile check (linux ${{ matrix.arch }})
-    runs-on: ubuntu-latest
+    # Pinned: the riscv64 leg needs the cross gcc packages from this release. A runner-image roll
+    # to a newer Ubuntu left them unresolvable and the leg died in 12 s at apt, before it compiled
+    # anything. A fixed image keeps the matrix deterministic instead of tracking ubuntu-latest.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -178,7 +220,21 @@ jobs:
       # libudev-sys build script only needs pkg-config to succeed: libudev-dev plus
       # PKG_CONFIG_ALLOW_CROSS=1 let it probe the host metadata harmlessly.
       - name: Install the ${{ matrix.cross }} cross C toolchain
-        run: sudo apt-get update && sudo apt-get install -y gcc-${{ matrix.cross }} g++-${{ matrix.cross }} libudev-dev libasound2-dev
+        shell: bash
+        run: |
+          # Retried: a mirror can serve a stale index and then "Unable to locate package" for
+          # packages that exist (seen with libudev-dev, of all things). Three tries, then fail loudly
+          # with the package list, so a flaky mirror is distinguishable from a missing package.
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+                gcc-${{ matrix.cross }} g++-${{ matrix.cross }} libudev-dev libasound2-dev; then
+              exit 0
+            fi
+            echo "::warning::apt attempt $attempt failed; retrying in 15s"
+            sleep 15
+          done
+          echo "::error::could not install gcc-${{ matrix.cross }}, g++-${{ matrix.cross }}, libudev-dev, libasound2-dev"
+          exit 1
       - name: Install Rust toolchain with ${{ matrix.target }} target
         uses: dtolnay/rust-toolchain@stable
         with:

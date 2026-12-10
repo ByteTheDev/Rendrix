@@ -43,6 +43,14 @@
   A `wasm-check` leg now runs `cargo check --target wasm32-unknown-unknown -p rendrix-web`, which is the
   first CI evidence the browser build has ever had — nothing built `rendrix-web` for wasm32 before, so it
   could stop compiling on `main` unnoticed.
+- **Adapter suites in CI:** a new `adapters` job runs every `packages/*-adapter` test suite and then
+  replays each example's own `e2e.json` (`node scripts/e2e.mjs --all`), against the runtime binary
+  built by the `runtime` job rather than building a second one. React, Solid and any adapter added
+  later are covered by the directory glob; the suites previously ran nowhere and skipped themselves
+  for want of a runtime.
+- **Linux cross-compile legs pinned to `ubuntu-24.04`** with a retried cross-toolchain install: a
+  runner-image roll left `gcc-riscv64-linux-gnu` (and, in the same image, `libudev-dev`) unresolvable,
+  so that leg died in twelve seconds at apt before compiling anything.
 - **Binary size budget:** `size-budgets.json` records a byte budget per packaging target and
   `scripts/check-binary-size.mjs` enforces it in CI, failing with the overage and naming the budget to
   raise. An unbudgeted target is reported with the number to record rather than failing the build.
