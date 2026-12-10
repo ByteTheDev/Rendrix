@@ -33,6 +33,28 @@
   other version token, runs the CLI suite and `npm publish --provenance --access public`. A manual
   dispatch does the same checks plus a `--dry-run` publish. Publishing needs the `NPM_TOKEN`
   repository secret; see `docs/RELEASING.md`.
+- **CI caches compilation and shards the long legs:** `sccache` (GitHub Actions cache backend) plus
+  `Swatinem/rust-cache` for the cargo registry and target directory on every cargo leg, so the legs
+  that build the same crate graph share one another’s work instead of each starting cold. The engine
+  suite is split into two shards per OS (the wgpu pair and everything else), the Windows release build,
+  the CLI suite and the size check moved into their own job instead of running on all three desktop
+  legs, and the `x86_64-pc-windows-msvc` cross-compile leg is gone because it duplicated the Windows
+  engine leg. Superseded pull-request runs cancel instead of queueing behind the previous push.
+  A `wasm-check` leg now runs `cargo check --target wasm32-unknown-unknown -p rendrix-web`, which is the
+  first CI evidence the browser build has ever had — nothing built `rendrix-web` for wasm32 before, so it
+  could stop compiling on `main` unnoticed.
+- **Adapter suites in CI:** a new `adapters` job runs every `packages/*-adapter` test suite and then
+  replays each example's own `e2e.json` (`node scripts/e2e.mjs --all`), against the runtime binary
+  built by the `runtime` job rather than building a second one. React, Solid and any adapter added
+  later are covered by the directory glob; the suites previously ran nowhere and skipped themselves
+  for want of a runtime. `app-3d` is skipped there (`E2E_SKIP`): its walkthrough probes a pixel the scene draws,
+  and a CI runner only offers the Microsoft Basic Render Driver, so that check asserts nothing on it.
+- **Linux cross-compile legs pinned to `ubuntu-24.04`** with a retried cross-toolchain install: a
+  runner-image roll left `gcc-riscv64-linux-gnu` (and, in the same image, `libudev-dev`) unresolvable,
+  so that leg died in twelve seconds at apt before compiling anything.
+- **Binary size budget:** `size-budgets.json` records a byte budget per packaging target and
+  `scripts/check-binary-size.mjs` enforces it in CI, failing with the overage and naming the budget to
+  raise. An unbudgeted target is reported with the number to record rather than failing the build.
 
 ### Added
 - **Shrink-to-fit tables and `table-layout` (R3.3).** `width` accepts the `fit-content` keyword and

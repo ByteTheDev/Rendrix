@@ -17,22 +17,29 @@ use rendrix_js::{DomHost, Host, Permissions, Val};
 use rendrix_runtime::bundle::AppBundle;
 use rendrix_runtime::session::{MemoryClipboard, Session};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ------------------------------------------------------------------------------------
 // Dev-only counting allocator (mirrors benches/pipeline.rs; per-test-binary statics).
 // ------------------------------------------------------------------------------------
 
 struct CountingAlloc;
-static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Bytes allocated by *this* thread. Tests in one binary run on parallel threads, so a
+    /// process-wide counter attributes other tests' allocations to whichever test is measuring —
+    /// which made `allocation_and_shape_budgets` fail on a busy CI runner while the frame it was
+    /// measuring allocated nothing. Per-thread counting measures what the assertion claims.
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+            // `try_with`: live TLS is unavailable while a thread is being torn down.
+            let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size()));
         }
         p
     }
@@ -45,7 +52,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 fn allocated() -> usize {
-    ALLOCATED.load(Ordering::Relaxed)
+    ALLOCATED.with(|n| n.get())
 }
 
 fn bundle(html: &str, main_js: &str) -> AppBundle {
