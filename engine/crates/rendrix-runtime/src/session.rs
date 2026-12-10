@@ -243,6 +243,19 @@ impl Session {
         viewport: (f32, f32, f32),
         make_engine: impl FnOnce(Rc<RefCell<rendrix_js::DomHost>>) -> Result<Box<dyn rendrix_js::JsEngine>, rendrix_js::JsError>,
     ) -> Result<Session, String> {
+        Self::new_with_engine_setup(bundle, clipboard, viewport, make_engine, |_| {})
+    }
+
+    /// [`Session::new_with_engine`] plus a chance to configure the session before any application
+    /// script runs — needed by platforms whose hooks (a Worker backend, say) must be in place
+    /// before the entry module creates a worker at startup.
+    pub fn new_with_engine_setup(
+        bundle: &AppBundle,
+        clipboard: Box<dyn Clipboard>,
+        viewport: (f32, f32, f32),
+        make_engine: impl FnOnce(Rc<RefCell<rendrix_js::DomHost>>) -> Result<Box<dyn rendrix_js::JsEngine>, rendrix_js::JsError>,
+        setup: impl FnOnce(&mut Session),
+    ) -> Result<Session, String> {
         let doc = rendrix_dom::Document::parse(&bundle.html);
         let mut engine = Engine::with_document(doc, bundle.asset_provider());
         engine.set_viewport(viewport.0, viewport.1, viewport.2);
@@ -255,14 +268,22 @@ impl Session {
             js.add_source_map(path, &map.to_string());
         }
         let mut session = Session { engine, js, input: InputState { window_focused: true, ..Default::default() }, clipboard, last_cursor: None, title: bundle.window_title(), bundle_name: bundle.name.clone() };
+        session.js.set_worker_modules(bundle.modules.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        setup(&mut session);
         let script_start = Instant::now();
         session.run_document_scripts(bundle)?;
         SCRIPT_RUN_NANOS.with(|c| c.set(script_start.elapsed().as_nanos() as u64));
-        // A4 workers: hand the bundle module map + network grant to the worker registry.
-        session.js.set_worker_modules(bundle.modules.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        // A4 workers: the bundle module map went in before `setup`; add the network grant.
         session.js.set_worker_network(bundle.permissions.network);
         session.js.boot();
         Ok(session)
+    }
+
+    /// Route dedicated workers to the platform's own implementation (the web target passes the
+    /// browser's `Worker`, which needs no thread of its own).
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_worker_backend(&mut self, backend: std::rc::Rc<dyn rendrix_js::runtime::WorkerBackend>) {
+        self.js.set_worker_backend(backend);
     }
 
     /// D2 hot swap: validate + commit `changed` (the full bundle.modules map) without

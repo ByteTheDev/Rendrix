@@ -13,9 +13,11 @@
 
 mod desktop;
 mod engine;
+mod workers;
 
 use desktop::{WebDesktop, WebDesktopState};
 use engine::{console_log, do_fetch, random_f64, BrowserEngine};
+use workers::BrowserWorkers;
 use rendrix_gfx::{GpuContext, Renderer};
 use rendrix_js::host::{FetchResult, HttpRequest};
 use rendrix_runtime::session::{Clipboard, GamepadState, KeyInput, Mods};
@@ -119,7 +121,8 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
     let clipboard = Box::new(WebClipboard { text: clip_text.clone(), pending: clip_pending.clone() });
     let desktop = WebDesktopState::new(&notification_permission);
     let backend = WebDesktop(desktop.clone());
-    let session = Session::new_with_engine(&bundle, clipboard, (css_w, css_h, dpr), |host| {
+    let workers = BrowserWorkers::new();
+    let session = Session::new_with_engine_setup(&bundle, clipboard, (css_w, css_h, dpr), |host| {
         {
             let mut h = host.borrow_mut();
             h.echo_console = false;
@@ -128,7 +131,7 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
             h.set_desktop_backend(Box::new(backend));
         }
         Ok(Box::new(BrowserEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
-    })
+    }, |session| session.set_worker_backend(workers.clone()))
     .map_err(|e| JsValue::from_str(&e))?;
     Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop })
 }
