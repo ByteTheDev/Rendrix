@@ -1633,8 +1633,19 @@ fn canvas_draws_do_not_restlye_or_relayout_siblings() {
 // 3D scenes (v1 subset): primary RendrixScene API, webgl2-context alias, CPU rasterizer
 // ------------------------------------------------------------------------------------
 
+/// The gfx scene store is process-global and keyed by DOM node id, and every runtime in this
+/// file builds a fresh document that hands out the same ids from 1. Two scene tests running in
+/// parallel therefore share keys: one test's scene is the other's "should be empty" store. The
+/// real fix is a store per document; until then, tests that touch it hold this guard so the
+/// assertion under test is about the bridge, not about which test won a race.
+fn scene_store_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn scene3d_api_presence_and_aliases() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=20 height=10></canvas><rendrix-scene id=s></rendrix-scene>");
     run(
         &mut r,
@@ -1673,6 +1684,7 @@ fn scene3d_api_presence_and_aliases() {
 
 #[test]
 fn scene3d_validation_errors_and_unsupported_gl_calls() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=20 height=10></canvas>");
     run(
         &mut r,
@@ -1712,6 +1724,7 @@ fn scene3d_validation_errors_and_unsupported_gl_calls() {
 
 #[test]
 fn scene3d_renders_into_the_canvas_bitmap_only_when_dirty() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=200 height=150></canvas>");
     run(
         &mut r,
@@ -1750,6 +1763,7 @@ fn scene3d_renders_into_the_canvas_bitmap_only_when_dirty() {
 
 #[test]
 fn scene3d_element_removal_drops_the_scene() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=40 height=30></canvas>");
     run(
         &mut r,
@@ -1782,6 +1796,7 @@ fn scene3d_element_removal_drops_the_scene() {
 
 #[test]
 fn scene3d_js_scenes_reach_the_gpu_store() {
+    let _scene_store = scene_store_guard();
     // The JS scene API bridges every upsert into the gfx scene store, which drives the
     // GPU viewport for <rendrix-scene> / <canvas data-3d>. A schema mismatch used to be
     // silently discarded by upsert(), leaving the GPU path empty. This test pins the
@@ -1825,6 +1840,7 @@ fn scene3d_js_scenes_reach_the_gpu_store() {
 
 #[test]
 fn scene3d_set_texture_reaches_the_gpu_texture_store() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c data-3d width=20 height=10></canvas>");
     // A 2x2 RGBA checker passed as a Uint8Array through the public JS API. The prelude
     // base64-encodes it and the native op stages it for the GPU renderer.
