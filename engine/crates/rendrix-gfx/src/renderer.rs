@@ -80,6 +80,9 @@ struct Batch {
 
 struct ImageTex {
     bind: wgpu::BindGroup,
+    /// Needed by the composite pass, which binds the mask image directly instead of
+    /// going through the 2D atlas.
+    view: wgpu::TextureView,
     #[allow(dead_code)]
     texture: wgpu::Texture,
     pub width: u32,
@@ -93,6 +96,8 @@ struct ImageTex {
 struct ImageAtlas {
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
+    /// The whole atlas, bound directly by the composite pass when a mask image lives in it.
+    view: wgpu::TextureView,
     size: u32,
     /// Allocated slot `(x, y, w, h)` per image id, where `w`/`h` are the interior
     /// image size in pixels. Each slot has a 1px gutter (see `alloc`) so LINEAR
@@ -212,7 +217,7 @@ struct TargetTex {
     /// Cached composite texture bind group plus the uids of the three textures it binds.
     /// Reused whenever a later layer binds the same trio (typically the same backdrop
     /// accumulator across frames), avoiding a fresh descriptor allocation per layer.
-    comp_bind: Option<([u64; 3], wgpu::BindGroup)>,
+    comp_bind: Option<([u64; 4], wgpu::BindGroup)>,
 }
 
 /// Fixed-size uniform block for the composite shader (7 vec4s, 112 bytes).
@@ -226,6 +231,8 @@ struct LayerU {
     params: [f32; 4],         // opacity, content sigma, backdrop sigma, radius (device px)
     filter: [f32; 4],         // grayscale, brightness, has-backdrop (0/1), polygon point count
     fx2: [f32; 4],            // xy = backdrop grayscale / brightness (backdrop-filter ops)
+    mask: [f32; 4],           // mask box in layer-local device px (zw <= 0 = no mask)
+    mask_uv: [f32; 4],        // xy = mask texture origin, zw = mask texture extent
 }
 
 /// Per-draw-chunk GPU state. Every pass of a top-level frame is recorded into a single
@@ -359,6 +366,12 @@ fn make_composite(device: &wgpu::Device, format: wgpu::TextureFormat) -> Composi
                 binding: 3,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                 count: None,
             },
         ],
@@ -717,6 +730,7 @@ impl Renderer {
         // image slots stay put for the renderer's lifetime (re-uploads overwrite in place).
         let image_atlas_tex = make_tex(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, "rendrix image atlas");
         let image_atlas_bind = bind_for(&image_atlas_tex);
+        let image_atlas_view = image_atlas_tex.create_view(&Default::default());
         let inst_cap = 1024;
         let inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rendrix instances"),
@@ -844,7 +858,7 @@ impl Renderer {
             white_bind,
             white_view,
             atlas: Atlas { texture: atlas_tex, bind: atlas_bind, size: atlas_size, map: HashMap::new(), recency: HashMap::new(), clock: 0, cursor_x: 3, cursor_y: 0, row_h: 3, evictions: 0, generation: 0, overflowed: false },
-            image_atlas: ImageAtlas { texture: image_atlas_tex, bind: image_atlas_bind, size: IMAGE_ATLAS_SIZE, slots: HashMap::new(), cursor_x: 0, cursor_y: 0, row_h: 0 },
+            image_atlas: ImageAtlas { texture: image_atlas_tex, bind: image_atlas_bind, view: image_atlas_view, size: IMAGE_ATLAS_SIZE, slots: HashMap::new(), cursor_x: 0, cursor_y: 0, row_h: 0 },
             images: HashMap::new(),
             next_image: 1,
             inst_buf,
@@ -1079,7 +1093,7 @@ impl Renderer {
             layout: &self.tex_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
         });
-        self.images.insert(id, ImageTex { bind, texture, width, height });
+        self.images.insert(id, ImageTex { bind, view, texture, width, height });
     }
 
     /// Upload a material texture into a dedicated GPU texture (never the shared 2D atlas,
@@ -1111,7 +1125,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        self.td_textures.insert(id, ImageTex { bind, texture, width, height });
+        self.td_textures.insert(id, ImageTex { bind, view, texture, width, height });
     }
 
     pub fn image_size(&self, id: ImageId) -> Option<(u32, u32)> {
@@ -1703,6 +1717,8 @@ impl Renderer {
             params: [1.0, 0.0, 0.0, 0.0],
             filter: [0.0, 1.0, 0.0, 0.0],
             fx2: [0.0; 4],
+            mask: [0.0; 4],
+            mask_uv: [0.0; 4],
         };
         self.queue.write_buffer(&self.comp.u_buf, 0, bytemuck::bytes_of(&u));
         let tb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1713,6 +1729,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.white_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.white_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.comp.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.white_view) },
             ],
         });
         {
@@ -1765,6 +1782,8 @@ impl Renderer {
             params: [0.0; 4],
             filter: [0.0; 4],
             fx2: [0.0; 4],
+            mask: [0.0; 4],
+            mask_uv: [0.0; 4],
         };
         let slot = self.take_comp_slot();
         self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
@@ -1777,6 +1796,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(backdrop_tex) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(backdrop_tex) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.comp.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.white_view) },
             ],
         });
         {
@@ -1897,10 +1917,38 @@ impl Renderer {
         }
         let layer_view = content_h.as_ref().map(|t| t.view.clone()).unwrap_or_else(|| layer_tex.view.clone());
         let filtered_view = backdrop_h.as_ref().map(|t| t.view.clone()).unwrap_or_else(|| raw_view.clone());
+        // `mask-image`: the mask box is layer-local logical px, so it scales to device px
+        // exactly like the layer rect. An image that was never uploaded masks everything
+        // out (`mask-image` of a missing resource hides the box), and the white 1x1 keeps
+        // the bind group valid either way.
+        // Mask box in target-local device px: the shader subtracts the padded target origin, so
+        // the box origin goes through the same transform as the clip polygon.
+        let mask_dst = |m: &MaskInfo| {
+            let (mx, my) = mat_apply(xf, r[0] + m.rect[0], r[1] + m.rect[1]);
+            [mx - x0, my - y0, m.rect[2] * scale, m.rect[3] * scale]
+        };
+        let (mask_view, mask_key, mask_rect, mask_uv) = match info.mask.as_ref() {
+            Some(m) => match self.images.get(&(m.image as ImageId)) {
+                Some(tex) => (tex.view.clone(), m.image, mask_dst(m), [0.0, 0.0, 1.0, 1.0]),
+                // Small images upload into the shared atlas; sample its slot's interior and
+                // leave the 1px gutter out.
+                None => match self.image_atlas.slots.get(&(m.image as ImageId)).copied() {
+                    Some((x, y, w, h)) => {
+                        let s = self.image_atlas.size as f32;
+                        let uv = [(x as f32 + 1.0) / s, (y as f32 + 1.0) / s, w as f32 / s, h as f32 / s];
+                        (self.image_atlas.view.clone(), m.image, mask_dst(m), uv)
+                    }
+                    // `mask-image` of a resource that was never uploaded hides the box.
+                    None => (self.white_view.clone(), u64::MAX, [-1e9, -1e9, 1.0, 1.0], [0.0; 4]),
+                },
+            },
+            None => (self.white_view.clone(), 0, [0.0; 4], [0.0, 0.0, 1.0, 1.0]),
+        };
         let sig = [
             content_h.as_ref().map(|t| t.uid).unwrap_or(layer_tex.uid),
             backdrop_h.as_ref().map(|t| t.uid).unwrap_or_else(|| backdrop.map(|b| b.uid).unwrap_or(0)),
             backdrop.map(|b| b.uid).unwrap_or(0),
+            mask_key,
         ];
 
         // Filter factors fold exactly for grayscale/brightness; blur is split between
@@ -1922,6 +1970,8 @@ impl Renderer {
             params: [info.opacity, csig, bsig, info.radius * scale],
             filter: [gray, bright, if backdrop_needed { 1.0 } else { 0.0 }, poly_px.len().min(MAX_POLY_POINTS) as f32],
             fx2: [bg_gray, bg_bright, 0.0, 0.0],
+            mask: mask_rect,
+            mask_uv,
         };
         let slot = self.take_comp_slot();
         self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
@@ -1942,6 +1992,7 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&filtered_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&raw_view) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.comp.sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mask_view) },
                 ],
             });
             layer_tex.comp_bind = Some((sig, bind));
@@ -3327,7 +3378,49 @@ mod tests {
     // ---- Offscreen compositing layers --------------------------------------------------
 
     fn layer(rect: [f32; 4]) -> LayerInfo {
-        LayerInfo { rect, radius: 0.0, opacity: 1.0, filter: Vec::new(), backdrop: Vec::new(), polygon: Vec::new() }
+        LayerInfo { rect, mask: None, radius: 0.0, opacity: 1.0, filter: Vec::new(), backdrop: Vec::new(), polygon: Vec::new() }
+    }
+
+    /// A `mask-image` slot multiplies the composited layer: transparent mask texels hide the
+    /// layer, opaque ones keep it, and anything outside the mask box is transparent.
+    #[test]
+    fn layer_mask_multiplies_the_composited_layer() {
+        // 8x1 mask: left half fully transparent, right half opaque white. Probes stay a
+        // texel or more inside each half so linear filtering cannot blur the answer.
+        let mask = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
+        let run = |mask_rect: [f32; 4], missing: bool| {
+            let Some(ctx) = GpuContext::headless().ok() else { return None };
+            let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
+            let mut t = TextSystem::new();
+            if !missing {
+                r.upload_image_as(7, &mask, 8, 1);
+            }
+            let mut l = DisplayList::new(64.0, 64.0, Color::from_u8(0, 255, 0, 1.0));
+            l.push(Item::PushLayer(LayerInfo {
+                rect: [16.0, 16.0, 32.0, 32.0],
+                mask: Some(MaskInfo { image: 7, rect: mask_rect }),
+                radius: 0.0,
+                opacity: 1.0,
+                filter: Vec::new(),
+                backdrop: Vec::new(),
+                polygon: Vec::new(),
+            }));
+            l.push(rect(16.0, 16.0, 32.0, 32.0, Color::from_u8(255, 0, 0, 1.0)));
+            l.push(Item::PopLayer);
+            Some(r.render_to_rgba(&l, &mut t, (64, 64), 1.0))
+        };
+        let Some(img) = run([0.0, 0.0, 32.0, 32.0], false) else { eprintln!("no GPU adapter, skipping"); return };
+        assert_eq!(px(&img, 64, 22, 32), [0, 255, 0, 255], "transparent mask texel hides the layer");
+        assert_eq!(px(&img, 64, 42, 32), [255, 0, 0, 255], "opaque mask texel keeps the layer");
+        // Outside the mask box (right half of the layer) nothing is painted.
+        let Some(img) = run([0.0, 0.0, 16.0, 32.0], false) else { return };
+        assert_eq!(px(&img, 64, 20, 32), [0, 255, 0, 255], "left half still masked out");
+        assert_eq!(px(&img, 64, 40, 32), [0, 255, 0, 255], "beyond the mask box is transparent");
+        // A mask whose image was never uploaded behaves like a missing mask resource.
+        let Some(img) = run([0.0, 0.0, 32.0, 32.0], true) else { return };
+        assert_eq!(px(&img, 64, 40, 32), [0, 255, 0, 255], "no mask image means nothing painted");
+        // The layer is still drawn where the mask allows it (no regression to the fast path).
+        assert_eq!(px(&img, 64, 4, 4), [0, 255, 0, 255], "background outside the layer stays");
     }
 
     #[test]

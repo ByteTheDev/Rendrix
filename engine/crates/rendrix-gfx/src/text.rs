@@ -1407,6 +1407,13 @@ impl TextMeasurer for TextSystem {
             return (0.0, 0.0);
         }
         let p = self.paragraph(content, max_width);
+        // Vertical writing modes lay the inline axis down the page: `max_width` limits the
+        // column's inline extent (its physical height) and the paragraph's stacked lines run
+        // across the block axis (physical width). Measurement therefore reports physical
+        // width = block extent, height = inline extent.
+        if content.container.writing_mode.is_vertical() {
+            return (p.height.ceil(), p.width.ceil());
+        }
         // A wrapped paragraph is as wide as its widest line; ceil avoids sub-pixel re-wrapping at the final size.
         (p.width.ceil(), p.height.ceil())
     }
@@ -1484,6 +1491,37 @@ mod tests {
         assert!(h >= h_one * 2.5, "wrapped to several lines: {h} vs {h_one}");
         let (_, h_big) = t.measure(&content("hello world this wraps over several lines", 32.0), None);
         assert!(h_big > h_one * 1.6, "bigger font is taller");
+    }
+
+    #[test]
+    fn vertical_writing_mode_measures_in_physical_axes() {
+        let mut t = TextSystem::new();
+        // Short words and a limit derived from this machine's own measurement: no assertion here
+        // may depend on a metric the platform's fallback font chooses.
+        let text = "aa bb cc dd ee ff gg hh";
+        let mut style = ComputedStyle::default();
+        style.font_size = 16.0;
+        style.writing_mode = rendrix_css::WritingMode::VerticalRl;
+        let style = Arc::new(style);
+        let runs = vec![InlineRun { text: text.into(), style: style.clone(), node: 1, is_break: false }];
+        let (_, full_inline) = t.measure(&InlineContent::new(runs.clone(), style.clone()), None);
+        let limit = full_inline / 3.0;
+
+        let (w, h) = t.measure(&InlineContent::new(runs.clone(), style.clone()), Some(limit));
+        // The same content measured the ordinary way is the same paragraph, so the vertical
+        // result must be exactly that one with the axes swapped — not approximately.
+        let mut flat = ComputedStyle::default();
+        flat.font_size = 16.0;
+        let flat = Arc::new(flat);
+        let flat_runs = vec![InlineRun { text: text.into(), style: flat.clone(), node: 1, is_break: false }];
+        let (flat_w, flat_h) = t.measure(&InlineContent::new(flat_runs, flat), Some(limit));
+        assert_eq!((w, h), (flat_h, flat_w), "vertical text is horizontal text with the axes swapped");
+
+        // And the size parameter really does bound the inline (vertical) extent: standing in
+        // columns is shorter than one line and no narrower than it.
+        // Measurement rounds up to whole pixels, so a line that fits can report one pixel over.
+        assert!(h <= limit.ceil(), "the inline extent obeys the limit: {h} <= {limit:.2}");
+        assert!(h < full_inline, "columns are shorter than one line: {h} < {full_inline}");
     }
 
     #[test]

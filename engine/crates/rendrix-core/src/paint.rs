@@ -428,6 +428,9 @@ impl<'a> Painter<'a> {
         if needs_layer {
             self.list.push(Item::PushLayer(LayerInfo {
                 rect,
+                // Filled in by the mask-image path (RENA-11); the layer slot exists so a
+                // mask can be attached without reshaping this record again.
+                mask: None,
                 radius: resolve_radii(&style, b.width, b.height)[0],
                 opacity: style.opacity,
                 filter: style.filter.clone(),

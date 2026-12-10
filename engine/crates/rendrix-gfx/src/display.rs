@@ -105,10 +105,26 @@ pub struct Scene3DItem {
 /// the foundation for effects that need to read pixels (rather than fold into per-instance
 /// factors): `backdrop-filter`, true `filter: blur()`, per-pixel `clip-path: polygon()` and
 /// group opacity. Layers are opt-in: frames without one keep the single-draw-call fast path.
+/// A per-layer alpha mask: `mask-image` cropped and sized to `rect`.
+///
+/// The mask is sampled once per composited pixel and multiplies the layer's
+/// premultiplied colour. Pixels outside `rect` are fully transparent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaskInfo {
+    /// Image uploaded through [`Renderer::upload_image_as`](crate::Renderer::upload_image_as).
+    pub image: u64,
+    /// Mask box in logical pixels relative to [`LayerInfo::rect`]'s origin. The mask
+    /// image is stretched to fill it.
+    pub rect: [f32; 4],
+}
+
 #[derive(Debug, Clone)]
 pub struct LayerInfo {
     /// Border box in logical pixels. The offscreen target is sized from its device-space AABB.
     pub rect: [f32; 4],
+    /// Per-pixel alpha mask applied while compositing (`mask-image`). Any mask forces an
+    /// offscreen pass, because the mask multiplies the resolved layer, not each draw.
+    pub mask: Option<MaskInfo>,
     /// Border radius in logical pixels (applied when compositing the layer).
     pub radius: f32,
     /// Group opacity applied once to the whole composited layer.
@@ -128,7 +144,8 @@ impl LayerInfo {
         // Group opacity alone is enough: children blend with each other first and the
         // isolated result composites once at `opacity`. Blur/backdrop/polygon read pixels
         // and likewise require an offscreen target.
-        self.opacity < 1.0
+        self.mask.is_some()
+            || self.opacity < 1.0
             || !self.backdrop.is_empty()
             || self.filter.iter().any(|op| matches!(op, FilterOp::Blur(r) if *r > 0.0))
             || !self.polygon.is_empty()
