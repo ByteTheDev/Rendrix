@@ -56,3 +56,19 @@ rendrix-runtime run dist/my-app.rdxapp --headless --inspect snapshot.json
 
 It contains the viewport, engine statistics, up to 500 elements with tag, id, class, rectangle and
 `display`, focus, JavaScript memory and pending work, and the last 20 console entries.
+
+## Overlay inspector
+
+`--devtools` installs the overlay panel in the running app — the same snapshot, on screen instead of in a
+file:
+
+```sh
+rendrix dev --devtools          # F12 or Ctrl+Shift+I toggles the panel
+rendrix-runtime run app.rdxapp --devtools
+rendrix-runtime run app.rdxapp --headless --devtools --screenshot inspector.png   # starts open
+```
+
+The panel has an element picker (click an element), its box model (margin/border/padding/content and the
+border-box), its computed style (the properties this engine implements; unsupported ones are left out), and
+live engine statistics. Numbers are pulled only while the panel is open — ten times a second — and a build
+started without `--devtools` installs nothing and does nothing extra per frame.

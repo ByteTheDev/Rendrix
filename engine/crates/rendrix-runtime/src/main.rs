@@ -41,6 +41,7 @@ struct Args {
     frame_ms: u64,
     script: Option<PathBuf>,
     inspect: Option<PathBuf>,
+    devtools: bool,
     size: Option<(u32, u32)>,
     scale: f32,
     out: Option<PathBuf>,
@@ -50,7 +51,7 @@ struct Args {
 #[cfg(not(target_arch = "wasm32"))]
 fn parse() -> Args {
     let mut it = std::env::args().skip(1).peekable();
-    let mut a = Args { cmd: "run".into(), path: None, headless: false, screenshot: None, pdf: None, frame_dir: None, frames: 60, frame_ms: 50, script: None, inspect: None, size: None, scale: 1.0, out: None, runtime: None };
+    let mut a = Args { cmd: "run".into(), path: None, headless: false, screenshot: None, pdf: None, frame_dir: None, frames: 60, frame_ms: 50, script: None, inspect: None, devtools: false, size: None, scale: 1.0, out: None, runtime: None };
     if let Some(first) = it.peek() {
         if first == "run" || first == "pack" || first == "doctor" || first == "bench" {
             a.cmd = it.next().unwrap();
@@ -66,6 +67,7 @@ fn parse() -> Args {
             "--frame-ms" => a.frame_ms = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--script" => a.script = it.next().map(PathBuf::from),
             "--inspect" => a.inspect = it.next().map(PathBuf::from),
+            "--devtools" => a.devtools = true,
             "--out" => a.out = it.next().map(PathBuf::from),
             "--runtime" => a.runtime = it.next().map(PathBuf::from),
             "--scale" => a.scale = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
@@ -130,6 +132,13 @@ fn real_main(args: Args) -> Result<(), String> {
         let mut h = Headless::new(&bundle, size, args.scale)?;
         eprintln!("[rendrix] headless on {}", h.adapter);
         h.settle(Duration::from_secs(2));
+        // `--devtools` opens the overlay before any script runs, so a scripted run can pick
+        // elements and screenshot the panel exactly as a developer would see it.
+        if args.devtools {
+            h.enable_devtools()?;
+            h.settle(Duration::from_millis(400));
+            eprintln!("[devtools] overlay open");
+        }
         if let Some(path) = &args.inspect {
             let snap = rendrix_runtime::inspector::snapshot(&h.session);
             std::fs::write(path, serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -158,5 +167,5 @@ fn real_main(args: Args) -> Result<(), String> {
         }
         return Ok(());
     }
-    window::run(bundle)
+    window::run(bundle, args.devtools)
 }

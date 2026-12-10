@@ -88,10 +88,26 @@ jobs:
       - name: Binary size budget
         shell: bash
         run: node scripts/check-binary-size.mjs win32-x64 engine/target/release/rendrix-runtime.exe --summary
+      - name: Tooling tests (release version bumping, size budget, overlay panel)
+        run: node --test scripts/*.test.mjs
+      - name: Install the workspace (the CLI smoke steps use it)
+        run: npm install --no-audit --no-fund
+      # The overlay is a claim about a running app, so draw it on the real runtime and require the
+      # pixels to differ from the same app without the flag.
+      - name: Overlay inspector draws in a running app
+        shell: bash
+        run: |
+          export RENDRIX_RUNTIME="$PWD/engine/target/release/rendrix-runtime.exe"
+          node scripts/devtools-smoke.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: devtools-overlay
+          path: .rendrix-shots/devtools-*.png
+          if-no-files-found: ignore
       - name: CLI tests (uses the runtime built above)
         shell: bash
         run: |
-          npm install --no-audit --no-fund
           export RENDRIX_RUNTIME="$PWD/engine/target/release/rendrix-runtime.exe"
           node --test packages/cli/test/*.test.mjs
       - uses: actions/upload-artifact@v4

@@ -609,6 +609,22 @@ rendrix-runtime run dist/my-app.rdxapp --headless --inspect snapshot.json
 
 It contains the viewport, engine statistics, up to 500 elements with tag, id, class, rectangle and
 `display`, focus, JavaScript memory and pending work, and the last 20 console entries.
+
+## Overlay inspector
+
+`--devtools` installs the overlay panel in the running app — the same snapshot, on screen instead of in a
+file:
+
+```sh
+rendrix dev --devtools          # F12 or Ctrl+Shift+I toggles the panel
+rendrix-runtime run app.rdxapp --devtools
+rendrix-runtime run app.rdxapp --headless --devtools --screenshot inspector.png   # starts open
+```
+
+The panel has an element picker (click an element), its box model (margin/border/padding/content and the
+border-box), its computed style (the properties this engine implements; unsupported ones are left out), and
+live engine statistics. Numbers are pulled only while the panel is open — ten times a second — and a build
+started without `--devtools` installs nothing and does nothing extra per frame.
 </script>
 <script type="text/markdown" data-id="compatibility" data-title="Compatibility matrix" data-group="Reference">
 # Compatibility matrix
@@ -761,7 +777,7 @@ subset only — no browser parity is claimed, and it is not the full web-platfor
 | App updates | 🟡 | `rendrix.update.check(feedUrl, version?)` → manifest `{ version, url, sha256 }`; `download(url, sha256)` verifies SHA-256 into a staged file; `install(path)` swaps the binary and relaunches (`quitAndInstall` semantics; Windows move-aside rename). Manifest written by `rendrix package --manifest` |
 | Code signing / installers | 🟡 | Helpers wired: `rendrix package --sign` (RENDRIX_SIGN_COMMAND / platform env), `--installer nsis` (Windows), `--manifest/--manifest-key/--publish-url`; macOS notarization helper present. No signed/macOS/Linux install runs yet |
 | Hot reload (`rendrix dev`) | ✅ | Rebuild diffs `bundle.modules`, writes `.rendrix/hot-update.json`; the running app picks it up via `RENDRIX_HOT_FILE` polling and hot-swaps modules in a fresh JS runtime on the live DOM (state preservation is script-cooperative; failed updates keep the last-good tree with the error logged). `--no-hot` restores restart behavior. End-to-end no-restart path verified at session level + CLI diff/sidecar tests |
-| Inspector | 🟡 | `rendrix-runtime --inspect out.json` (headless) dumps a JSON snapshot: DOM node table (capped at 500), computed styles, layout rects, `EngineStats` (incl. shaping signals), console tail, runtime errors. Snapshot on demand only, zero per-frame cost. No overlay UI |
+| Inspector | ✅ | `rendrix-runtime --inspect out.json` (headless) dumps a JSON snapshot: DOM node table (capped at 500), computed styles, layout rects, `EngineStats` (incl. shaping signals), console tail, runtime errors. `--devtools` opens a live overlay panel in a windowed or headless run (F12 / Ctrl+Shift+I): element picker, box model, computed style of the picked element, engine statistics — fed by the same snapshot, requested only while the panel is open, so an un-enabled build pays nothing. It draws with ordinary DOM, so it needs nothing from the renderer; tests: `scripts/devtools-overlay.test.mjs` (panel, picker, box model, feed), `engine/crates/rendrix-runtime` snapshot tests |
 | Headless page render (`rendrix render page.html -o out.png` / `out.pdf` / `frames/`) | ✅ | PNG screenshot, one-page PDF, or a PNG frame sequence (the handoff the /video pipeline consumes; mp4 encoding is explicitly out of scope) through the existing headless path (`--screenshot` / `--pdf` / `--frame-dir`). Typechecking off; only the page plus the files it references are staged |
 | Solid adapter | ✅ | `packages/solid-adapter` (upstream `solid-js@1.9.19`, adapter-scoped dep) renders on the Rendrix DOM: mount/update/unmount/cleanup/events/`Show`/`For`/memo, `h` + `jsx-runtime` mapping, `onMount`/`onCleanup`, click handling. Headless 14-step matrix green. Limitations: `SVGElement` shim included; post-dispatch `currentTarget` cleanup warning is benign; `classList`-object-with-accessors is static (use function-valued props); `Show`/`For` need accessor props; no SSR/hydration; TSX `jsxImportSource` pragma unsupported (`buildApp` pins `rendrix`) |
 

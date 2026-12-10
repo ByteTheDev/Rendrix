@@ -136,7 +136,8 @@
       "sections": [
         "Screenshot",
         "Scripted run",
-        "Inspector snapshot"
+        "Inspector snapshot",
+        "Overlay inspector"
       ],
       "file": "headless.md"
     },

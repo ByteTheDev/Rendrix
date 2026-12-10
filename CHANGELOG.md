@@ -55,6 +55,13 @@
 - **Binary size budget:** `size-budgets.json` records a byte budget per packaging target and
   `scripts/check-binary-size.mjs` enforces it in CI, failing with the overage and naming the budget to
   raise. An unbudgeted target is reported with the number to record rather than failing the build.
+- **Overlay inspector (R5.2):** `--devtools` (or `rendrix dev --devtools`) installs a panel in the
+  running app, toggled with F12 or Ctrl+Shift+I, with an element picker, the picked element’s box
+  model and computed style, and live engine statistics. It is fed by the same `inspector::snapshot` as
+  `--inspect`, requested at most ten times a second and only while the panel is open; a build started
+  without the flag installs no script and does no extra work per frame. The panel is ordinary DOM drawn
+  by the engine itself — no renderer changes — and its computed-style list shows only the properties
+  this engine implements.
 
 ### Added
 - **Shrink-to-fit tables and `table-layout` (R3.3).** `width` accepts the `fit-content` keyword and

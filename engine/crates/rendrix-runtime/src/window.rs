@@ -59,6 +59,9 @@ struct App {
     dump: Option<(std::path::PathBuf, Instant)>,
     /// `RENDRIX_TRACE_EVENTS=1` prints every window event (debugging input).
     trace: bool,
+    /// `--devtools`: the overlay inspector, or `None` when it was not asked for. Its absence is
+    /// the zero-cost path: no overlay script, no poll, no snapshot.
+    devtools: Option<crate::devtools::Devtools>,
     /// D2 hot reload: mtime of the CLI sidecar file last consumed.
     hot_mtime: Option<std::time::SystemTime>,
     /// Desktop gamepads (`gilrs`); `None` when the OS backend is unavailable.
@@ -71,11 +74,11 @@ struct App {
 /// The event loop's user event type (AccessKit requests).
 pub type UserEvent = accesskit_winit::Event;
 
-pub fn run(bundle: AppBundle) -> Result<(), String> {
+pub fn run(bundle: AppBundle, devtools: bool) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     prepare_ios_environment();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| format!("event loop: {e}"))?;
-    run_event_loop(bundle, event_loop)
+    run_event_loop(bundle, event_loop, devtools)
 }
 
 /// The container root is read-only on iOS, so the default `~/.local/share` cannot hold
@@ -88,9 +91,9 @@ fn prepare_ios_environment() {
 }
 
 /// Drive an already-built event loop (Android builds it around its `AndroidApp` handle).
-pub fn run_event_loop(bundle: AppBundle, event_loop: EventLoop<UserEvent>) -> Result<(), String> {
+pub fn run_event_loop(bundle: AppBundle, event_loop: EventLoop<UserEvent>, devtools: bool) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App { bundle, windows: HashMap::new(), mods: ModifiersState::empty(), error: None, start: Instant::now(), frames: 0, a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
+    let mut app = App { bundle, windows: HashMap::new(), mods: ModifiersState::empty(), error: None, start: Instant::now(), frames: 0, a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), devtools: devtools.then(crate::devtools::Devtools::new), dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
     app.a11y_proxy = Some(event_loop.create_proxy());
     event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
     match app.error.take() {
@@ -283,6 +286,9 @@ impl App {
         window.request_redraw();
         self.windows.insert(id, WindowState { window, surface: Some(surface), instance, config, renderer, session, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: false, a11y });
         let state = self.windows.get_mut(&id).expect("just inserted");
+        if let Some(d) = self.devtools.as_mut() {
+            d.install(&mut state.session)?;
+        }
         if MOBILE {
             state.session.set_max_touch_points(5);
         }
@@ -363,7 +369,13 @@ impl App {
         if MOBILE {
             refresh_safe_area(state);
         }
+        // The overlay ticks before the frame so its DOM changes are laid out and painted in
+        // this same frame. It only pulls a snapshot while the panel is open.
+        let repaint = self.devtools.as_mut().is_some_and(|d| d.tick(&mut state.session));
         let info = state.session.frame();
+        if repaint {
+            state.window.request_redraw();
+        }
         if info.quit {
             event_loop.exit();
             return;
