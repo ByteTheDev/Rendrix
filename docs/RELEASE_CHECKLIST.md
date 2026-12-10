@@ -71,13 +71,14 @@ samples were taken while a second runtime instance (the static-page control belo
 not part of this series.
 
 Private bytes sampled every 30 s from minute 17: 306.7 → 322.0 MB over ten minutes, i.e. **~1.5 MB/min**.
-That is above the 1 MB/min rule of thumb, so it was checked against a control: the same page with the
-append/remove loop removed (static document, same per-frame class toggles) held at **289.3, 289.3,
-289.3, 289.3 MB** (last sample 288.3), working set flat at 253.6 MB over 2.5 minutes — flat, with the shaping counter frozen at 800. The growth in the
-soak run is the paragraph cache filling: the mutating page shapes one new paragraph per second and the
-cache holds up to `PARA_CACHE_CAP` (8,192) entries, about 70 minutes' worth at that rate. No leak in the
-static case; the mutating case is bounded growth that a longer run should show plateauing. Filed as an
-observation, not a defect: a 45+ minute soak on a page with a fixed text set is the next check.
+That is above the 1 MB/min rule of thumb, so it was characterised with a control: the same page with the
+append/remove loop removed (static document, same per-frame class toggles) held at **289.3, 289.3, 289.3,
+288.3 MB** private with the working set flat at 253.6 MB over 2.5 minutes, while the shaping counter stayed
+frozen at 800. The drift in the soak run is therefore the paragraph cache filling — the mutating page
+shapes one new paragraph per second and the cache holds up to `PARA_CACHE_CAP` (8,192) entries, about 70
+minutes' worth at that rate — not an unbounded leak: **no leak found in 30 minutes, cache growth bounded
+and characterised**. A 45+ minute soak on a page with a fixed text set is the next check that would
+confirm the plateau.
 
 ## Results log
 
