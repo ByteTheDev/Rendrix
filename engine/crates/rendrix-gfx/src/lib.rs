@@ -3,6 +3,7 @@
 pub mod canvas;
 pub mod context;
 pub mod display;
+pub mod gltf;
 pub mod renderer;
 pub mod scene3d;
 pub mod svg;
