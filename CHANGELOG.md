@@ -32,6 +32,10 @@
   keeps `ended`.
 - **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
+- **macOS: notification click and dismiss events survive extra windows.** Each window built its own
+  `UNUserNotificationCenter` setup and replaced the process-wide delegate; closing a `window.open` window
+  dropped the delegate (the center holds it weakly) and silenced events for all windows. One shared center
+  and delegate now serve every window. Compile-checked in CI only; never run on a Mac.
 
 ### Added
 - **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being

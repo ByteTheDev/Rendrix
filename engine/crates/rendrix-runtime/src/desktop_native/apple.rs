@@ -89,7 +89,19 @@ struct Center {
     permission: Arc<AtomicU8>,
 }
 
-fn open_center() -> Option<Center> {
+thread_local! {
+    /// The notification center, its delegate and its categories are process-wide, so every window
+    /// shares one `Center` (created on first use, on the main thread). Opening one per window made
+    /// each new window replace the delegate, and closing that window dropped it, which silenced
+    /// click and dismiss events for every other window.
+    static SHARED: std::cell::OnceCell<Option<std::rc::Rc<Center>>> = const { std::cell::OnceCell::new() };
+}
+
+fn open_center() -> Option<std::rc::Rc<Center>> {
+    SHARED.with(|s| s.get_or_init(|| open_new_center().map(std::rc::Rc::new)).clone())
+}
+
+fn open_new_center() -> Option<Center> {
     NSBundle::mainBundle().bundleIdentifier()?;
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
@@ -115,7 +127,7 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 
 pub struct Notifier {
     tx: Sender<DesktopEvent>,
-    center: Option<Center>,
+    center: Option<std::rc::Rc<Center>>,
     shown: HashMap<u32, String>,
 }
 
