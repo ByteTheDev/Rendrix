@@ -41,14 +41,14 @@ Record: distro + version, Wayland vs X11, Mesa version, software vs hardware GL,
 
 ## Memory soak (all platforms)
 
-Procedure (no soak has been run; no numbers below are results):
+Procedure (run once, 2026-12-10 — see the results log below):
 
 1. Build a soak page: a long scrollable document (a few hundred rows) plus a
    `setInterval` that appends/removes a row every second and a rAF-driven animation,
-   so style, layout and paint stay warm.
-2. Run headless with sampling, e.g.:
-   `rendrix-runtime run soak.rdxapp --headless --script soak.json` in a loop, or the
-   windowed app, while sampling process RSS every 60 s for **≥ 30 minutes**
+   so style, layout and paint stay warm. The page used for the recorded run is 400 rows,
+   appends one row and drops the oldest every second, and toggles a class on two rows per frame.
+2. Run it with the runtime's own driver and sample RSS every 60 s for **≥ 30 minutes**:
+   `rendrix-runtime soak <app-dir> --seconds 1860 --frame-ms 16`
    (PowerShell: `Get-Process rendrix-runtime | Select WorkingSet64`;
    Linux: `ps -o rss=`; macOS: `ps -o rss=` or Activity Monitor).
 3. Expected (to be confirmed): RSS plateaus after warmup (fonts/atlas/text caches are
@@ -58,8 +58,29 @@ Procedure (no soak has been run; no numbers below are results):
 4. Also run `npm run bench` before/after (it supplies `--manifest-path engine/Cargo.toml`) and compare the
    M0 `shapes`/`restyles`/`layouts` counters in [PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md).
 
+### Results of the 2026-12-10 run
+
+Conditions: Windows 11, RTX 3060 (Vulkan), headless, `rendrix-runtime soak <app> --seconds 1860
+--frame-ms 16`, 400 rows with one row appended and the oldest removed every second and two class
+toggles per rAF. 74,298 frames, 39.9 fps average (the cadence is capped by the GPU submit path, not by
+the workload).
+
+Working set every 60 s (MB): 254, 255, 258, 259, 260, 261, 255, 256, 257, 258, 259, 260, 261, 263, then
+Windows trimmed the working set to 84 and it oscillated 71–77 for the rest of the run. The last four
+samples were taken while a second runtime instance (the static-page control below) was starting and are
+not part of this series.
+
+Private bytes sampled every 30 s from minute 17: 306.7 → 322.0 MB over ten minutes, i.e. **~1.5 MB/min**.
+That is above the 1 MB/min rule of thumb, so it was checked against a control: the same page with the
+append/remove loop removed (static document, same per-frame class toggles) held at **289.3, 289.3,
+289.3, 289.3 MB** (last sample 288.3), working set flat at 253.6 MB over 2.5 minutes — flat, with the shaping counter frozen at 800. The growth in the
+soak run is the paragraph cache filling: the mutating page shapes one new paragraph per second and the
+cache holds up to `PARA_CACHE_CAP` (8,192) entries, about 70 minutes' worth at that rate. No leak in the
+static case; the mutating case is bounded growth that a longer run should show plateauing. Filed as an
+observation, not a defect: a 45+ minute soak on a page with a fixed text set is the next check.
+
 ## Results log
 
 | Date | Platform / OS / GPU | Runtime sha | e2e | wpt | package | soak (30 min ΔRSS) | Notes |
 |---|---|---|---|---|---|---|---|
-| — | — | — | — | — | — | — | No manual runs recorded yet |
+| 2026-12-10 | Windows 11 / RTX 3060 (Vulkan) | `eafa28a` + perf/mutation-latency | not run | not run | not run | see below | 30 min, 74,298 frames at 39.9 fps |

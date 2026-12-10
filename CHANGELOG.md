@@ -33,6 +33,24 @@
 - **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
 
+### Performance
+- **Layout no longer pays two whole-tree walks it cannot use.** The `float`/`clear` re-arrange pass and
+  Taffy's mixed-`calc()` probe ran over every box on every layout; both now run only when some live
+  computed style actually floats, clears or carries a `calc()` dimension. The engine counts those styles
+  as they are written, replaced and freed (including `::before`/`::after`), so a float or `calc()`
+  appearing or disappearing later still re-arms the pass. Quiet-machine medians, five interleaved runs
+  against the previous build: a one-item text edit 4.44 → 4.01 ms, add/remove ten items 3.98 → 3.17 ms,
+  hover 2.04 → 1.74 ms, scroll 2.31 → 1.97 ms, resize 10.67 → 9.84 ms, idle 1.99 → 1.78 ms, with the
+  display list unchanged. See [docs/PERFORMANCE_AUDIT.md](docs/PERFORMANCE_AUDIT.md).
+- **The benchmark reports where layout time goes.** `npm run bench` now splits the layout column into
+  box generation and Taffy work, splits Taffy again into sync / solve / collect, and prints a `csv,` line
+  per scenario so runs can be diffed by parsing. On 1,000 items a one-item text edit spends 1.08 ms of
+  its 1.41 ms layout inside Taffy's own solve — re-solving the whole flex column, not the changed node.
+- **A memory soak driver exists.** `rendrix-runtime soak <app> --seconds N [--frame-ms MS]` runs an app's
+  frame loop headless for a fixed wall-clock span, so the soak in
+  [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) is reproducible; the first 30-minute run is
+  recorded in its results log.
+
 ### Added
 - **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being
   a Blinn-Phong demo:

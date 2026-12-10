@@ -28,11 +28,14 @@ the video frame pipeline is in place, but no codec is compiled in), R6.4 distrib
 manual accessibility verification, a quiet-machine cold-start absolute and scale measurement. A
 concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the performance audit).
 
-## Guiding priorities (updated 2026-11-24)
+## Guiding priorities (updated 2026-12-10)
 
-1. Re-measure cold start on a **quiet machine**. The concurrent-load 2026-11-22 run met the `< 0.2 s`
-   first-frame goal (81.0 ms), but no quiet absolute has been recorded.
-2. Mutation latency under 3 ms (120 FPS): residual Taffy re-solve + `InlineContent::key` rehashing.
+1. ~~Re-measure cold start on a quiet machine.~~ Done: 99.5 ms first frame (median of 5 quiet runs),
+   startup 454.3 ms — `docs/PERFORMANCE_AUDIT.md`, section "Quiet-machine baseline".
+2. Mutation latency under 3 ms (120 FPS). Measured quietly at 4.01 ms for a one-item text edit after
+   removing two whole-tree layout passes; the residual is Taffy re-solving the changed item's siblings
+   (1.08 ms), not style or box work. Removing it needs a Taffy-level change (upstream defensive caches
+   or a vendored patch), which is a dependency decision.
 3. macOS/Linux validation on real hardware plus the manual screen-reader pass in [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md).
 4. Web-target gaps: browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage, import cycles, runaway-script interrupt.
 5. Scale measurement: 50k+ nodes and a second machine/GPU.

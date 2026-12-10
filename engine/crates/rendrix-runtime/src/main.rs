@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! rendrix-runtime [run] <dir | app.rdxapp> [--headless] [--screenshot out.png] [--script steps.json] [--size WxH] [--scale S]
+//! rendrix-runtime soak <dir | app.rdxapp> [--seconds N] [--frame-ms MS] [--size WxH]  (memory soak driver)
 //! rendrix-runtime pack <dir | app.rdxapp> --out app.exe [--runtime path/to/rendrix-runtime.exe]
 //! rendrix-runtime                         (runs the bundle attached to this executable)
 //!
@@ -24,7 +25,7 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  rendrix-runtime [run] <dir | app.rdxapp> [--headless] [--screenshot out.png] [--script steps.json] [--size WxH] [--scale S]\n  rendrix-runtime [run] <dir | app.rdxapp> --headless --pdf out.pdf [--size WxH]\n  rendrix-runtime [run] <dir | app.rdxapp> --headless --frame-dir dir [--frames N] [--frame-ms MS] [--size WxH]\n  rendrix-runtime pack <dir | app.rdxapp> --out app[.exe] [--runtime path]\n  rendrix-runtime            (run the bundle attached to this executable)"
+        "usage:\n  rendrix-runtime [run] <dir | app.rdxapp> [--headless] [--screenshot out.png] [--script steps.json] [--size WxH] [--scale S]\n  rendrix-runtime [run] <dir | app.rdxapp> --headless --pdf out.pdf [--size WxH]\n  rendrix-runtime [run] <dir | app.rdxapp> --headless --frame-dir dir [--frames N] [--frame-ms MS] [--size WxH]\n  rendrix-runtime soak <dir | app.rdxapp> [--seconds N] [--frame-ms MS] [--size WxH]\n  rendrix-runtime pack <dir | app.rdxapp> --out app[.exe] [--runtime path]\n  rendrix-runtime            (run the bundle attached to this executable)"
     );
     std::process::exit(2);
 }
@@ -39,6 +40,7 @@ struct Args {
     frame_dir: Option<PathBuf>,
     frames: usize,
     frame_ms: u64,
+    seconds: u64,
     script: Option<PathBuf>,
     inspect: Option<PathBuf>,
     devtools: bool,
@@ -51,9 +53,9 @@ struct Args {
 #[cfg(not(target_arch = "wasm32"))]
 fn parse() -> Args {
     let mut it = std::env::args().skip(1).peekable();
-    let mut a = Args { cmd: "run".into(), path: None, headless: false, screenshot: None, pdf: None, frame_dir: None, frames: 60, frame_ms: 50, script: None, inspect: None, devtools: false, size: None, scale: 1.0, out: None, runtime: None };
+    let mut a = Args { cmd: "run".into(), path: None, headless: false, screenshot: None, pdf: None, frame_dir: None, frames: 60, frame_ms: 50, seconds: 60, script: None, inspect: None, devtools: false, size: None, scale: 1.0, out: None, runtime: None };
     if let Some(first) = it.peek() {
-        if first == "run" || first == "pack" || first == "doctor" || first == "bench" {
+        if first == "run" || first == "pack" || first == "doctor" || first == "bench" || first == "soak" {
             a.cmd = it.next().unwrap();
         }
     }
@@ -64,6 +66,7 @@ fn parse() -> Args {
             "--pdf" => a.pdf = it.next().map(PathBuf::from),
             "--frame-dir" => a.frame_dir = it.next().map(PathBuf::from),
             "--frames" => a.frames = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "--seconds" => a.seconds = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--frame-ms" => a.frame_ms = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--script" => a.script = it.next().map(PathBuf::from),
             "--inspect" => a.inspect = it.next().map(PathBuf::from),
@@ -117,6 +120,43 @@ fn real_main(args: Args) -> Result<(), String> {
         return rendrix_runtime::bench::run(items, 30);
     }
     let bundle = AppBundle::load(args.path.as_deref())?;
+    if args.cmd == "soak" {
+        // Memory soak driver: run the app's frame loop (timers, rAF, style, layout, paint and
+        // GPU submission) for a fixed wall-clock span, printing progress. RSS is sampled from
+        // outside (`Get-Process rendrix-runtime | Select WorkingSet64` on Windows, `ps -o rss=`
+        // elsewhere) — see docs/RELEASE_CHECKLIST.md for the procedure and the results log.
+        let mut h = Headless::new(&bundle, args.size.unwrap_or((bundle.width, bundle.height)), args.scale)?;
+        eprintln!("[rendrix] soak on {}", h.adapter);
+        h.settle(Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        let span = Duration::from_secs(args.seconds.max(1));
+        let cadence = Duration::from_millis(args.frame_ms.max(1));
+        let mut frames: u64 = 0;
+        let mut next_report = Duration::from_secs(60);
+        while started.elapsed() < span {
+            let _ = h.session.frame();
+            let _ = h.render_timed();
+            frames += 1;
+            let elapsed = started.elapsed();
+            if elapsed >= next_report {
+                let stats = h.session.engine.borrow().stats.clone();
+                println!(
+                    "[soak] {:>6.0}s frames {} ({:.1} fps) engine restyles {} layouts {} shapes {}",
+                    elapsed.as_secs_f64(),
+                    frames,
+                    frames as f64 / elapsed.as_secs_f64(),
+                    stats.restyles,
+                    stats.layouts,
+                    stats.shape_count
+                );
+                next_report += Duration::from_secs(60);
+            }
+            std::thread::sleep(cadence);
+        }
+        let elapsed = started.elapsed();
+        println!("[soak] done: {} frames in {:.1}s ({:.1} fps)", frames, elapsed.as_secs_f64(), frames as f64 / elapsed.as_secs_f64());
+        return Ok(());
+    }
     if args.cmd == "pack" {
         let out = args.out.ok_or("pack needs --out <file>")?;
         let runtime = match args.runtime {
