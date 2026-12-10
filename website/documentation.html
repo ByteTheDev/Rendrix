@@ -806,7 +806,7 @@ wasm stub) and `rendrix-web`. Native-only code in `rendrix-js/src/host.rs` (`std
 | `rendrix.fs` | ❌ | No filesystem on the web target: every op fails with the permission error |
 | `rendrix.dialog` | 🟡 | Rejects actionably (`file dialogs are not available on the web target (use an <input type=file> element instead)`) instead of pretending the user cancelled |
 | `rendrix.shell.openExternal` | ✅ | Forwarded to the page, which opens `http(s)`/`mailto:` in a new tab (`noopener,noreferrer`) |
-| `WebSocket` | ❌ | The socket handshake needs an OS thread per connection: script gets an `error` event (`WebSocket is not available on the web target yet`). Browser-backed sockets are follow-up work |
+| `WebSocket` | ✅ | The browser's own `WebSocket` behind the host's socket surface: same event order (`open` → `message`… → `close`), same 16-messages-per-frame budget, `ws://`/`wss://`, subprotocols, text/binary as `Blob` or `ArrayBuffer` per `binaryType`, close codes/reasons. The browser sets `Origin` itself, so the engine's synthetic origin is ignored; `securitypolicy`/mixed-content rules are the browser's |
 | Dedicated Workers | ❌ | Spawning answers `error` + `close` (`Workers are not supported on the web target yet`); the main-thread `Worker` class still exists for feature detection. Browser-Worker backing is follow-up work |
 | `rendrix.update` | ❌ | Rejects actionably (`app updates do not apply to the web target`) |
 | `matchMedia` refinement | 🟡 | `prefers-color-scheme` follows the page; `prefers-reduced-motion`/`prefers-contrast` still read the (absent on wasm) env overrides — pushing the browser settings through is follow-up work |

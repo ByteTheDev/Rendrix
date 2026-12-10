@@ -55,6 +55,15 @@
   `data:` URI or a bufferView), `emissiveFactor`, `alphaMode: BLEND` and `doubleSided`. Skinning,
   morph targets, animation, glTF cameras/lights, sparse accessors, Draco/meshopt/KTX2 and external
   `.bin` files are out of scope and are rejected or ignored with a named error.
+- **Web target: WebSockets.** The browser's own `WebSocket` now backs the host's socket surface,
+  because the native transport needs one OS thread per connection and wasm has none. The event
+  sequence is the native one — `open` (with the negotiated subprotocol), then `message`s, then one
+  `close` with the peer's code and reason (or a single `error` and a synthetic close when the
+  handshake fails) — and messages still enter script through the same 16-per-frame budget, so the
+  spill to the next tick behaves identically. Text and binary payloads both work (`binaryType`
+  controls the shape script sees), and `send`/`close` from script go straight to the browser
+  socket. The browser owns `Origin` for its own sockets, so the engine's synthetic origin is
+  ignored on this target.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser
