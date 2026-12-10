@@ -1,5 +1,9 @@
 # Release checklist (manual runs)
 
+Cutting the release itself — the version bump, the docs regeneration and the npm publish — is
+automated: see [RELEASING.md](RELEASING.md). This file is only the list of hardware runs CI cannot
+do, and nothing below has been executed yet.
+
 CI (`.github/workflows/ci.yml`) already builds and tests all three desktop targets:
 `cargo test --workspace --exclude rendrix-gfx` plus the `rendrix-gfx` suite run serially
 (because concurrent headless device creation intermittently segfaults on Linux), a release

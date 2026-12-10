@@ -18,7 +18,9 @@
     "test": "cargo test --workspace --manifest-path engine/Cargo.toml && node --test packages/cli/test/*.test.mjs",
     "test:cli": "node --test packages/cli/test/*.test.mjs",
     "bench": "cargo run --release -p rendrix-runtime --manifest-path engine/Cargo.toml -- bench 1000",
-    "typecheck": "node packages/cli/bin/rendrix.mjs check examples/app-counter"
+    "typecheck": "node packages/cli/bin/rendrix.mjs check examples/app-counter",
+    "release": "node scripts/release.mjs",
+    "test:release": "node --test scripts/release.test.mjs"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

@@ -23,6 +23,16 @@
   (~3 µs median at 1280×720). A decode-ahead worker paces frames to the playback clock and drops late
   ones. The decoder itself is the separate H.264 entry above.
 - Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
+- **Release cutting is one command:** `npm run release -- <version|major|minor|patch>` rewrites every
+  place the version lives (root, `packages/cli` and `packages/types` manifests, `[workspace.package]`,
+  the nine `rendrix-*` entries in `engine/Cargo.lock`, `bun.lock` and `rendrix.version` in the JS
+  prelude — sixteen tokens, and it fails rather than shipping one stale), regenerates the website
+  docs, verifies them, and commits `chore(release): X.Y.Z`. `--dry-run` prints the whole plan and
+  writes nothing; `--check` verifies agreement without touching anything.
+- **Tag-triggered npm publish:** `.github/workflows/release.yml` runs on `push: tags: ['v*']`, refuses a tag that disagrees with `packages/cli`'s version or with any
+  other version token, runs the CLI suite and `npm publish --provenance --access public`. A manual
+  dispatch does the same checks plus a `--dry-run` publish. Publishing needs the `NPM_TOKEN`
+  repository secret; see `docs/RELEASING.md`.
 
 ### Added
 - **Shrink-to-fit tables and `table-layout` (R3.3).** `width` accepts the `fit-content` keyword and
