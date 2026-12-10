@@ -189,6 +189,18 @@ Storage` is durable.** Local storage is one SQLite database per app
   browser reports a change (a `change` event, no `resize`), and the same preference now re-filters
   stylesheets, so `@media (prefers-reduced-motion: reduce)` matches. `prefers-contrast` is tracked
   as `more`/`less`/`no-preference` rather than the previous single boolean.
+- **`Intl` over bundled CLDR data:** ECMA-402 formatting without ICU. `Intl.NumberFormat` covers
+  decimal, percent, currency (symbol/code/name, accounting negatives), compact notation, fraction and
+  significant digits, grouping and sign display; `DateTimeFormat` covers date/time styles and
+  component options with `formatToParts`; `PluralRules` (cardinal and ordinal), `RelativeTimeFormat`
+  and `Collator` (numeric, sensitivity, caseFirst, ignorePunctuation) complete the set, and
+  `String.prototype.localeCompare` plus `Number`/`BigInt`/`Date.prototype.toLocale*` route through
+  them in the window and in workers. Six locales ship — en-US, en-GB, de-DE, fr-FR, es-ES and ja-JP —
+  as a generated CLDR 48 subset costing 20 KB for en-US and 113 KB for all six, against 379 KB of
+  CLDR data for the formatjs polyfill alone. Deliberate gaps, reported rather than approximated: no
+  IANA time-zone database (named zones throw; `UTC`, fixed offsets and the system zone work), no
+  scientific notation, no `unit` style, no range formatting, and collation is a
+  Unicode-decomposition ordering without per-locale tailorings. Details: `docs/LOCALES.md`.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser
