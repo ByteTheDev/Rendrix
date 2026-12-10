@@ -7,6 +7,7 @@
 // Requires a built runtime (`npm run runtime` or RENDRIX_RUNTIME).
 
 import { spawnSync } from 'node:child_process';
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
@@ -165,6 +166,39 @@ const CASES = [
       { js: rect('abs', 'y'), equals: '140' },
     ],
   },
+  {
+    // An auto-width table is as wide as its columns, not as wide as the page.
+    name: 'table-auto-shrinks-to-columns',
+    css: 'body{margin:0} td{font-size:0;height:10px;padding:0}',
+    html: '<table id="t"><colgroup><col width="60"><col width="40"></colgroup><tr><td id="a">a</td><td id="b">b</td></tr></table>',
+    checks: [
+      { js: rect('t', 'width'), equals: '100' },
+      { js: rect('a', 'width'), equals: '60' },
+      { js: rect('b', 'x'), equals: '60' },
+    ],
+  },
+  {
+    // `table-layout: fixed`: declared widths only, no content floor.
+    name: 'table-layout-fixed',
+    css: 'body{margin:0} #t{table-layout:fixed;width:200px} td{font-size:0;height:10px;padding:0}',
+    html: '<table id="t"><colgroup><col width="60"><col></colgroup><tr><td id="a">a long cell that would widen the column</td><td id="b">b</td></tr></table>',
+    checks: [
+      { js: rect('a', 'width'), equals: '60' },
+      { js: rect('b', 'x'), equals: '60' },
+      { js: rect('b', 'width'), equals: '140' },
+    ],
+  },
+  {
+    // Two floats share a line instead of stacking in the block direction.
+    name: 'float-side-by-side',
+    css: 'body{margin:0} #w{width:300px} #a,#b{float:left;width:100px;height:40px}',
+    html: '<div id="w"><div id="a"></div><div id="b"></div></div>',
+    checks: [
+      { js: rect('a', 'x'), equals: '0' },
+      { js: rect('b', 'x'), equals: '100' },
+      { js: `Math.round(document.getElementById('a').getBoundingClientRect().y) === Math.round(document.getElementById('b').getBoundingClientRect().y)`, equals: 'true' },
+    ],
+  },
 ];
 
 async function runCase(runtime, c) {
@@ -206,7 +240,7 @@ No browser parity is claimed.
 Run it: \`node scripts/wpt.mjs\` (needs a built runtime: \`npm run runtime\`).
 History: \`scripts/wpt-history.json\` (appended per run, last 50 kept).
 
-## Latest recorded run (${latest.date}): ${latest.pass}/${latest.total} (${rate})
+## Latest recorded run (${latest.date}${latest.revision ? `, \`${latest.revision}\`${latest.dirty ? ' + local changes' : ''}` : ''}${latest.built ? `, runtime built ${latest.built}` : ''}): ${latest.pass}/${latest.total} (${rate})
 
 ${history.length === 1 ? 'Only one run has been recorded in `scripts/wpt-history.json` so far; this is that run, not a repeated result.\n\n' : ''}|  | Case | Checks |
 |---|---|---|
@@ -233,7 +267,19 @@ async function main() {
     console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.name} (${r.detail})`);
   }
   const pass = results.filter(r => r.pass).length;
-  const latest = { date: new Date().toISOString().slice(0, 10), pass, total: results.length, cases: results };
+  // Which build produced this number: a conformance figure without its revision is not evidence.
+  const git = cmd => (spawnSync('git', cmd, { encoding: 'utf8' }).stdout || '').trim();
+  const latest = {
+    date: new Date().toISOString().slice(0, 10),
+    revision: git(['rev-parse', '--short', 'HEAD']),
+    dirty: git(['status', '--porcelain']) !== '',
+    runtime: path.basename(runtime),
+    // When the binary behind the numbers was built: these come from a runtime, not from source.
+    built: statSync(runtime).mtime.toISOString().slice(0, 16).replace('T', ' ') + 'Z',
+    pass,
+    total: results.length,
+    cases: results,
+  };
   let history = [];
   try { history = JSON.parse(await readFile(historyPath, 'utf8')); } catch { /* first run */ }
   if (!Array.isArray(history)) history = [];

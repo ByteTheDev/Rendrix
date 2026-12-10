@@ -9,14 +9,12 @@ No browser parity is claimed.
 Run it: `node scripts/wpt.mjs` (needs a built runtime: `npm run runtime`).
 History: `scripts/wpt-history.json` (appended per run, last 50 kept).
 
-## Latest recorded run (2026-11-15): 15/15 (100.0%)
-
-Only one run has been recorded in `scripts/wpt-history.json` so far; this is that run, not a repeated result.
+## Latest recorded run (2026-12-09, `99f9b9d`, runtime built 2026-12-09 22:52Z): 17/18 (94.4%)
 
 |  | Case | Checks |
 |---|---|---|
 | ✅ | table-2x2-grid | 4/4 |
-| ✅ | table-sections-caption-col | 4/4 |
+| ❌ | table-sections-caption-col | 2/4: rendrix-runtime: step 3 (expect): `Math.round(document.getElementById('b').getBoundingClientRect().x)` was 96, expected 100 |  | [expect] ok: (()=>{const c=document.getElementById('cap').getBoundingClientRect(),h=document.getElementById('h').getBoundingClientRect();return Math.round(h.y)>=Math.round |
 | ✅ | table-explicit-roles | 2/2 |
 | ✅ | table-ua-defaults | 3/3 |
 | ✅ | float-left-pin | 3/3 |
@@ -30,9 +28,13 @@ Only one run has been recorded in `scripts/wpt-history.json` so far; this is tha
 | ✅ | guard-grid-columns | 2/2 |
 | ✅ | guard-block-percent-padding | 2/2 |
 | ✅ | guard-absolute-position | 2/2 |
+| ✅ | table-auto-shrinks-to-columns | 3/3 |
+| ✅ | table-layout-fixed | 3/3 |
+| ✅ | float-side-by-side | 3/3 |
 
-## Recorded runs (up to 12 most recent; currently 1)
+## Recorded runs (up to 12 most recent; currently 2)
 
 | Date | Pass |
 |---|---|
+| 2026-12-09 | 17/18 (94.4%) |
 | 2026-11-15 | 15/15 (100.0%) |
