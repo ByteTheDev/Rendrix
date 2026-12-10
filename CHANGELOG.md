@@ -34,6 +34,21 @@
   test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
 
 ### Added
+- **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being
+  a Blinn-Phong demo:
+  - **Shadow maps.** `"shadows": true` (or `{enabled, mapSize, bias, point}`) renders the first
+    directional light into a single-cascade orthographic depth map fitted to the scene (2048² by
+    default, 3×3 PCF, one-texel normal offset) and the first point light into a cube map of
+    `mapSize/2` per face. The accuracy story is written down: a 2048 map over a 10-unit scene
+    resolves ~1 cm and softness is about one texel; there is no cascade split and no PCSS.
+  - **Instancing.** `meshes[].instances` draws N copies of one geometry from a single instance
+    buffer: 1000 boxes is one draw call where 1000 meshes are a thousand. The new
+    `benches/scene3d.rs` measures both and prints the draw counts (`last_3d_draws`).
+  - **PBR.** GGX metallic/roughness shading with Smith-Schlick visibility and Schlick Fresnel
+    replaces the flat Lambert+Blinn term, and the summed ambient light feeds an analytic
+    split-sum environment term so metal no longer reads black. Approximations are documented in
+    the shader and the matrix: no IBL probe or BRDF LUT, no area lights, no tonemapping/sRGB
+    encode.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser
