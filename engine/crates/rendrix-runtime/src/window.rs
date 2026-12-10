@@ -130,6 +130,31 @@ fn translate_key(ev: &KeyEvent, mods: ModifiersState) -> KeyInput {
     KeyInput { key: dom_key(&ev.logical_key), code, text: ev.text.as_ref().map(|t| t.to_string()), repeat: ev.repeat, mods: mods_of(mods) }
 }
 
+/// The application identity a Linux window manager sees: Wayland's `app_id` and X11's `WM_CLASS`.
+/// Compositors match it to a `.desktop` file to pick the icon, name and taskbar grouping; winit
+/// sets no `app_id` at all unless asked, which leaves every Wayland window anonymous. Restricted to
+/// the characters a desktop-file id allows.
+#[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))), allow(dead_code))]
+fn desktop_app_id(name: &str) -> String {
+    let id: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect();
+    let id = id.trim_matches('-');
+    if id.is_empty() { "rendrix-app".into() } else { id.to_string() }
+}
+
+#[cfg(test)]
+mod app_id_tests {
+    use super::*;
+
+    #[test]
+    fn names_become_desktop_file_ids() {
+        assert_eq!(desktop_app_id("My App"), "My-App");
+        assert_eq!(desktop_app_id("  notes.v2  "), "notes.v2");
+        assert_eq!(desktop_app_id("café ☕"), "caf");
+        assert_eq!(desktop_app_id("☕☕"), "rendrix-app");
+        assert_eq!(desktop_app_id(""), "rendrix-app");
+    }
+}
+
 fn cursor_icon(c: Cursor) -> CursorIcon {
     match c {
         Cursor::Pointer => CursorIcon::Pointer,
@@ -242,6 +267,12 @@ impl App {
     fn create_window_state(&mut self, event_loop: &ActiveEventLoop, width: u32, height: u32, title: &str, script_id: Option<u32>) -> Result<WindowId, String> {
         // AccessKit requires the adapter to exist before the window is shown for the first time.
         let attrs = WindowAttributes::default().with_visible(false).with_title(title).with_inner_size(LogicalSize::new(width as f64, height as f64));
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            let id = desktop_app_id(&self.bundle.name);
+            attrs.with_name(id.clone(), id)
+        };
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("create window: {e}"))?);
         let id = window.id();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: rendrix_gfx::context::default_backends(), ..Default::default() });
