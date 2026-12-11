@@ -197,6 +197,27 @@ pub struct HttpRequest {
 
 pub type HttpBackend = Rc<dyn Fn(HttpRequest)>;
 
+/// A platform's own WebSocket, for targets where the engine cannot open a socket itself (see
+/// [`DomHost::set_socket_backend`]).
+///
+/// The host keeps every piece of frame-loop bookkeeping — the `pending_fetches` slot the connect
+/// acquired, the per-frame delivery cap, and the event ordering script sees — and the backend only
+/// opens, writes, closes and reports. Each socket is identified by the id script's `WebSocket`
+/// object was created with, and every event the backend reports for it travels over `events` as a
+/// [`FetchResult`] tagged in `status_text` (`TAG_WS_OPEN`/`MESSAGE`/`CLOSE`/`ERROR`): exactly the
+/// sequence the native thread sends, so open → message… → close is preserved. A socket reports
+/// exactly one terminal event (`CLOSE` or `ERROR`) and nothing after it; that event must release
+/// the connect slot.
+pub trait SocketBackend {
+    /// Start connecting. Report later events on `events`; never block.
+    fn connect(&self, id: u32, url: &str, protocols: &[String], origin: Option<&str>, events: Sender<FetchResult>);
+    /// Write one message to an open socket. `Err` means the socket is gone (script sees
+    /// `InvalidStateError`).
+    fn send(&self, id: u32, data: &[u8], is_text: bool) -> Result<(), String>;
+    /// Start a close handshake. The backend reports the resulting `CLOSE` event on its own.
+    fn close(&self, id: u32, code: u16, reason: &str);
+}
+
 #[derive(Default)]
 struct Storage {
     local: BTreeMap<String, String>,
@@ -258,6 +279,8 @@ pub struct DomHost {
     pub gamepads_json: String,
     /// `navigator.maxTouchPoints` (0 on devices without a touch screen).
     pub max_touch_points: u32,
+    /// The platform's own WebSocket implementation, when it has one (see [`SocketBackend`]).
+    socket_backend: Option<Rc<dyn SocketBackend>>,
     /// Browser/platform HTTP implementation (wasm has no threads or sockets); native builds use `ureq`.
     pub http_backend: Option<HttpBackend>,
     /// Randomness source for `crypto.getRandomValues` where the OS RNG is not reachable from Rust (wasm).
@@ -300,6 +323,7 @@ pub struct WindowOpenRequest {
     pub features: String,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone)]
 enum WsCommand {
     Send(Vec<u8>, bool),
@@ -422,6 +446,7 @@ impl DomHost {
             clipboard: String::new(),
             gamepads_json: "[]".to_string(),
             max_touch_points: 0,
+            socket_backend: None,
             http_backend: None,
             rng: None,
             external_urls: Vec::new(),
@@ -644,6 +669,11 @@ impl DomHost {
         if self.tray.take().is_some() {
             self.desktop().remove_tray();
         }
+    }
+
+    /// Route WebSockets to the platform's own implementation instead of a thread per socket.
+    pub fn set_socket_backend(&mut self, backend: Rc<dyn SocketBackend>) {
+        self.socket_backend = Some(backend);
     }
 
     /// Disable persistence of localStorage (tests).
@@ -1044,28 +1074,38 @@ impl DomHost {
     }
 
     // ------------------------------------------------------------------------------------
-    // WebSocket client (A5). One OS thread per socket; the frame loop only sees tagged
-    // completion events (capped at WS_MAX_PER_TICK messages per tick in `poll_fetches`).
+    // WebSocket client (A5). Either the platform's own socket ([`SocketBackend`]) or one OS
+    // thread per socket; either way the frame loop only sees tagged completion events (capped at
+    // WS_MAX_PER_TICK messages per tick in `poll_fetches`).
     // ------------------------------------------------------------------------------------
 
-    #[cfg(target_arch = "wasm32")]
-    fn start_ws(&mut self, id: u32, _url: String, _protocols: Vec<String>, _origin: Option<String>) {
-        self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: b"WebSocket is not available on the web target yet".to_vec(), error: None, releases_slot: false });
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Connect a socket: validate, take a `pending_fetches` slot, then either hand it to the
+    /// platform's backend (which reports events on the host's own channel) or — where the engine
+    /// can open sockets itself — spawn the thread below.
     fn start_ws(&mut self, id: u32, url: String, protocols: Vec<String>, origin: Option<String>) {
-        // Local echo servers and tests use plain ws://; anything else needs permission.
-        let is_local = url_host(&url).is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1");
-        if !self.permissions.network && !is_local {
-            self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: b"network access is not permitted for this app".to_vec(), error: None, releases_slot: false });
-            return;
-        }
-        if !(url.starts_with("ws://") || url.starts_with("wss://")) {
-            self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: b"WebSocket URL must start with ws:// or wss://".to_vec(), error: None, releases_slot: false });
+        if let Some(reason) = ws_refusal(&self.permissions, &url) {
+            self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: reason.into_bytes(), error: None, releases_slot: false });
             return;
         }
         self.pending_fetches += 1;
+        if let Some(backend) = self.socket_backend.clone() {
+            backend.connect(id, &url, &protocols, origin.as_deref(), self.fetch_tx.clone());
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.start_ws_thread(id, url, protocols, origin);
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No threads here: a target without a [`SocketBackend`] cannot open sockets at all.
+            self.pending_fetches = self.pending_fetches.saturating_sub(1);
+            self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: b"WebSocket is not available on this target".to_vec(), error: None, releases_slot: false });
+        }
+    }
+
+    /// The native transport: one OS thread per socket, the only implementation on targets with
+    /// threads. Unreachable there when a [`SocketBackend`] is installed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_ws_thread(&mut self, id: u32, url: String, protocols: Vec<String>, origin: Option<String>) {
         let tx = self.fetch_tx.clone();
         let (cmd_tx, cmd_rx) = channel::<WsCommand>();
         self.ws_cmds.insert(id, cmd_tx);
@@ -1156,6 +1196,9 @@ impl DomHost {
     }
 
     fn ws_send_to(&mut self, id: u32, data: Vec<u8>, is_text: bool) -> Result<(), String> {
+        if let Some(backend) = &self.socket_backend {
+            return backend.send(id, &data, is_text);
+        }
         match self.ws_cmds.get(&id) {
             Some(tx) => tx.send(WsCommand::Send(data, is_text)).map_err(|_| "WebSocket is closed".to_string()),
             None => Err("WebSocket is closed".to_string()),
@@ -1163,8 +1206,12 @@ impl DomHost {
     }
 
     fn ws_close_socket(&mut self, id: u32, code: u16, reason: String) {
-        // The worker always answers with a close event that releases the connect slot, so no
-        // counter fix-up is needed here (a panicked worker would only cost a 16 ms wake cadence).
+        // Whichever transport owns the socket answers with a close event that releases the
+        // connect slot, so no counter fix-up is needed here.
+        if let Some(backend) = &self.socket_backend {
+            backend.close(id, code, &reason);
+            return;
+        }
         if let Some(tx) = self.ws_cmds.remove(&id) {
             let _ = tx.send(WsCommand::Close(code, reason));
         }
@@ -1315,6 +1362,20 @@ fn url_host(url: &str) -> Option<String> {
         None => host.split(':').next().unwrap_or("").to_string(),
     };
     if host.is_empty() { None } else { Some(host.to_ascii_lowercase()) }
+}
+
+/// Why a WebSocket connect is refused before it starts, if it is: the app may not use the network
+/// (loopback echo servers are always allowed) or the URL is not a WebSocket URL. Shared by the
+/// native thread transport and the platform backends so both answer identically.
+fn ws_refusal(permissions: &Permissions, url: &str) -> Option<String> {
+    let is_local = url_host(url).is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1");
+    if !permissions.network && !is_local {
+        return Some("network access is not permitted for this app".to_string());
+    }
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        return Some("WebSocket URL must start with ws:// or wss://".to_string());
+    }
+    None
 }
 
 /// OS "reduce motion" preference. No new system dependency is approved for this phase, so this
@@ -2609,6 +2670,92 @@ mod host_tests {
         h.echo_console = false;
         h.disable_storage_persistence();
         h
+    }
+
+    fn str_val(s: &str) -> Val {
+        Val::Str(s.to_string())
+    }
+
+    /// A `SocketBackend` standing in for a platform socket: it records what the host asks for
+    /// and lets the test decide which lifecycle events arrive and when.
+    #[derive(Default)]
+    struct FakeSockets {
+        connects: RefCell<Vec<(u32, String, Vec<String>)>>,
+        sent: RefCell<Vec<(u32, Vec<u8>, bool)>>,
+        closed: RefCell<Vec<(u32, u16, String)>>,
+        events: RefCell<Option<Sender<FetchResult>>>,
+    }
+
+    impl FakeSockets {
+        fn emit(&self, tag: &str, status: u16, body: &[u8], releases_slot: bool) {
+            let events = self.events.borrow();
+            events.as_ref().unwrap().send(FetchResult { id: 1, status, status_text: tag.into(), headers: vec![], body: body.to_vec(), error: None, releases_slot }).unwrap();
+        }
+    }
+
+    impl SocketBackend for FakeSockets {
+        fn connect(&self, id: u32, url: &str, protocols: &[String], _origin: Option<&str>, events: Sender<FetchResult>) {
+            self.connects.borrow_mut().push((id, url.to_string(), protocols.to_vec()));
+            *self.events.borrow_mut() = Some(events);
+        }
+        fn send(&self, id: u32, data: &[u8], is_text: bool) -> Result<(), String> {
+            self.sent.borrow_mut().push((id, data.to_vec(), is_text));
+            Ok(())
+        }
+        fn close(&self, id: u32, code: u16, reason: &str) {
+            self.closed.borrow_mut().push((id, code, reason.to_string()));
+        }
+    }
+
+    #[test]
+    fn socket_backend_serves_the_native_event_sequence() {
+        let mut h = host();
+        let sockets = Rc::new(FakeSockets::default());
+        h.set_socket_backend(sockets.clone());
+        h.call("ws_connect", &[Val::Num(1.0), str_val("ws://localhost:9/chat"), Val::List(vec![str_val("chat")]), str_val("https://app.test")]).unwrap();
+        assert_eq!(sockets.connects.borrow().as_slice(), [(1, "ws://localhost:9/chat".to_string(), vec!["chat".to_string()])]);
+        // The connect took the frame-loop slot the terminal event will release.
+        assert_eq!(h.pending_fetches, 1);
+
+        sockets.emit(TAG_WS_OPEN, 0, b"chat", false);
+        for i in 0..20 {
+            sockets.emit(TAG_WS_MESSAGE, 1, format!("m{i}").as_bytes(), false);
+        }
+        sockets.emit(TAG_WS_CLOSE, 1000, b"bye", true);
+        // Open, this frame's 16 messages and the close; the rest spilling to the next frame.
+        let first = h.poll_fetches();
+        let tags: Vec<(u16, String)> = first.iter().map(|r| (r.status, String::from_utf8_lossy(&r.body).to_string())).collect();
+        assert_eq!(tags.first(), Some(&(0, "chat".to_string())));
+        assert_eq!(tags.iter().filter(|(status, _)| *status == 1).count(), WS_MAX_PER_TICK);
+        assert_eq!(tags.last(), Some(&(1000, "bye".to_string())));
+        assert_eq!(h.pending_fetches, 0);
+        let rest = h.poll_fetches();
+        assert_eq!(rest.len(), 20 - WS_MAX_PER_TICK);
+
+        h.call("ws_send", &[Val::Num(1.0), str_val(&base64_encode(b"hello")), Val::Bool(true)]).unwrap();
+        assert_eq!(sockets.sent.borrow().as_slice(), [(1, b"hello".to_vec(), true)]);
+        h.call("ws_close", &[Val::Num(1.0), Val::Num(1000.0), str_val("done")]).unwrap();
+        assert_eq!(sockets.closed.borrow().as_slice(), [(1, 1000, "done".to_string())]);
+    }
+
+    #[test]
+    fn socket_backend_is_not_asked_to_connect_what_the_host_refuses() {
+        let mut h = host();
+        h.permissions.network = false;
+        let sockets = Rc::new(FakeSockets::default());
+        h.set_socket_backend(sockets.clone());
+        h.call("ws_connect", &[Val::Num(1.0), str_val("wss://example.com/socket"), Val::List(vec![]), Val::Null]).unwrap();
+        let refused = h.poll_fetches();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].status_text, TAG_WS_ERROR);
+        assert_eq!(String::from_utf8_lossy(&refused[0].body), "network access is not permitted for this app");
+        assert!(sockets.connects.borrow().is_empty());
+        assert_eq!(h.pending_fetches, 0);
+        // A non-WebSocket URL is refused the same way, and a loopback socket needs no permission.
+        h.call("ws_connect", &[Val::Num(2.0), str_val("http://localhost:9/"), Val::List(vec![]), Val::Null]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&h.poll_fetches()[0].body), "WebSocket URL must start with ws:// or wss://");
+        h.call("ws_connect", &[Val::Num(3.0), str_val("ws://127.0.0.1:9/"), Val::List(vec![]), Val::Null]).unwrap();
+        assert_eq!(sockets.connects.borrow().len(), 1);
     }
 
     #[test]

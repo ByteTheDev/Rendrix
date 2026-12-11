@@ -13,9 +13,11 @@
 
 mod desktop;
 mod engine;
+mod sockets;
 
 use desktop::{WebDesktop, WebDesktopState};
 use engine::{console_log, do_fetch, random_f64, BrowserEngine};
+use sockets::WebSockets;
 use rendrix_gfx::{GpuContext, Renderer};
 use rendrix_js::host::{FetchResult, HttpRequest};
 use rendrix_runtime::session::{Clipboard, GamepadState, KeyInput, Mods};
@@ -56,6 +58,8 @@ pub struct WebApp {
     clip_pending: Rc<RefCell<Option<String>>>,
     adapter: String,
     desktop: WebDesktopState,
+    /// The page's own sockets; freed of finished listeners once per frame.
+    sockets: Rc<WebSockets>,
 }
 
 fn install_panic_hook() {
@@ -119,18 +123,20 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
     let clipboard = Box::new(WebClipboard { text: clip_text.clone(), pending: clip_pending.clone() });
     let desktop = WebDesktopState::new(&notification_permission);
     let backend = WebDesktop(desktop.clone());
+    let sockets = WebSockets::new();
     let session = Session::new_with_engine(&bundle, clipboard, (css_w, css_h, dpr), |host| {
         {
             let mut h = host.borrow_mut();
             h.echo_console = false;
             h.rng = Some(Box::new(random_f64));
             h.http_backend = Some(Rc::new(http_backend));
+            h.set_socket_backend(sockets.clone());
             h.set_desktop_backend(Box::new(backend));
         }
         Ok(Box::new(BrowserEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
     })
     .map_err(|e| JsValue::from_str(&e))?;
-    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop })
+    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop, sockets })
 }
 
 fn cursor_css(c: rendrix_css::Cursor) -> &'static str {
@@ -161,6 +167,7 @@ impl WebApp {
     /// Run one frame: timers, rAF, style, layout, paint, present. Returns a JSON report telling the
     /// page what to do next (see the doc on the module).
     pub fn frame(&mut self) -> String {
+        self.sockets.reap();
         let info = self.session.frame();
         let console = self.session.js.host.borrow_mut().take_console();
         for (level, msg) in console {

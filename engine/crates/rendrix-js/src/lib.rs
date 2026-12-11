@@ -14,7 +14,7 @@ pub mod sourcemap;
 pub mod canvas_ops;
 
 pub use engine_trait::{Host, JsEngine, JsError, Val};
-pub use host::{DomHost, Permissions, WindowCommand, WindowOpenRequest};
+pub use host::{DomHost, Permissions, SocketBackend, WindowCommand, WindowOpenRequest};
 pub use media::{MediaClock, MediaOutput};
 pub use runtime::{JsRuntime, TickInfo, WorkerEvent, WorkerRegistry, WORKER_MAX_PER_TICK};
 
