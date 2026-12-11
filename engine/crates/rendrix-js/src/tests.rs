@@ -2351,3 +2351,112 @@ fn a_video_without_a_decoder_plays_its_audio_and_paints_nothing() {
     assert_eq!(s(&mut r, "vid.videoWidth"), "0");
     assert!(r.engine.borrow_mut().take_video_uploads().is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod browser_workers {
+    //! The wasm `WorkerRegistry` (the browser-backed one) compiled for the host, so its routing
+    //! rules — module resolution, the per-frame cap, liveness, no-backend failure — are tested
+    //! without a browser.
+
+    use crate::runtime::worker_stub::{WorkerBackend, WorkerEvent, WorkerRegistry, WORKER_MAX_PER_TICK};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::mpsc::Sender;
+
+    #[derive(Default)]
+    struct FakeWorkers {
+        spawned: RefCell<Vec<(u32, String, String, String)>>,
+        posted: RefCell<Vec<(u32, String)>>,
+        terminated: RefCell<Vec<u32>>,
+        events: RefCell<Option<Sender<WorkerEvent>>>,
+    }
+
+    impl FakeWorkers {
+        fn emit(&self, ev: WorkerEvent) {
+            self.events.borrow().as_ref().unwrap().send(ev).unwrap();
+        }
+    }
+
+    impl WorkerBackend for FakeWorkers {
+        fn spawn(&self, id: u32, key: &str, source: &str, kind: &str, _modules: &HashMap<String, String>, events: Sender<WorkerEvent>) {
+            self.spawned.borrow_mut().push((id, key.to_string(), source.to_string(), kind.to_string()));
+            *self.events.borrow_mut() = Some(events);
+        }
+        fn post(&self, id: u32, json: &str) {
+            self.posted.borrow_mut().push((id, json.to_string()));
+        }
+        fn terminate(&self, id: u32) {
+            self.terminated.borrow_mut().push(id);
+        }
+    }
+
+    fn registry() -> WorkerRegistry {
+        let mut reg = WorkerRegistry::new();
+        let mut modules = HashMap::new();
+        modules.insert("worker.js".to_string(), "postMessage('hi')".to_string());
+        modules.insert("lib/helper.js".to_string(), "export const x = 1".to_string());
+        reg.set_modules(modules);
+        reg.set_network(true);
+        reg
+    }
+
+    #[test]
+    fn spawn_without_a_backend_fails_loudly() {
+        let mut reg = registry();
+        reg.spawn(1, "worker.js", "module");
+        let (events, more) = reg.drain_capped(WORKER_MAX_PER_TICK);
+        assert!(!more);
+        assert!(matches!(&events[0], WorkerEvent::Error { worker: 1, message } if message.contains("no Worker backend")));
+        assert!(matches!(&events[1], WorkerEvent::Closed { worker: 1 }));
+        assert!(!reg.alive());
+    }
+
+    #[test]
+    fn spawn_resolves_the_bundle_module_and_reports_events_capped() {
+        let mut reg = registry();
+        let fake = Rc::new(FakeWorkers::default());
+        reg.set_backend(fake.clone());
+        reg.spawn(1, "./worker.js", "module");
+        reg.spawn(2, "lib/helper.js", "classic");
+        assert_eq!(
+            fake.spawned.borrow().as_slice(),
+            [(1, "worker.js".to_string(), "postMessage('hi')".to_string(), "module".to_string()), (2, "lib/helper.js".to_string(), "export const x = 1".to_string(), "classic".to_string())]
+        );
+        assert!(reg.alive());
+
+        for i in 0..20 {
+            fake.emit(WorkerEvent::Message { worker: 1, json: format!("{i}") });
+        }
+        let (events, more) = reg.drain_capped(WORKER_MAX_PER_TICK);
+        assert_eq!(events.len(), WORKER_MAX_PER_TICK);
+        assert!(more);
+        assert_eq!(reg.drain_capped(WORKER_MAX_PER_TICK).0.len(), 20 - WORKER_MAX_PER_TICK);
+
+        reg.post(1, "[1,\"x\"]");
+        assert_eq!(fake.posted.borrow().as_slice(), [(1, "[1,\"x\"]".to_string())]);
+        // An unknown or dead worker swallows a post instead of resurrecting it.
+        reg.post(9, "[]");
+        assert_eq!(fake.posted.borrow().len(), 1);
+
+        reg.terminate(2);
+        assert_eq!(fake.terminated.borrow().as_slice(), [2]);
+        reg.note_closed(2);
+        assert!(reg.alive());
+        reg.note_closed(1);
+        assert!(!reg.alive());
+        reg.shutdown();
+        assert!(!reg.alive());
+    }
+
+    #[test]
+    fn a_spec_outside_the_bundle_is_an_error_then_close() {
+        let mut reg = registry();
+        reg.set_backend(Rc::new(FakeWorkers::default()));
+        reg.spawn(1, "missing.js", "classic");
+        let (events, _) = reg.drain_capped(WORKER_MAX_PER_TICK);
+        assert!(matches!(&events[0], WorkerEvent::Error { worker: 1, message } if message.contains("Worker module not found")));
+        assert!(matches!(&events[1], WorkerEvent::Closed { worker: 1 }));
+        assert!(!reg.alive());
+    }
+}

@@ -24,7 +24,12 @@ mod worker;
 #[cfg(target_arch = "wasm32")]
 #[path = "worker_stub.rs"]
 mod worker;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "worker_stub.rs"]
+pub mod worker_stub;
 pub use worker::{WorkerEvent, WorkerRegistry, WORKER_MAX_PER_TICK};
+#[cfg(target_arch = "wasm32")]
+pub use worker::WorkerBackend;
 
 const EVENTS_JS: &str = include_str!("prelude/events.js");
 const DOM_JS: &str = include_str!("prelude/dom.js");
@@ -340,6 +345,12 @@ impl JsRuntime {
     /// Whether workers may fetch `http(s)` URLs (mirrors the bundle `network` permission).
     pub fn set_worker_network(&mut self, allow: bool) {
         self.workers.set_network(allow);
+    }
+
+    /// Route worker lifecycle to the platform's own Workers (the web target passes the browser's).
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_worker_backend(&mut self, backend: std::rc::Rc<dyn WorkerBackend>) {
+        self.workers.set_backend(backend);
     }
 
     /// Pump worker threads once: drain the main→worker outbox, then deliver up to

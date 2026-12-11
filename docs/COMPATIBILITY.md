@@ -178,7 +178,7 @@ wasm stub) and `rendrix-web`. Native-only code in `rendrix-js/src/host.rs` (`std
 | `rendrix.dialog` | 🟡 | Rejects actionably (`file dialogs are not available on the web target (use an <input type=file> element instead)`) instead of pretending the user cancelled |
 | `rendrix.shell.openExternal` | ✅ | Forwarded to the page, which opens `http(s)`/`mailto:` in a new tab (`noopener,noreferrer`) |
 | `WebSocket` | ❌ | The socket handshake needs an OS thread per connection: script gets an `error` event (`WebSocket is not available on the web target yet`). Browser-backed sockets are follow-up work |
-| Dedicated Workers | ❌ | Spawning answers `error` + `close` (`Workers are not supported on the web target yet`); the main-thread `Worker` class still exists for feature detection. Browser-Worker backing is follow-up work |
+| Dedicated Workers | ✅ | The browser's own `Worker` runs the bundle module (classic or module worker, its relative imports rewritten to blob URLs); `postMessage` keeps the prelude's `structuredClone` codec in both directions and events still enter script through the capped pump (16/frame), so ordering and the spill match native. `terminate()`, error events and per-id reuse behave as on desktop. Gaps: worker `console` output is not forwarded to the engine console, no nested `Worker` construction inside the worker's realm, and a worker that is still starting when the page closes is torn down with it |
 | `rendrix.update` | ❌ | Rejects actionably (`app updates do not apply to the web target`) |
 | `matchMedia` refinement | 🟡 | `prefers-color-scheme` follows the page; `prefers-reduced-motion`/`prefers-contrast` still read the (absent on wasm) env overrides — pushing the browser settings through is follow-up work |
 
