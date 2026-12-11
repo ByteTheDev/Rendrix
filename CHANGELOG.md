@@ -55,6 +55,12 @@
   `data:` URI or a bufferView), `emissiveFactor`, `alphaMode: BLEND` and `doubleSided`. Skinning,
   morph targets, animation, glTF cameras/lights, sparse accessors, Draco/meshopt/KTX2 and external
   `.bin` files are out of scope and are rejected or ignored with a named error.
+- **`mask-image` masks per pixel (R3.3).** The compositing layer now samples the mask image's
+  alpha across the box instead of folding the mask into one average opacity, so a gradient, a
+  shaped PNG or a mask that fades one edge masks exactly: a solid box under a half transparent
+  / half opaque mask paints two different colours instead of one. The mask covers the border box
+  (no `mask-size`/`mask-position`/`mask-repeat`/`mask-mode` yet), and an unresolved image
+  paints no mask.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser
