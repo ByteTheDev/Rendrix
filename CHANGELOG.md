@@ -134,6 +134,16 @@
   like a block. What remains is the containing-block boundary: floats still do not narrow the
   lines of a sibling block.
 
+### Added
+- **`writing-mode` lays text out in vertical columns (R3.3).** In `vertical-rl`/`vertical-lr` the
+  inline axis is the physical height: a paragraph takes its column length from the box's own
+  `height` (max-content when there is none) and its width is its columns, with a declared `width`
+  still winning as the block size. `TextMeasurer::measure` takes the inline limit in the content's
+  writing mode and answers the physical `(width, height)`, `rendrix-gfx`'s measurer transposes the
+  runs to match, and `getComputedStyle().writing-mode` reports the value. Glyphs inside a column
+  are still drawn on the horizontal baseline, so a vertical column reads sideways rather than
+  rotated; `text-orientation` and rotated vertical runs are the remaining gap.
+
 ### Fixed
 - **React adapter integration test (R5.1).** `packages/react-adapter`'s headless matrix now runs green,
   all 16 steps. The failure was in the test, not the adapter: its first step asserted the `Suspense`
