@@ -42,6 +42,14 @@ struct Sample {
     total_ms: f64,
     style_ms: f64,
     layout_ms: f64,
+    /// Box generation (patch/rebuild) inside the layout column.
+    box_ms: f64,
+    /// Taffy sync + solve inside the layout column.
+    taffy_ms: f64,
+    /// The Taffy column split: box→Taffy sync, Taffy's own solve, geometry collect.
+    sync_ms: f64,
+    solve_ms: f64,
+    collect_ms: f64,
     paint_ms: f64,
     gpu_ms: f64,
     /// M0: median newly shaped paragraphs per frame (`TextSystem::shape_count` delta).
@@ -146,6 +154,8 @@ pub fn run(items: usize, iterations: usize) -> Result<(), String> {
     let mut results: Vec<Sample> = Vec::new();
     let mut measure = |h: &mut Headless, name: &'static str, mut mutate: Box<dyn FnMut(&mut Headless, usize)>| {
         let (mut total, mut style, mut layout, mut paint, mut gpu) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut box_ms, mut taffy_ms, mut sync_ms, mut solve_ms, mut collect_ms) =
+            (vec![], vec![], vec![], vec![], vec![]);
         // M0 counters: per-frame deltas of shaping work and pipeline counters.
         let (mut shapes, mut restyles, mut layouts_n) = (vec![], vec![], vec![]);
         // Warm up caches (glyph atlas, paragraph cache) before measuring.
@@ -167,6 +177,11 @@ pub fn run(items: usize, iterations: usize) -> Result<(), String> {
             total.push(cpu + g);
             style.push(st.last_style_micros as f64 / 1000.0);
             layout.push(st.last_layout_micros as f64 / 1000.0);
+            box_ms.push(st.last_box_build_micros as f64 / 1000.0);
+            taffy_ms.push(st.last_taffy_layout_micros as f64 / 1000.0);
+            sync_ms.push(st.last_taffy_sync_micros as f64 / 1000.0);
+            solve_ms.push(st.last_taffy_solve_micros as f64 / 1000.0);
+            collect_ms.push(st.last_taffy_collect_micros as f64 / 1000.0);
             paint.push(st.last_paint_micros as f64 / 1000.0);
             gpu.push(g);
             shapes.push((cur_shapes - prev_shapes) as f64);
@@ -175,7 +190,22 @@ pub fn run(items: usize, iterations: usize) -> Result<(), String> {
             prev_shapes = cur_shapes;
             prev_stats = st;
         }
-        results.push(Sample { name, total_ms: median(&mut total), style_ms: median(&mut style), layout_ms: median(&mut layout), paint_ms: median(&mut paint), gpu_ms: median(&mut gpu), shapes: median(&mut shapes), restyles: median(&mut restyles), layouts_n: median(&mut layouts_n) });
+        results.push(Sample {
+            name,
+            total_ms: median(&mut total),
+            style_ms: median(&mut style),
+            layout_ms: median(&mut layout),
+            box_ms: median(&mut box_ms),
+            taffy_ms: median(&mut taffy_ms),
+            sync_ms: median(&mut sync_ms),
+            solve_ms: median(&mut solve_ms),
+            collect_ms: median(&mut collect_ms),
+            paint_ms: median(&mut paint),
+            gpu_ms: median(&mut gpu),
+            shapes: median(&mut shapes),
+            restyles: median(&mut restyles),
+            layouts_n: median(&mut layouts_n),
+        });
     };
 
     measure(&mut h, "idle frame (nothing changed)", Box::new(|_, _| {}));
@@ -244,14 +274,32 @@ pub fn run(items: usize, iterations: usize) -> Result<(), String> {
         }),
     );
 
-    println!("{:<44} {:>9} {:>8} {:>8} {:>8} {:>8} {:>7} {:>8} {:>8}", "scenario (median of N)", "total ms", "style", "layout", "paint", "GPU", "shapes", "restyles", "layouts");
+    println!(
+        "{:<40} {:>8} {:>7} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7} {:>6} {:>7} {:>7}",
+        "scenario (median of N)", "total ms", "style", "layout", "box", "taffy", "sync", "solve", "collect", "paint", "GPU", "shapes", "restyles", "layouts"
+    );
     for r in &results {
-        println!("{:<44} {:>9.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>7.1} {:>8.1} {:>8.1}", r.name, r.total_ms, r.style_ms, r.layout_ms, r.paint_ms, r.gpu_ms, r.shapes, r.restyles, r.layouts_n);
+        println!(
+            "{:<40} {:>8.2} {:>7.2} {:>7.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>6.2} {:>7.2} {:>7.2} {:>6.1} {:>7.1} {:>7.1}",
+            r.name, r.total_ms, r.style_ms, r.layout_ms, r.box_ms, r.taffy_ms, r.sync_ms, r.solve_ms, r.collect_ms,
+            r.paint_ms, r.gpu_ms, r.shapes, r.restyles, r.layouts_n
+        );
     }
-    // NOTE (M0 gaps, need production accessors — filed to main agent):
-    // Taffy `last_new_nodes`/`last_restyled_nodes` and atlas `evictions` are not reachable
-    // from here (`Engine.layout` and `Renderer.atlas` are private). This table records every
-    // counter that IS public today: shape_count, restyles/layouts/frames/full_restyles.
+    // `box`+`taffy` = `layout`; `sync`+`solve`+`collect` = `taffy` (sync is the box→Taffy
+    // conversion, solve is Taffy's own compute, collect is re-reading geometry into the map).
+    println!("layout = box + taffy; taffy = sync + solve + collect");
+    // Machine-readable copy of the table above, so A/B runs can be compared by parsing rather
+    // than by eyeballing fixed-width columns.
+    println!("csv,name,total_ms,style_ms,layout_ms,box_ms,taffy_ms,sync_ms,solve_ms,collect_ms,paint_ms,gpu_ms,shapes,restyles,layouts");
+    for r in &results {
+        println!(
+            "csv,{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.0},{:.0},{:.0}",
+            r.name, r.total_ms, r.style_ms, r.layout_ms, r.box_ms, r.taffy_ms, r.sync_ms, r.solve_ms, r.collect_ms,
+            r.paint_ms, r.gpu_ms, r.shapes, r.restyles, r.layouts_n
+        );
+    }
+    println!("csv,startup_total_ms,{:.3}", startup.as_secs_f64() * 1000.0);
+    println!("csv,first_frame_ms,{:.3}", first_frame.as_secs_f64() * 1000.0);
     let e = h.session.engine.borrow();
     let list = e.display_list();
     println!("\nlast display list: {} items; GPU batches {}, instances {}", list.items.len(), h.render_stats().1, h.render_stats().0);

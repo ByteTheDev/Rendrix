@@ -69,6 +69,11 @@ pub struct EngineStats {
     /// combined box-build + Taffy time; these split it without changing that public value.
     pub last_box_build_micros: u64,
     pub last_taffy_layout_micros: u64,
+    /// The Taffy layout column split three ways: box→Taffy sync, Taffy's own solve, and the
+    /// geometry collect. They sum to `last_taffy_layout_micros` (minus bookkeeping).
+    pub last_taffy_sync_micros: u64,
+    pub last_taffy_solve_micros: u64,
+    pub last_taffy_collect_micros: u64,
     /// Nanoseconds (converted to micros) spent shaping text during the most recent update,
     /// snapshotted from `TextSystem::shape_nanos`. Includes layout measurement and display-list
     /// painting (both call `TextSystem::paragraph`); excludes renderer glyph rasterisation / GPU.
@@ -158,6 +163,13 @@ pub struct Engine {
     /// True when the last `restyle` changed a layout-affecting property (or added
     /// a box). Paint-only restyles leave this false so `update` can skip Taffy.
     pub(crate) style_layout_changed: bool,
+    /// Live computed styles that carry a `float`/`clear` or a `calc()` dimension, counted as
+    /// styles are written (`restyle`) and retired (`take_freed`). Both post-passes below are
+    /// whole-tree walks that cannot change anything when the count is zero — the common case
+    /// for an app with no floats and no `calc()` — so they are skipped instead of walking
+    /// every box on every layout.
+    pub(crate) style_floats: usize,
+    pub(crate) style_calcs: usize,
     last_gc: f64,
     freed_log: Vec<NodeId>,
     pub stats: EngineStats,
@@ -168,6 +180,39 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Book-keeping for [`Engine::style_floats`] / [`Engine::style_calcs`]: add a live style.
+    pub(crate) fn count_style_features(&mut self, s: &Arc<ComputedStyle>) {
+        if s.float != rendrix_css::Float::None || s.clear != rendrix_css::Clear::None {
+            self.style_floats += 1;
+        }
+        if rendrix_layout::has_calc_in_style(s) {
+            self.style_calcs += 1;
+        }
+    }
+
+    /// Retire a style that is being replaced or dropped (its counters were added on write).
+    pub(crate) fn retire_style_features(&mut self, s: Option<&ComputedStyle>) {
+        let Some(s) = s else { return };
+        if s.float != rendrix_css::Float::None || s.clear != rendrix_css::Clear::None {
+            self.style_floats = self.style_floats.saturating_sub(1);
+        }
+        if rendrix_layout::has_calc_in_style(s) {
+            self.style_calcs = self.style_calcs.saturating_sub(1);
+        }
+    }
+
+    /// The float/clear post-pass only re-arranges containers whose children float or clear;
+    /// with no floating or clearing style anywhere it provably changes nothing.
+    pub(crate) fn has_float_or_clear(&self) -> bool {
+        self.style_floats > 0
+    }
+
+    /// True when some computed style still carries a `calc()` dimension, which is the only
+    /// thing a second exact layout pass is needed for.
+    pub(crate) fn has_calc_styles(&self) -> bool {
+        self.style_calcs > 0
+    }
+
     pub fn new(assets: Box<dyn AssetProvider>) -> Engine {
         Engine::with_document(Document::new(), assets)
     }
@@ -211,6 +256,8 @@ impl Engine {
             force_repaint: true,
             style_changed: false,
             style_layout_changed: false,
+            style_floats: 0,
+            style_calcs: 0,
             last_gc: 0.0,
             freed_log: Vec::new(),
             stats: EngineStats::default(),
@@ -429,6 +476,9 @@ impl Engine {
         self.stats.last_paint_micros = 0;
         self.stats.last_box_build_micros = 0;
         self.stats.last_taffy_layout_micros = 0;
+        self.stats.last_taffy_sync_micros = 0;
+        self.stats.last_taffy_solve_micros = 0;
+        self.stats.last_taffy_collect_micros = 0;
         self.stats.last_text_shape_micros = 0;
         self.stats.last_prewarm_micros = 0;
         // Latch the first repainted update. A second `update` inside the same `Session::frame`
@@ -449,24 +499,36 @@ impl Engine {
         // Nodes freed by the DOM must not leave stale caches behind.
         for id in self.doc.take_freed() {
             self.freed_log.push(id);
-            if let Some(s) = self.styles.get_mut(id as usize) {
-                *s = None;
+            if let Some(slot) = self.styles.get_mut(id as usize) {
+                if let Some(prev) = slot.take() {
+                    self.retire_style_features(Some(&prev));
+                }
             }
             self.anim.remove(&id);
-            self.pseudo.remove(&(id, true));
-            self.pseudo.remove(&(id, false));
+            if let Some(prev) = self.pseudo.remove(&(id, true)) {
+                self.retire_style_features(Some(&prev));
+            }
+            if let Some(prev) = self.pseudo.remove(&(id, false)) {
+                self.retire_style_features(Some(&prev));
+            }
             self.scroll.borrow_mut().remove(&id);
         }
         let dirty = self.doc.take_dirty();
         // Subtrees that were detached lose their cached styles: re-attaching restyles them in context.
         for root in &dirty.detached {
             for n in self.doc.depth_first(*root) {
-                if let Some(s) = self.styles.get_mut(n as usize) {
-                    *s = None;
+                if let Some(slot) = self.styles.get_mut(n as usize) {
+                    if let Some(prev) = slot.take() {
+                        self.retire_style_features(Some(&prev));
+                    }
                 }
                 self.anim.remove(&n);
-                self.pseudo.remove(&(n, true));
-                self.pseudo.remove(&(n, false));
+                if let Some(prev) = self.pseudo.remove(&(n, true)) {
+                    self.retire_style_features(Some(&prev));
+                }
+                if let Some(prev) = self.pseudo.remove(&(n, false)) {
+                    self.retire_style_features(Some(&prev));
+                }
             }
         }
         // P3 phase-1: a rebuild caused only by the media-context change (resize, DPR, dark
@@ -625,6 +687,7 @@ impl Engine {
                         let box_elapsed = t1.elapsed();
                         self.stats.last_box_build_micros += box_elapsed.as_micros() as u64;
                         let hint = if dirty_boxes.is_empty() { None } else { Some(&dirty_boxes) };
+                        self.layout.calc_hint = Some(self.has_calc_styles());
                         self.layout.layout_incremental_in_place(
                             &tree,
                             self.viewport,
@@ -634,8 +697,11 @@ impl Engine {
                         );
                         self.stats.last_taffy_layout_micros +=
                             t1.elapsed().saturating_sub(box_elapsed).as_micros() as u64;
+                        self.stats.last_taffy_sync_micros += self.layout.last_sync_micros;
+                        self.stats.last_taffy_solve_micros += self.layout.last_solve_micros;
+                        self.stats.last_taffy_collect_micros += self.layout.last_collect_micros;
                         self.layout_tree = Some(tree);
-                        if self.apply_float_clear() {
+                        if self.has_float_or_clear() && self.apply_float_clear() {
                             self.relayout_after_float_wrap();
                         }
                     }
@@ -667,10 +733,14 @@ impl Engine {
                         }
                     }
                     let t_taffy = web_time::Instant::now();
+                    self.layout.calc_hint = Some(self.has_calc_styles());
                     self.layout_result = self.layout.layout(&tree, self.viewport, &mut Measurer(&self.text));
                     self.stats.last_taffy_layout_micros += t_taffy.elapsed().as_micros() as u64;
+                    self.stats.last_taffy_sync_micros += self.layout.last_sync_micros;
+                    self.stats.last_taffy_solve_micros += self.layout.last_solve_micros;
+                    self.stats.last_taffy_collect_micros += self.layout.last_collect_micros;
                     self.layout_tree = Some(tree);
-                    if self.apply_float_clear() {
+                    if self.has_float_or_clear() && self.apply_float_clear() {
                         self.relayout_after_float_wrap();
                     }
                 } else {

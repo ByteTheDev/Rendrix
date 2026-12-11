@@ -296,10 +296,15 @@ impl Engine {
                     }
                     match fresh {
                         Some(s) => {
-                            self.pseudo.insert((id, key), s);
+                            if let Some(prev) = self.pseudo.insert((id, key), s.clone()) {
+                                self.retire_style_features(Some(&prev));
+                            }
+                            self.count_style_features(&s);
                         }
                         None => {
-                            self.pseudo.remove(&(id, key));
+                            if let Some(prev) = self.pseudo.remove(&(id, key)) {
+                                self.retire_style_features(Some(&prev));
+                            }
                         }
                     }
                 }
@@ -318,8 +323,12 @@ impl Engine {
                     }
                 }
                 self.update_motion(id, old.as_ref(), &new);
+                if !unchanged {
+                    self.retire_style_features(old.as_deref());
+                }
                 // Keep the old Arc when nothing changed so cached comparisons stay cheap.
                 let kept = if unchanged { old.unwrap() } else { new };
+                self.count_style_features(&kept);
                 self.styles[id as usize] = Some(kept.clone());
                 let kids: Vec<NodeId> = self.doc.children(id).collect();
                 for k in kids {

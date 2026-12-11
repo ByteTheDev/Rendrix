@@ -64,6 +64,15 @@ pub struct TaffyEngine {
     /// Number of `width: fit-content` boxes the last layout measured. Zero for documents
     /// without one, which is the common path: the pass never runs.
     pub last_fit_nodes: usize,
+    /// Where the last layout's time went: box→Taffy sync, Taffy's own solve, and the
+    /// geometry collect. The three sum to the layout call (plus bookkeeping), so a
+    /// regression can be attributed to one of them instead of the whole layout.
+    pub last_sync_micros: u64,
+    pub last_solve_micros: u64,
+    pub last_collect_micros: u64,
+    /// Caller knowledge about `calc()`: `Some(false)` skips the whole-tree probe for mixed
+    /// `calc()` dimensions, `Some(true)` forces the exact second pass, `None` probes.
+    pub calc_hint: Option<bool>,
 }
 
 impl Default for TaffyEngine {
@@ -85,6 +94,10 @@ impl TaffyEngine {
             last_collected_nodes: 0,
             fit_widths: HashMap::new(),
             last_fit_nodes: 0,
+            last_sync_micros: 0,
+            last_solve_micros: 0,
+            last_collect_micros: 0,
+            calc_hint: None,
         }
     }
 
@@ -343,22 +356,28 @@ impl TaffyEngine {
         // child ids that left a re-synced parent.
         let mut dirtied: Vec<(u64, bool)> = Vec::new();
         let mut dropped = Vec::new();
+        let mut timer = std::time::Instant::now();
         let root_node = self.sync(root, NO_PARENT, None, &mut stats, &mut tmp, &mut dirtied, &mut dropped, dirty, &affected, false);
+        self.last_sync_micros = timer.elapsed().as_micros() as u64;
         // Resolve dropped children against this frame's visits, then their subtrees vanish
         // from the Taffy tree, the cache and the collected geometry together.
         self.resolve_drops(&dropped, out);
         let avail = Size { width: AvailableSpace::Definite(viewport.0), height: AvailableSpace::Definite(viewport.1) };
+        timer = std::time::Instant::now();
         compute_with_measure(&mut self.tree, root_node, avail, measurer);
+        self.last_solve_micros = timer.elapsed().as_micros() as u64;
         // Collect only what the sync actually dirtied (plus their ancestors, which Taffy's
         // mark_dirty cleared as well, and the root, which `compute_root_layout` always
         // re-solves). Everything else carries its previous geometry forward untouched.
+        timer = std::time::Instant::now();
         self.collect_touched(&dirtied, out);
+        self.last_collect_micros = timer.elapsed().as_micros() as u64;
 
         // Mixed calc(): the first pass approximated Calc as its percent part to obtain
         // containing-block sizes; resolve to px and lay out again for exact geometry.
         let mut calc_root: Option<LayoutNode> = None;
         let mut tree_root = root_node;
-        if has_calc_in_tree(root) {
+        if self.calc_hint.unwrap_or_else(|| has_calc_in_tree(root)) {
             let resolved = resolve_tree_calcs(root, viewport.0, viewport.1, &out.boxes);
             // The resolved tree has fresh style Arcs, so the dirty hint no longer applies.
             let mut dirtied2: Vec<(u64, bool)> = Vec::new();
@@ -708,7 +727,7 @@ fn is_layout_calc(d: Dim) -> bool {
     matches!(d, Dim::Calc(..))
 }
 
-fn has_calc_in_style(s: &css::ComputedStyle) -> bool {
+pub fn has_calc_in_style(s: &css::ComputedStyle) -> bool {
     let any = |ds: &[Dim]| ds.iter().any(|d| is_layout_calc(*d));
     any(&[s.width, s.height, s.min_width, s.min_height, s.max_width, s.max_height, s.flex_basis, s.row_gap, s.column_gap])
         || any(&s.margin)
