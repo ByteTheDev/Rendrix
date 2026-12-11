@@ -9,9 +9,8 @@ fn rt_with(html: &str, assets: MapAssets) -> JsRuntime {
     let mut engine = Engine::with_document(doc, Box::new(assets));
     engine.set_viewport(400.0, 300.0, 1.0);
     let engine = Rc::new(RefCell::new(engine));
-    let rt = JsRuntime::new(engine, "rendrix-test", Permissions::allow_all()).expect("runtime");
+    let rt = JsRuntime::in_memory(engine, "rendrix-test", Permissions::allow_all()).expect("runtime");
     rt.host.borrow_mut().echo_console = false;
-    rt.host.borrow_mut().disable_storage_persistence();
     rt
 }
 
@@ -696,7 +695,7 @@ fn unsupported_apis_are_honestly_absent_or_throw() {
     let mut r = rt("<canvas id=c width=10 height=10></canvas>");
     assert_eq!(
         s(&mut r, "[typeof WebSocket, typeof XMLHttpRequest, typeof IntersectionObserver]"),
-        r#"["function","undefined","function"]"#
+        r#"["function","function","function"]"#
     );
     assert_eq!(
         s(&mut r, "[typeof WebGLRenderingContext, typeof WebGL2RenderingContext, typeof RendrixScene, typeof Rendrix3D]"),
@@ -710,6 +709,90 @@ fn unsupported_apis_are_honestly_absent_or_throw() {
     assert_eq!(s(&mut r, "e"), "attached");
     run(&mut r, "globalThis.e2 = (() => { try { document.body.attachShadow({ mode: 'open' }); return 'second-ok'; } catch (e) { return e.name; } })();");
     assert_eq!(s(&mut r, "e2"), "NotSupportedError");
+}
+
+#[test]
+fn xmlhttprequest_runs_the_2_0_sequence_over_a_data_url() {
+    let mut r = rt("");
+    run(
+        &mut r,
+        "globalThis.log = [];
+         const x = new XMLHttpRequest();
+         globalThis.initial = [x.readyState, x.status, x.responseText, x.response, x.getAllResponseHeaders(), x.getResponseHeader('x')];
+         x.onreadystatechange = () => log.push('rs' + x.readyState);
+         for (const t of ['loadstart', 'progress', 'load', 'loadend']) x.addEventListener(t, () => log.push(t));
+         x.open('GET', 'data:application/json;charset=utf-8,{\"a\":1}');
+         globalThis.opened = [x.readyState, log.join('|')];
+         x.send();
+         globalThis.sent = x.readyState;
+         x.onload = () => {
+           globalThis.done = [x.readyState, x.status, x.statusText, x.responseText, x.responseURL.indexOf('data:')];
+         };",
+    );
+    pump(&mut r, 50);
+    assert_eq!(s(&mut r, "initial"), "[0,0,\"\",\"\",\"\",null]");
+    assert_eq!(s(&mut r, "opened"), r#"[1,"rs1"]"#);
+    assert_eq!(s(&mut r, "sent"), "1");
+    assert_eq!(s(&mut r, "done"), r#"[4,200,"OK","{\"a\":1}",0]"#);
+    let log = s(&mut r, "log.join('|')");
+    let order: Vec<usize> = ["loadstart", "rs2", "rs3", "progress", "rs4", "load", "loadend"]
+        .iter()
+        .map(|t| log.split('|').position(|l| l == *t).unwrap_or_else(|| panic!("'{t}' missing from {log}")))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "event order wrong: {log}");
+    // GET with no body: no upload events, and a second send() is refused.
+    assert_eq!(s(&mut r, "(() => { try { x.send(); return 'no'; } catch (e) { return e.name; } })()"), "InvalidStateError");
+}
+
+#[test]
+fn xmlhttprequest_response_types_and_abort() {
+    let mut r = rt("");
+    run(
+        &mut r,
+        "globalThis.out = {};
+         const j = new XMLHttpRequest(); j.open('GET', 'data:application/json,{\"n\":7}'); j.responseType = 'json'; j.send();
+         const b = new XMLHttpRequest(); b.open('GET', 'data:text/plain,hi'); b.responseType = 'arraybuffer'; b.send();
+         const t = new XMLHttpRequest(); t.open('GET', 'data:text/plain,hi'); t.responseType = 'text'; t.send();
+         t.onload = () => { try { t.responseText.length; out.textOk = true; } catch (e) { out.textOk = e.name; } };
+         const e = new XMLHttpRequest();
+         e.open('GET', 'http://127.0.0.1:1/nope');
+         e.responseType = 'blob';
+         e.onerror = () => { out.error = [e.readyState, e.status, e.response]; };
+         e.send();
+         const a = new XMLHttpRequest();
+         a.open('GET', 'data:text/plain,gone');
+         a.onabort = () => { out.aborted = [a.readyState, a.status]; };
+         globalThis.abortEnd = 0;
+         a.onloadend = () => { abortEnd++; };
+         a.send(); a.abort();",
+    );
+    // The refused connection completes asynchronously; give the host thread room.
+    for _ in 0..150 {
+        pump(&mut r, 20);
+        if s(&mut r, "out.error !== undefined") == "true" { break; }
+    }
+    assert_eq!(s(&mut r, "j.response && j.response.n"), "7");
+    assert_eq!(s(&mut r, "new TextDecoder().decode(b.response)"), "hi");
+    assert_eq!(s(&mut r, "out.textOk"), "true");
+    // A refused/failed request reports status 0 and a null response, never a fake body.
+    assert_eq!(s(&mut r, "out.error"), "[4,0,null]", "{:?}", logs(&mut r));
+    // abort(): DONE + event, then UNSENT, with no response.
+    assert_eq!(s(&mut r, "out.aborted"), "[4,0]");
+    assert_eq!(s(&mut r, "abortEnd"), "1");
+    assert_eq!(s(&mut r, "(() => { try { const x = new XMLHttpRequest(); x.open('GET', 'data:text/plain,x', false); return 'no'; } catch (e) { return e.name; } })()"), "NotSupportedError");
+}
+
+#[test]
+fn storage_quota_and_usage_are_reported() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "rendrix.store.quota"), "5242880");
+    run(&mut r, "localStorage.setItem('a', '12345');");
+    assert_eq!(s(&mut r, "rendrix.store.usage()"), r#"{"bytes":6,"quota":5242880}"#);
+    assert_eq!(
+        s(&mut r, "(() => { try { localStorage.setItem('big', 'x'.repeat(5242880)); return 'no'; } catch (e) { return e.name + ':' + (e instanceof DOMException); } })()"),
+        "QuotaExceededError:true"
+    );
+    assert_eq!(s(&mut r, "localStorage.getItem('big')"), "null");
 }
 
 #[test]

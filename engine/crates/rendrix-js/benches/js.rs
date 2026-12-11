@@ -15,7 +15,7 @@ fn runtime() -> JsRuntime {
     let mut engine = Engine::with_document(doc, Box::new(MapAssets::default()));
     engine.set_viewport(400.0, 300.0, 1.0);
     let engine = Rc::new(RefCell::new(engine));
-    let rt = JsRuntime::new(engine, "bench", Permissions::allow_all()).expect("runtime");
+    let rt = JsRuntime::in_memory(engine, "bench", Permissions::allow_all()).expect("runtime");
     rt.host.borrow_mut().echo_console = false;
     rt.host.borrow_mut().disable_storage_persistence();
     rt

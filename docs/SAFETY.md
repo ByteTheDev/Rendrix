@@ -25,8 +25,9 @@ bundle trailer/format validation, and build-time rejection of Node built-ins and
   interrupt, so a runaway script hangs the worker (the page stays alive).
 * QuickJS and native crates are not hardened against malicious inputs; treat untrusted images, fonts and
   HTML as a risk.
-* Scripts can read the whole bundle and their own `localStorage` (a plain JSON file in the user data
-  directory, in-memory only on the web target). Nothing is encrypted.
+* Scripts can read the whole bundle and their own `localStorage` (one SQLite database per app in the
+  user data directory; the page's own `localStorage` on the web target). Nothing is encrypted, and
+  any process running as the user can read it.
 * A bundle appended to an executable is not integrity-checked by the runtime. Signing helpers are wired
   (`rendrix package --sign`, `--manifest`, `--manifest-key`, `--publish-url`, `--installer nsis`), but
   packages are unsigned by default and no signed macOS/Linux install has been run or recorded.

@@ -28,6 +28,9 @@ rendrix-media.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rquickjs.workspace = true
 getrandom = "0.2"
+# Durable `localStorage` (see `src/store.rs`): SQLite has no wasm32 build, and the web target
+# mirrors the page's own Web Storage instead.
+rusqlite.workspace = true
 ureq = { version = "2", default-features = false, features = ["tls"] }
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }

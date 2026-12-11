@@ -41,10 +41,11 @@ experimental and its integration test currently fails; do not build on it.
 Available: DOM and events, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, Shadow DOM and
 custom elements (minimal), timers, `requestAnimationFrame`, promises, `fetch` with `FormData` and cookies,
 `WebSocket`, `URL`, `localStorage`, `AbortController`, `TextEncoder`/`TextDecoder`, `structuredClone`,
-`matchMedia`, `crypto.getRandomValues` and `subtle.digest`, Canvas 2D, dedicated `Worker`.
+`matchMedia`, `crypto.getRandomValues` and `subtle.digest`, Canvas 2D, dedicated `Worker`,
+`XMLHttpRequest` (asynchronous only) and durable `localStorage` (`rendrix.store` reports its quota).
 
-Missing: `XMLHttpRequest`, `IndexedDB`, Service Workers, `<video>`, `<audio>`, `Intl`, `WebAssembly`,
-Node and Bun APIs. See [Compatibility](compatibility.md) for the partial ones.
+Missing: `IndexedDB`, Service Workers, `<video>`, `<audio>`, `Intl`, `WebAssembly`, Node and Bun APIs.
+See [Compatibility](compatibility.md) for the partial ones.
 
 ## Permissions at run time
 

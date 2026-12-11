@@ -36,6 +36,10 @@ sys-locale = "0.3"
 brotli-decompressor = "6"
 miniz_oxide = "0.9"
 glam = "0.34"
+# `localStorage` durability: SQLite compiled from its C source (`bundled`), so the store needs no
+# system library and behaves identically on every desktop, mobile and BSD target. `rusqlite` has no
+# wasm32 backend, so the web target keeps the page-backed mirror instead (see `rendrix-web`).
+rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 
 rendrix-css = { path = "crates/rendrix-css" }
 rendrix-dom = { path = "crates/rendrix-dom" }

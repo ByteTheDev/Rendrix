@@ -15,10 +15,10 @@
       "note": "Release build on windows-latest (fat LTO + strip), measured 2026-12-09: 18.42 MiB, 377.5 KiB of headroom."
     },
     "android-arm64": {
-      "bytes": 14808064,
-      "measured": 14517200,
-      "date": "2026-12-09",
-      "note": "librendrix_runtime.so built by scripts/build-mobile-runtime.mjs android-arm64 on ubuntu-latest."
+      "bytes": 16934260,
+      "measured": 16602216,
+      "date": "2026-12-11",
+      "note": "librendrix_runtime.so built by scripts/build-mobile-runtime.mjs android-arm64 on ubuntu-latest. Grew from 14,517,200 to 16,602,216 bytes (+2,085,016, ~1.99 MiB) when localStorage moved to SQLite: rusqlite is built with the bundled SQLite C source, which links into every target's binary. Durability (atomic commits, crash-safe writes) is the reason for the dependency; the budget is measurement + 2% headroom."
     }
   }
 }
