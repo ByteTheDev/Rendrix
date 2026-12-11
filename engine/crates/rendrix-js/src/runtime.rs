@@ -257,6 +257,12 @@ impl JsRuntime {
 
     pub fn viewport_changed(&mut self) {
         self.call("__rendrix_viewportChanged", vec![]);
+    }
+
+    /// Accessibility preferences changed: `MediaQueryList` objects fire `change`, without a
+    /// `resize` (the layout did not move, only what it matches).
+    pub fn media_prefs_changed(&mut self) {
+        self.call("__rendrix_mediaPrefsChanged", vec![]);
         self.finish_task();
     }
 

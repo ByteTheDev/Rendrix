@@ -1338,13 +1338,23 @@ function afterTask() {
   nodesFreed();
 }
 
-function viewportChanged() {
-  windowTarget.dispatchEvent(new Event('resize'));
+function notifyMediaChanges() {
   for (const ref of [...mediaLists]) {
     const m = ref.deref(); if (!m) { mediaLists.delete(ref); continue; }
     const now = N('media_matches', m.media);
     if (now !== m._m) { m._m = now; const ev = new Event('change'); ev.matches = now; ev.media = m.media; m.dispatchEvent(ev); }
   }
+}
+
+function viewportChanged() {
+  windowTarget.dispatchEvent(new Event('resize'));
+  notifyMediaChanges();
+}
+
+// A preference the page saw change (`prefers-reduced-motion`, `prefers-contrast`): no resize, only
+// the `change` events a browser sends.
+function mediaPrefsChanged() {
+  notifyMediaChanges();
 }
 
 function boot() {
@@ -1442,7 +1452,7 @@ for (const type of ON_EVENTS) {
 }
 
 // Entry points for the Rust side.
-const rendrixApi = { dispatch: rendrixDispatch, timer: runTimer, raf: runRaf, afterTask, fetchDone, viewportChanged, boot, unhandledRejection,
+const rendrixApi = { dispatch: rendrixDispatch, timer: runTimer, raf: runRaf, afterTask, fetchDone, viewportChanged, mediaPrefsChanged, boot, unhandledRejection,
   focus: id => setFocus(id === null ? null : wrap(id)), fireInput: (id, type, data) => fireInputEvents(wrap(id), type, data),
   checkResize, checkIntersections, checkObservers,
   desktopEvent,

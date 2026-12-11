@@ -180,7 +180,7 @@ wasm stub) and `rendrix-web`. Native-only code in `rendrix-js/src/host.rs` (`std
 | `WebSocket` | ❌ | The socket handshake needs an OS thread per connection: script gets an `error` event (`WebSocket is not available on the web target yet`). Browser-backed sockets are follow-up work |
 | Dedicated Workers | ❌ | Spawning answers `error` + `close` (`Workers are not supported on the web target yet`); the main-thread `Worker` class still exists for feature detection. Browser-Worker backing is follow-up work |
 | `rendrix.update` | ❌ | Rejects actionably (`app updates do not apply to the web target`) |
-| `matchMedia` refinement | 🟡 | `prefers-color-scheme` follows the page; `prefers-reduced-motion`/`prefers-contrast` still read the (absent on wasm) env overrides — pushing the browser settings through is follow-up work |
+| `matchMedia` refinement | ✅ | `prefers-color-scheme`, `prefers-reduced-motion`, `prefers-contrast: more/less/no-preference` all answer from the page's `matchMedia`, pushed at mount and again on every browser `change` (no env override on this target). A `MediaQueryList` fires `change` without a `resize`, and `@media (prefers-reduced-motion: reduce)` in a stylesheet now follows the same preference |
 
 ## Android and iOS (experimental)
 
