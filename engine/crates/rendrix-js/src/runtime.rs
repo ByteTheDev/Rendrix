@@ -69,10 +69,13 @@ impl JsRuntime {
     }
 
     /// A runtime with no durable storage and no data-directory side effects (tests and benchmarks).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn in_memory(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> Result<JsRuntime, JsError> {
         Self::build(engine, app_name, permissions, false)
     }
 
+    /// QuickJS is native-only: the web target supplies its own engine through [`JsRuntime::new_with_engine`].
+    #[cfg(not(target_arch = "wasm32"))]
     fn build(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions, durable: bool) -> Result<JsRuntime, JsError> {
         Self::new_with_engine_durable(engine, app_name, permissions, durable, |host| Ok(Box::new(QuickJsEngine::new(host)?) as Box<dyn JsEngine>))
     }

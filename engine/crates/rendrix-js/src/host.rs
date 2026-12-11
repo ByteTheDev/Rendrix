@@ -443,6 +443,8 @@ impl DomHost {
         DomHost::build(engine, app_name, permissions, false)
     }
 
+    // `durable` only drives the native SQLite open; the web target keeps its areas in memory.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     pub(crate) fn build(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions, durable: bool) -> DomHost {
         let (fetch_tx, fetch_rx) = channel();
         let (cookie_tx, cookie_rx) = channel();
