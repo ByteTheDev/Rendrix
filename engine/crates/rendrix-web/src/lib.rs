@@ -13,9 +13,11 @@
 
 mod desktop;
 mod engine;
+mod storage;
 
 use desktop::{WebDesktop, WebDesktopState};
 use engine::{console_log, do_fetch, random_f64, BrowserEngine};
+use storage::{StorageWrite, WebStorage};
 use rendrix_gfx::{GpuContext, Renderer};
 use rendrix_js::host::{FetchResult, HttpRequest};
 use rendrix_runtime::session::{Clipboard, GamepadState, KeyInput, Mods};
@@ -56,6 +58,8 @@ pub struct WebApp {
     clip_pending: Rc<RefCell<Option<String>>>,
     adapter: String,
     desktop: WebDesktopState,
+    /// `localStorage`/`sessionStorage` writes the page has not applied yet.
+    storage_writes: Rc<RefCell<Vec<StorageWrite>>>,
 }
 
 fn install_panic_hook() {
@@ -90,9 +94,11 @@ fn http_backend(req: HttpRequest) {
 
 /// Boot an app on `canvas` (transferred from the page). `bundle_json` is a `rendrix-app/1` bundle
 /// as produced by `rendrix build`. Sizes are CSS pixels; `dpr` is the device pixel ratio;
-/// `notification_permission` is the page's `Notification.permission`.
+/// `notification_permission` is the page's `Notification.permission`; `storage_json` is the
+/// snapshot of the browser's `localStorage`/`sessionStorage` the page took at mount
+/// (`{"local": {…}, "session": {…}}`, empty areas when the browser blocks storage).
 #[wasm_bindgen]
-pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w: f32, css_h: f32, dpr: f32, notification_permission: String) -> Result<WebApp, JsValue> {
+pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w: f32, css_h: f32, dpr: f32, notification_permission: String, storage_json: String) -> Result<WebApp, JsValue> {
     install_panic_hook();
     let bundle = AppBundle::from_json(&bundle_json).map_err(|e| JsValue::from_str(&format!("invalid app bundle: {e}")))?;
     let size = (((css_w * dpr).round() as u32).max(1), ((css_h * dpr).round() as u32).max(1));
@@ -119,18 +125,21 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
     let clipboard = Box::new(WebClipboard { text: clip_text.clone(), pending: clip_pending.clone() });
     let desktop = WebDesktopState::new(&notification_permission);
     let backend = WebDesktop(desktop.clone());
+    let web_storage = WebStorage::new(serde_json::from_str(&storage_json).unwrap_or_else(|_| json!({})));
+    let storage_writes = web_storage.writes();
     let session = Session::new_with_engine(&bundle, clipboard, (css_w, css_h, dpr), |host| {
         {
             let mut h = host.borrow_mut();
             h.echo_console = false;
             h.rng = Some(Box::new(random_f64));
             h.http_backend = Some(Rc::new(http_backend));
+            h.set_storage_backend(Rc::new(web_storage));
             h.set_desktop_backend(Box::new(backend));
         }
         Ok(Box::new(BrowserEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
     })
     .map_err(|e| JsValue::from_str(&e))?;
-    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop })
+    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop, storage_writes })
 }
 
 fn cursor_css(c: rendrix_css::Cursor) -> &'static str {
@@ -187,6 +196,7 @@ impl WebApp {
             "external": external,
             "textRects": text_rects,
             "notifications": self.desktop.take_commands(),
+            "storage": storage::take_report(&self.storage_writes),
         })
         .to_string()
     }

@@ -218,6 +218,15 @@
 ## 0.5.3 — Desktop services, mobile support, range input, table spans and container units
 
 ### Added
+- **Web target: `localStorage`/`sessionStorage` persist.** The browser's own storage now backs both
+  areas. Script stays synchronous — the host keeps a mirror of each area in memory — while the page
+  reads the real `localStorage`/`sessionStorage` once at mount (the snapshot that seeds the mirror)
+  and applies every write the engine reports on the next frame message. A value set with
+  `localStorage.setItem` survives a reload; `sessionStorage` survives that tab's reloads and goes
+  with the tab. The Web Storage API does not exist inside a Worker, which is where the engine runs,
+  so this is the only route to it. A page that refuses storage (sandboxed iframe, blocked
+  third-party data) starts with empty areas and stays in memory, and writes another tab makes are
+  not merged (`storage` events from other tabs are not forwarded).
 - **Android and iOS (experimental):** the runtime now builds for both; `rendrix package --target
   android-arm64|android-x64|android-armv7` produces a signed APK and `--target
   ios-arm64|ios-sim-arm64|ios-sim-x64` an `.app` (plus `.ipa` for devices). See `docs/MOBILE.md`.
