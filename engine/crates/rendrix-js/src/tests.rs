@@ -2351,3 +2351,166 @@ fn a_video_without_a_decoder_plays_its_audio_and_paints_nothing() {
     assert_eq!(s(&mut r, "vid.videoWidth"), "0");
     assert!(r.engine.borrow_mut().take_video_uploads().is_empty());
 }
+
+// ----- Intl: formatted output per locale -------------------------------------------------------
+// Every assertion here is an exact formatted string, because the point of `Intl` is the text it
+// produces. Expectations were cross-checked against Node's ICU on 6 084 (format, locale, option)
+// combinations while the formatter was written; see docs/LOCALES.md.
+
+#[test]
+fn intl_number_format_decimal_percent_and_currency() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US').format(1234567.891)"), "1,234,567.891");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-DE').format(1234567.891)"), "1.234.567,891");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'percent'}).format(0.256)"), "26%");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'}).format(1234.5)"), "$1,234.50");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-DE', {style:'currency', currency:'EUR'}).format(1234.5)"), "1.234,50\u{a0}\u{20ac}");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('ja-JP', {style:'currency', currency:'JPY'}).format(1234.5)"), "\u{ffe5}1,235", "zero-decimal currency rounds to a whole yen");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencySign:'accounting'}).format(-1234.5)"), "($1,234.50)");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencyDisplay:'name'}).format(1.5)"), "1.50 US dollars");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencyDisplay:'code'}).format(5)"), "USD\u{a0}5.00");
+}
+
+#[test]
+fn intl_number_format_compact_notation() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {notation:'compact'}).format(1234)"), "1.2K");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {notation:'compact'}).format(1234567)"), "1.2M");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {notation:'compact', compactDisplay:'long'}).format(1200)"), "1.2 thousand");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('ja-JP', {notation:'compact'}).format(12345678)"), "1235\u{4e07}", "Japanese groups by 10^4");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-DE', {notation:'compact'}).format(1500000)"), "1,5\u{a0}Mio.");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('fr-FR', {notation:'compact'}).format(1500)"), "1,5\u{a0}k", "the unit is separated with a no-break space");
+}
+
+#[test]
+fn intl_number_format_digits_signs_and_grouping() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}).format(1.005)"), "1.01", "rounds the shortest decimal, like the web");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {maximumSignificantDigits:3}).format(1234.5)"), "1,230");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {useGrouping:false}).format(1234567)"), "1234567");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('es-ES').format(1234)"), "1234", "Spanish does not group four-digit numbers");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('es-ES').format(12345)"), "12.345");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {signDisplay:'always'}).format(5)"), "+5");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US').format(-0)"), "-0");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-DE').format(123456789012345678901234567890n)"), "123.456.789.012.345.678.901.234.567.890", "BigInt keeps every digit");
+    assert_eq!(
+        s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'}).formatToParts(-1234.5).map(p => p.type + '=' + JSON.stringify(p.value)).join(' ')"),
+        "minusSign=\"-\" currency=\"$\" integer=\"1\" group=\",\" integer=\"234\" decimal=\".\" fraction=\"50\""
+    );
+}
+
+#[test]
+fn intl_date_time_format_styles() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.d = new Date(Date.UTC(2026, 0, 5, 15, 4, 9));");
+    let fmt = |r: &mut JsRuntime, locale: &str, opts: &str| s(r, &format!("new Intl.DateTimeFormat('{locale}', {{timeZone:'UTC', {opts}}}).format(d)"));
+    assert_eq!(fmt(&mut r, "en-US", "dateStyle:'full'"), "Monday, January 5, 2026");
+    assert_eq!(fmt(&mut r, "en-GB", "dateStyle:'medium'"), "5 Jan 2026");
+    assert_eq!(fmt(&mut r, "de-DE", "dateStyle:'long'"), "5. Januar 2026");
+    assert_eq!(fmt(&mut r, "fr-FR", "dateStyle:'short'"), "05/01/2026");
+    assert_eq!(fmt(&mut r, "es-ES", "dateStyle:'long'"), "5 de enero de 2026");
+    assert_eq!(fmt(&mut r, "ja-JP", "dateStyle:'full'"), "2026\u{5e74}1\u{6708}5\u{65e5}\u{6708}\u{66dc}\u{65e5}");
+    assert_eq!(fmt(&mut r, "en-US", "timeStyle:'medium'"), "3:04:09\u{202f}PM");
+    assert_eq!(fmt(&mut r, "de-DE", "timeStyle:'short'"), "15:04");
+    assert_eq!(fmt(&mut r, "en-US", "dateStyle:'full', timeStyle:'short'"), "Monday, January 5, 2026 at 3:04\u{202f}PM");
+    assert_eq!(fmt(&mut r, "en-US", "timeStyle:'long'"), "3:04:09\u{202f}PM UTC", "no tz database: zone names render as the offset");
+}
+
+#[test]
+fn intl_date_time_format_components_and_hour_cycles() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.d = new Date(Date.UTC(2026, 0, 5, 15, 4, 9)); globalThis.old = new Date(Date.UTC(1912, 5, 1));");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('de-DE', {year:'numeric', month:'long', day:'numeric', timeZone:'UTC'}).format(d)"), "5. Januar 2026");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {weekday:'short', year:'2-digit', month:'2-digit', day:'2-digit', timeZone:'UTC'}).format(d)"), "Mon, 01/05/26");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {hour:'numeric', minute:'2-digit', hour12:false, timeZone:'UTC'}).format(d)"), "15:04");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('de-DE', {hour:'numeric', minute:'2-digit', hour12:true, timeZone:'UTC'}).format(d)"), "3:04\u{202f}PM");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {year:'numeric', month:'numeric', day:'numeric', era:'short', timeZone:'UTC'}).format(old)"), "6/1/1912 AD");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {dateStyle:'short', timeStyle:'short', timeZone:'+05:30'}).format(d)"), "1/5/26, 8:34\u{202f}PM", "fixed offsets shift the wall clock");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('ja-JP', {timeZone:'UTC'}).format(d)"), "2026/1/5", "the default is the date without a time");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {hour:'numeric', timeZone:'UTC'}).resolvedOptions().hour12"), "true");
+}
+
+#[test]
+fn intl_relative_time_format() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('en-US', {numeric:'auto'}).format(-1, 'day')"), "yesterday");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('en-US').format(3, 'day')"), "in 3 days");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('de-DE', {style:'short'}).format(-2, 'hour')"), "vor 2 Std.");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('fr-FR').format(1, 'month')"), "dans 1 mois");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('en-US', {numeric:'auto'}).format(2, 'day')"), "in 2 days", "numeric:auto only short-circuits -1/0/1");
+}
+
+#[test]
+fn intl_plural_rules_cardinal_and_ordinal() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('en-US').select(1)"), "one");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('en-US').select(1.5)"), "other");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('en-US', {type:'ordinal'}).select(3)"), "few");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('ja-JP').select(1)"), "other", "Japanese has no cardinal distinction");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('de-DE').select(0)"), "other");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('en-US').resolvedOptions().pluralCategories.join(',')"), "one,other");
+}
+
+#[test]
+fn intl_collator_orders_by_base_letters_accents_and_numbers() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.Collator('en-US').compare('apple', 'Banana')"), "-1", "case-insensitive at the primary level");
+    assert_eq!(s(&mut r, "new Intl.Collator('en-US').compare('cafe', 'caf\u{e9}')"), "-1", "accents break the tie after the base letters");
+    assert_eq!(s(&mut r, "new Intl.Collator('en-US', {sensitivity:'base'}).compare('cafe', 'caf\u{e9}')"), "0");
+    assert_eq!(s(&mut r, "new Intl.Collator('en-US', {numeric:true}).compare('item10', 'item9')"), "1");
+    assert_eq!(s(&mut r, "new Intl.Collator('de-DE').compare('M\u{fc}ller', 'Muller')"), "1", "umlauts sort after the base letter");
+    assert_eq!(s(&mut r, "Intl.Collator.supportedLocalesOf(['de-AT']).join(',')"), "de-AT");
+}
+
+#[test]
+fn locale_aware_prototypes_route_through_the_real_formatters() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "(1234.5).toLocaleString('de-DE')"), "1.234,5");
+    assert_eq!(s(&mut r, "(1234567890123456789n).toLocaleString('en-US')"), "1,234,567,890,123,456,789");
+    assert_eq!(s(&mut r, "new Date(Date.UTC(2026, 0, 5, 15, 4, 9)).toLocaleDateString('en-GB', {timeZone:'UTC'})"), "05/01/2026");
+    assert_eq!(s(&mut r, "new Date(Date.UTC(2026, 0, 5, 15, 4, 9)).toLocaleTimeString('ja-JP', {timeZone:'UTC'})"), "15:04:09");
+    assert_eq!(
+        s(&mut r, "new Date(Date.UTC(2026, 0, 5, 15, 4, 9)).toLocaleString('en-US', {timeZone:'UTC'})"),
+        "1/5/2026, 3:04:09\u{202f}PM",
+        "toLocaleString defaults to the full numeric date and time"
+    );
+    assert_eq!(s(&mut r, "'apple'.localeCompare('Apple')"), "-1", "lowercase sorts before uppercase at the tertiary level");
+    assert_eq!(s(&mut r, "['10','9','2'].sort((a,b) => a.localeCompare(b, 'en', {numeric:true})).join(',')"), "2,9,10");
+}
+
+#[test]
+fn intl_resolves_locales_the_way_the_web_does() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "Intl.getCanonicalLocales(['en_us','DE-de']).join(',')"), "en-US,de-DE");
+    assert_eq!(s(&mut r, "Intl.NumberFormat.supportedLocalesOf(['de-AT','xx-YY','en-GB']).join(',')"), "de-AT,en-GB");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-AT').resolvedOptions().locale"), "de-AT", "a supported language keeps the requested tag");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-AT').format(1234.5)"), "1.234,5", "de-AT formats with the de-DE data");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('xx-YY').resolvedOptions().locale"), "en-US", "unknown languages fall back to the default");
+    assert_eq!(s(&mut r, "Intl.supportedValuesOf('currency').indexOf('EUR') >= 0"), "true");
+}
+
+#[test]
+fn intl_rejects_what_it_cannot_format_honestly() {
+    let mut r = rt("");
+    let err = |r: &mut JsRuntime, expr: &str| s(r, &format!("(()=>{{try{{{expr};return 'no error';}}catch(e){{return e.name;}}}})()"));
+    assert_eq!(err(&mut r, "new Intl.DateTimeFormat('en-US', {timeZone:'America/New_York'})"), "RangeError", "no IANA database is bundled");
+    assert_eq!(err(&mut r, "new Intl.NumberFormat('en-US', {style:'currency'})"), "TypeError");
+    assert_eq!(err(&mut r, "new Intl.NumberFormat('en-US', {style:'bogus'})"), "RangeError");
+    assert_eq!(err(&mut r, "new Intl.NumberFormat('en-US', {notation:'scientific'})"), "RangeError", "scientific notation is not implemented");
+    assert_eq!(err(&mut r, "new Intl.DateTimeFormat('en-US', {dateStyle:'full', year:'numeric'})"), "TypeError");
+    assert!(
+        s(&mut r, "(()=>{try{new Intl.DateTimeFormat('en-US', {timeZone:'America/New_York'}).format(new Date())}catch(e){return e.message}})()").contains("no IANA time-zone database"),
+        "the error explains why"
+    );
+}
+
+#[test]
+fn workers_can_format_with_intl() {
+    let mut r = wrt(&[(
+        "worker.js",
+        "onmessage = e => postMessage(new Intl.NumberFormat('de-DE', {style:'currency', currency:'EUR'}).format(e.data) + '|' + new Intl.DateTimeFormat('en-GB', {timeZone:'UTC'}).format(new Date(Date.UTC(2026, 0, 5))));",
+    )]);
+    run(&mut r, "globalThis.got = []; const w = new Worker('worker.js'); w.onmessage = e => got.push(e.data); w.postMessage(1234.5);");
+    wpump(&mut r, 400);
+    assert_eq!(s(&mut r, "got.join('~')"), "1.234,50\u{a0}\u{20ac}|05/01/2026");
+}

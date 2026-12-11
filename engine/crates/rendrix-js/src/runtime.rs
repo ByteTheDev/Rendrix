@@ -30,6 +30,17 @@ const EVENTS_JS: &str = include_str!("prelude/events.js");
 const DOM_JS: &str = include_str!("prelude/dom.js");
 const WEB_JS: &str = include_str!("prelude/web.js");
 const JSX_RUNTIME_JS: &str = include_str!("prelude/jsx-runtime.js");
+/// CLDR subset behind `Intl` and the locale-aware `toLocale*`/`localeCompare` hooks. The web target
+/// runs this prelude inside a Web Worker, where the host already has a complete `Intl`, so the data
+/// and formatter are left out of wasm builds rather than shipping a dataset they would not use.
+#[cfg(not(target_arch = "wasm32"))]
+const LOCALE_DATA_JS: &str = include_str!("prelude/locale-data.js");
+#[cfg(target_arch = "wasm32")]
+const LOCALE_DATA_JS: &str = "";
+#[cfg(not(target_arch = "wasm32"))]
+const INTL_JS: &str = include_str!("prelude/intl.js");
+#[cfg(target_arch = "wasm32")]
+const INTL_JS: &str = "";
 
 /// What the platform layer should do next.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -78,7 +89,7 @@ impl JsRuntime {
     ) -> Result<JsRuntime, JsError> {
         let host = Rc::new(RefCell::new(DomHost::new(engine.clone(), app_name, permissions)));
         let mut js: Box<dyn JsEngine> = make_engine(host.clone())?;
-        let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n}})(globalThis);");
+        let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n{LOCALE_DATA_JS}\n{INTL_JS}\n}})(globalThis);");
         js.eval_script("rendrix:prelude", &prelude)?;
         js.add_module("rendrix", "export default globalThis.rendrix; export const { version, quit, window, fs, clipboard, dialog, shell, update, globalShortcut, tray } = globalThis.rendrix;".to_string());
         js.add_module("rendrix/jsx-runtime", JSX_RUNTIME_JS.to_string());
