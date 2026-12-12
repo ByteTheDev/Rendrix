@@ -57,6 +57,10 @@
   frame loop headless for a fixed wall-clock span, so the soak in
   [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) is reproducible; the first 30-minute run is
   recorded in its results log.
+- **macOS: notification click and dismiss events survive extra windows.** Each window built its own
+  `UNUserNotificationCenter` setup and replaced the process-wide delegate; closing a `window.open` window
+  dropped the delegate (the center holds it weakly) and silenced events for all windows. One shared center
+  and delegate now serve every window. Compile-checked in CI only; never run on a Mac.
 
 ### Added
 - **Runnable adapter examples and a Vue 3 adapter (R5.1):** `examples/react-contacts` and
