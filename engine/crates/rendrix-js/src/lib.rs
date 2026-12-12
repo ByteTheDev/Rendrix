@@ -11,6 +11,8 @@ pub mod quickjs;
 pub mod runtime;
 pub mod scene3d;
 pub mod sourcemap;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store;
 pub mod canvas_ops;
 
 pub use engine_trait::{Host, JsEngine, JsError, Val};

@@ -453,6 +453,12 @@ function fetch(input, init) {
 function fetchDone(id, status, statusText, headersFlat, bodyB64, err) {
   // Async host completions share one pipe; system events are tagged and routed first.
   if (typeof statusText === 'string' && statusText.startsWith('rendrix:')) return systemDone(id, status, statusText, bodyB64, err);
+  const x = pendingXhr.get(id);
+  if (x) {
+    pendingXhr.delete(id);
+    if (err) x._finishWithError(); else x._complete(status, statusText, headersFlat, bodyB64);
+    return;
+  }
   const f = pendingFetches.get(id); if (!f) return; pendingFetches.delete(id);
   if (err) { f.reject(new TypeError('Failed to fetch: ' + err)); return; }
   const h = new Headers(); for (let i = 0; i < headersFlat.length; i += 2) h.append(headersFlat[i], headersFlat[i + 1]);
@@ -484,14 +490,24 @@ function systemDone(id, status, tag, bodyB64, err) {
 
 // ----- storage --------------------------------------------------------------------------------
 
+// A refused write is a `QuotaExceededError` (or `UnknownError` when the disk refused it), not a
+// silent no-op: an app that could not save must not believe it did.
+function storageCall(fn) {
+  try { return fn(); }
+  catch (e) {
+    const m = /^([A-Za-z]+Error): ([\s\S]*)$/.exec(String((e && e.message) || e));
+    if (m) throw new DOMException(m[2], m[1]);
+    throw e;
+  }
+}
 class Storage {
   constructor(area) { Object.defineProperty(this, '_area', { value: area, configurable: true }); }
   get length() { return N('storage_keys', this._area).length; }
   key(i) { const k = N('storage_keys', this._area); return i < k.length ? k[i] : null; }
   getItem(k) { return N('storage_get', this._area, String(k)); }
-  setItem(k, v) { N('storage_set', this._area, String(k), String(v)); }
-  removeItem(k) { N('storage_remove', this._area, String(k)); }
-  clear() { N('storage_clear', this._area); }
+  setItem(k, v) { storageCall(() => N('storage_set', this._area, String(k), String(v))); }
+  removeItem(k) { storageCall(() => N('storage_remove', this._area, String(k))); }
+  clear() { storageCall(() => N('storage_clear', this._area)); }
 }
 function makeStorage(area) {
   const s = new Storage(area);
@@ -503,6 +519,218 @@ function makeStorage(area) {
     ownKeys(t) { return N('storage_keys', t._area); },
     getOwnPropertyDescriptor(t, k) { const v = t.getItem(String(k)); return v === null ? undefined : { value: v, enumerable: true, configurable: true, writable: true }; },
   });
+}
+
+// ----- XMLHttpRequest -------------------------------------------------------------------------
+// XHR 2.0 on the same host request as `fetch`, so `permissions.network`, `data:` URLs and bundled
+// asset paths behave identically. The transport buffers a response (no streaming), so the
+// HEADERS_RECEIVED and LOADING states are dispatched together with the finished body, in order.
+class XMLHttpRequestEventTarget extends EventTarget {}
+
+// Headers a page is not allowed to set (the browser drops them; so do we, silently, like a browser).
+const XHR_FORBIDDEN = new Set(['accept-charset', 'accept-encoding', 'access-control-request-headers', 'access-control-request-method',
+  'connection', 'content-length', 'cookie', 'cookie2', 'date', 'dnt', 'expect', 'host', 'keep-alive', 'origin', 'referer', 'te',
+  'trailer', 'transfer-encoding', 'upgrade', 'via']);
+const xhrForbidden = k => XHR_FORBIDDEN.has(k) || k.startsWith('proxy-') || k.startsWith('sec-');
+const pendingXhr = new Map();   // request id -> XMLHttpRequest awaiting its completion
+
+class XMLHttpRequest extends XMLHttpRequestEventTarget {
+  static UNSENT = 0; static OPENED = 1; static HEADERS_RECEIVED = 2; static LOADING = 3; static DONE = 4;
+  get UNSENT() { return 0; } get OPENED() { return 1; } get HEADERS_RECEIVED() { return 2; } get LOADING() { return 3; } get DONE() { return 4; }
+
+  constructor() {
+    super();
+    this.readyState = 0;
+    this.timeout = 0;
+    this.withCredentials = false;
+    this.upload = new XMLHttpRequestEventTarget();
+    this._rt = '';
+    this._method = 'GET'; this._url = ''; this._requestHeaders = []; this._sent = false;
+    this._status = 0; this._statusText = ''; this._responseHeaders = []; this._responseURL = '';
+    this._bytes = null; this._override = ''; this._timer = null; this._id = 0; this._bodySent = false;
+  }
+
+  get responseType() { return this._rt; }
+  set responseType(v) {
+    v = String(v);
+    if (!['', 'text', 'json', 'arraybuffer', 'blob'].includes(v)) return;   // unsupported values are ignored, as specified
+    if (this.readyState >= 3) throw new DOMException("responseType cannot change once the response is loading", 'InvalidStateError');
+    this._rt = v;
+  }
+
+  get status() { return this.readyState >= 2 ? this._status : 0; }
+  get statusText() { return this.readyState >= 2 ? this._statusText : ''; }
+  get responseURL() { return this._responseURL; }
+  get responseXML() { return null; }
+
+  get responseText() {
+    if (this._rt !== '' && this._rt !== 'text') throw new DOMException('responseText is only available when responseType is "" or "text"', 'InvalidStateError');
+    if (this.readyState < 3 || this._bytes === null) return '';
+    return new TextDecoder(this._charset()).decode(this._bytes);
+  }
+
+  get response() {
+    if (this._rt === '' || this._rt === 'text') return this.responseText;
+    if (this.readyState !== 4 || this._bytes === null) return null;
+    if (this._rt === 'json') { try { return JSON.parse(new TextDecoder(this._charset()).decode(this._bytes)); } catch (_) { return null; } }
+    if (this._rt === 'arraybuffer') return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength);
+    if (this._rt === 'blob') return new Blob([this._bytes], { type: this._mime() });
+    return null;
+  }
+
+  open(method, url, async = true) {
+    if (arguments.length < 2) throw new TypeError('XMLHttpRequest.open requires a method and a URL');
+    if (async === false) throw new DOMException('Synchronous XMLHttpRequest is not supported: it would stall the frame loop; call open(method, url) asynchronously', 'NotSupportedError');
+    this._cancel();
+    let href;
+    try { href = new URL(String(url), location.href).href; } catch (_) { throw new SyntaxError('Invalid URL: ' + url); }
+    if (href.startsWith('rendrix://app/')) href = href.slice('rendrix://app/'.length).replace(/[?#].*$/, '');
+    this._method = String(method).toUpperCase();
+    this._url = href;
+    this._requestHeaders = []; this._sent = false; this._status = 0; this._statusText = '';
+    this._responseHeaders = []; this._responseURL = ''; this._bytes = null; this._override = ''; this._rt = '';
+    this.readyState = 1;
+    this._fire('readystatechange');
+  }
+
+  setRequestHeader(name, value) {
+    if (this.readyState !== 1 || this._sent) throw new DOMException('setRequestHeader requires OPENED state before send()', 'InvalidStateError');
+    const k = String(name).toLowerCase();
+    if (xhrForbidden(k)) return;
+    const v = String(value).trim();
+    const existing = this._requestHeaders.find(h => h[0].toLowerCase() === k);
+    if (existing) existing[1] += ', ' + v; else this._requestHeaders.push([String(name), v]);
+  }
+
+  overrideMimeType(mime) {
+    if (this.readyState >= 3) throw new DOMException('overrideMimeType cannot change once the response is loading', 'InvalidStateError');
+    this._override = String(mime);
+  }
+
+  getResponseHeader(name) {
+    if (this.readyState < 2) return null;
+    const k = String(name).toLowerCase();
+    const all = this._responseHeaders.filter(h => h[0].toLowerCase() === k).map(h => h[1]);
+    return all.length ? all.join(', ') : null;
+  }
+
+  getAllResponseHeaders() {
+    if (this.readyState < 2) return '';
+    return this._responseHeaders.slice().sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0).map(h => h[0] + ': ' + h[1] + '\r\n').join('');
+  }
+
+  send(body = null) {
+    if (this.readyState !== 1 || this._sent) throw new DOMException('send() requires OPENED state and may be called once per request', 'InvalidStateError');
+    this._sent = true;
+    const bytes = bodyToBytes(body);
+    if (bytes && !this._requestHeaders.some(h => h[0].toLowerCase() === 'content-type')) {
+      const ct = contentTypeFor(body);
+      if (ct) this._requestHeaders.push(['content-type', ct]);
+    }
+    const id = fetchSeq++;
+    this._id = id;
+    this._bodySent = !!bytes;
+    pendingXhr.set(id, this);
+    this._fire('loadstart');
+    if (bytes) this.upload.dispatchEvent(new ProgressEvent('loadstart', { lengthComputable: true, loaded: 0, total: bytes.length }));
+    if (this.timeout > 0) this._timer = setTimeout(() => { if (pendingXhr.delete(id)) this._timeout(); }, this.timeout);
+    const flat = [];
+    for (const [k, v] of this._requestHeaders) flat.push(k, v);
+    try { N('fetch_start', id, this._url, this._method, flat, bytes ? bytesToB64(bytes) : null); }
+    catch (_) { pendingXhr.delete(id); this._finishWithError(); }
+  }
+
+  abort() {
+    const inflight = pendingXhr.delete(this._id);
+    this._settle();
+    if (inflight || this.readyState === 1 || this.readyState === 2 || this.readyState === 3) {
+      this._status = 0; this._statusText = ''; this._responseHeaders = []; this._bytes = null;
+      this.readyState = 4;
+      this._fire('readystatechange');
+      this._fire('progress');
+      this._fire('abort');
+      this._fire('loadend');
+      this.readyState = 0;
+    } else if (this.readyState === 4) {
+      this.readyState = 0;
+    }
+  }
+
+  // ---- internal ---------------------------------------------------------------------------
+
+  _mime() {
+    const ct = this.getResponseHeader('content-type') || '';
+    return (this._override || ct || '').split(';')[0].trim();
+  }
+  _charset() {
+    const raw = this._override || this.getResponseHeader('content-type') || '';
+    const m = /charset\s*=\s*"?([\w-]+)/i.exec(raw);
+    return m ? m[1].toLowerCase() : 'utf-8';
+  }
+  _fire(type, init) {
+    this.dispatchEvent(init ? new ProgressEvent(type, init) : new Event(type));
+  }
+  _settle() {
+    if (this._timer !== null) { clearTimeout(this._timer); this._timer = null; }
+  }
+  _cancel() {
+    pendingXhr.delete(this._id);
+    this._settle();
+  }
+  _timeout() {
+    this._settle();
+    this._status = 0; this._statusText = '';
+    this.readyState = 4;
+    this._fire('readystatechange');
+    this._fire('progress');
+    this._fire('timeout');
+    this._fire('loadend');
+  }
+  _finishWithError() {
+    this._status = 0; this._statusText = ''; this._responseURL = this._url;
+    this.readyState = 4;
+    this._fire('readystatechange');
+    if (this._bodySent) { this.upload.dispatchEvent(new ProgressEvent('error')); this.upload.dispatchEvent(new ProgressEvent('loadend')); }
+    this._fire('progress');
+    this._fire('error');
+    this._fire('loadend');
+  }
+  _complete(status, statusText, headersFlat, bodyB64) {
+    this._settle();
+    this._status = status; this._statusText = statusText;
+    this._responseHeaders = [];
+    for (let i = 0; i + 1 < headersFlat.length; i += 2) this._responseHeaders.push([headersFlat[i], headersFlat[i + 1]]);
+    this._bytes = b64ToBytes(bodyB64 || '');
+    this._responseURL = this._url;
+    this.readyState = 2;
+    this._fire('readystatechange');
+    const total = parseInt(this.getResponseHeader('content-length'), 10);
+    const len = { lengthComputable: Number.isFinite(total), loaded: this._bytes.length, total: Number.isFinite(total) ? total : 0 };
+    this.readyState = 3;
+    this._fire('readystatechange');
+    this._fire('progress', len);
+    this.readyState = 4;
+    this._fire('readystatechange');
+    if (this._bodySent) {
+      this.upload.dispatchEvent(new ProgressEvent('progress', len));
+      this.upload.dispatchEvent(new ProgressEvent('load', len));
+      this.upload.dispatchEvent(new ProgressEvent('loadend', len));
+    }
+    this._fire('progress', len);
+    this._fire('load', len);
+    this._fire('loadend', len);
+  }
+}
+
+/** Bytes localStorage holds: every key plus value, measured as UTF-8 (the quota's unit). */
+function storageBytes() {
+  const enc = new TextEncoder();
+  let bytes = 0;
+  for (const k of N('storage_keys', 'local')) {
+    const v = N('storage_get', 'local', k);
+    bytes += enc.encode(k).length + enc.encode(v === null ? '' : v).length;
+  }
+  return bytes;
 }
 
 // ----- observers ------------------------------------------------------------------------------
@@ -1386,6 +1614,7 @@ for (const [k, v] of Object.entries({
   MutationObserver, ResizeObserver, IntersectionObserver, MediaQueryList,
   URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, Headers, Request, Response, Blob, File, FormData, Storage,
   WebSocket, CloseEvent, DragEvent, DataTransfer, Worker, Touch, TouchEvent, Gamepad, GamepadEvent,
+  XMLHttpRequest, XMLHttpRequestEventTarget,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, setImmediate, clearImmediate: clearTimeout, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback: clearTimeout, queueMicrotask,
   fetch, atob, btoa, getComputedStyle, matchMedia, reportError,
   structuredClone: v => structuredCloneImpl(v),
@@ -1455,6 +1684,12 @@ const rendrixPublic = Object.freeze({
   quit: () => N('quit'),
   window: Object.freeze({ setTitle: t => { document.title = String(t); }, close: () => N('window_close'), resize: (w, h) => N('window_resize', +w, +h), open: (url, target, features) => openWindow(url, target, features) }),
   clipboard: navigatorObj.clipboard,
+  store: Object.freeze({
+    /** Size limit for one app's localStorage, in UTF-8 bytes of keys and values. */
+    get quota() { return N('storage_quota'); },
+    /** `{ bytes, quota }` for localStorage right now. */
+    usage() { return { bytes: storageBytes(), quota: N('storage_quota') }; },
+  }),
   dialog: Object.freeze({
     showOpenDialog: (opts) => nativeDialog(false, opts),
     showSaveDialog: (opts) => nativeDialog(true, opts),
