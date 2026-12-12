@@ -2620,6 +2620,10 @@ fn intl_number_format_decimal_percent_and_currency() {
     assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencySign:'accounting'}).format(-1234.5)"), "($1,234.50)");
     assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencyDisplay:'name'}).format(1.5)"), "1.50 US dollars");
     assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencyDisplay:'code'}).format(5)"), "USD\u{a0}5.00");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'UAH', currencyDisplay:'name'}).format(3)"), "3.00 Ukrainian hryvnias", "a named currency without a local symbol still gets its name");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('fr-FR', {style:'currency', currency:'CZK', currencyDisplay:'name'}).format(3)"), "3,00 couronnes tch\u{e8}ques");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'ZMW', currencyDisplay:'name'}).format(3)"), "3.00 ZMW", "an unnamed currency falls back to its ISO code, as documented in LOCALES.md");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'ISK', currencyDisplay:'name'}).format(3)"), "3 ISK", "zero-decimal fallback currency keeps its fraction-digit rule");
 }
 
 #[test]

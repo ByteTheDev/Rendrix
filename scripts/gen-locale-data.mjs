@@ -119,11 +119,22 @@ function pluralRules(core, type, lang) {
     .join('; ');
 }
 
+// CLDR carries a display name for every ISO code (~300 per locale, 13-16 KB). Only currencies that
+// have a local symbol, or that people actually write out, keep a name; the rest fall back to the ISO
+// code in currencyDisplay:'name' (documented in docs/LOCALES.md). Names are the difference between
+// fitting the runtime's size budget and raising it.
+const NAMED_CURRENCIES = new Set([
+  'USD', 'EUR', 'GBP', 'JPY', 'CNY', 'CHF', 'CAD', 'AUD', 'INR', 'BRL', 'KRW', 'MXN', 'RUB',
+  'SEK', 'NOK', 'DKK', 'PLN', 'ZAR', 'TRY', 'SGD', 'HKD', 'NZD', 'ILS', 'THB', 'UAH', 'CZK', 'HUF',
+]);
+
 function currencyTable(currencies) {
   const symbols = {};
   const names = {};
   for (const [code, entry] of Object.entries(currencies ?? {})) {
-    if (entry.symbol && entry.symbol !== code) symbols[code] = entry.symbol;
+    const hasSymbol = !!entry.symbol && entry.symbol !== code;
+    if (hasSymbol) symbols[code] = entry.symbol;
+    if (!hasSymbol && !NAMED_CURRENCIES.has(code)) continue;
     const plural = entry['displayName-count-other'] || entry.displayName;
     const one = entry['displayName-count-one'];
     if (plural && one && one !== plural) names[code] = [one, plural];

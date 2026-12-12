@@ -196,7 +196,7 @@ Storage` is durable.** Local storage is one SQLite database per app
   and `Collator` (numeric, sensitivity, caseFirst, ignorePunctuation) complete the set, and
   `String.prototype.localeCompare` plus `Number`/`BigInt`/`Date.prototype.toLocale*` route through
   them in the window and in workers. Six locales ship — en-US, en-GB, de-DE, fr-FR, es-ES and ja-JP —
-  as a generated CLDR 48 subset costing 20 KB for en-US and 113 KB for all six, against 379 KB of
+  as a generated CLDR 48 subset costing 5.7 KB for en-US and 36 KB for all six, against 379 KB of
   CLDR data for the formatjs polyfill alone. Deliberate gaps, reported rather than approximated: no
   IANA time-zone database (named zones throw; `UTC`, fixed offsets and the system zone work), no
   scientific notation, no `unit` style, no range formatting, and collation is a
