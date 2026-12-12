@@ -170,6 +170,11 @@ Storage` is durable.** Local storage is one SQLite database per app
   apart from running on the browser's engine. Module workers get their bundle-relative imports
   rewritten to blob URLs, since a worker created from a blob has no bundle directory to resolve
   against. A worker's `console` output is not forwarded to the engine's console.
+- **Web target: `prefers-reduced-motion` and `prefers-contrast` follow the browser.** `matchMedia`
+  answers from the page's own media queries instead of an environment variable, updates when the
+  browser reports a change (a `change` event, no `resize`), and the same preference now re-filters
+  stylesheets, so `@media (prefers-reduced-motion: reduce)` matches. `prefers-contrast` is tracked
+  as `more`/`less`/`no-preference` rather than the previous single boolean.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser

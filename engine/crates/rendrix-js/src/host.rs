@@ -380,10 +380,13 @@ pub struct DomHost {
     /// Session cookie jar: host → name → entry with value and optional expiry. No persistence,
     /// but `Max-Age`/`Expires` are honoured and expired cookies are dropped on access.
     cookie_jar: HashMap<String, HashMap<String, CookieEntry>>,
-    /// OS accessibility preferences (see `detect_reduced_motion`; override with
-    /// `RENDRIX_REDUCED_MOTION=1` / `RENDRIX_CONTRAST_MORE=1`).
+    /// Accessibility preferences: what `matchMedia` answers for `prefers-reduced-motion` and
+    /// `prefers-contrast`. A platform that can ask the real system (the browser can) calls
+    /// [`DomHost::set_media_prefs`]; otherwise these come from `RENDRIX_REDUCED_MOTION=1` /
+    /// `RENDRIX_CONTRAST_MORE=1` at startup.
     pub prefs_reduced_motion: bool,
     pub prefs_contrast_more: bool,
+    pub prefs_contrast_less: bool,
     /// `<audio>`/`<video>` loading, decoding and playback (see [`crate::media`]).
     pub media: MediaRegistry,
 }
@@ -573,6 +576,7 @@ impl DomHost {
             cookie_jar: HashMap::new(),
             prefs_reduced_motion: detect_reduced_motion(),
             prefs_contrast_more: detect_contrast_more(),
+            prefs_contrast_less: false,
             media: MediaRegistry::new(),
         }
     }
@@ -783,6 +787,15 @@ impl DomHost {
     /// Route WebSockets to the platform's own implementation instead of a thread per socket.
     pub fn set_socket_backend(&mut self, backend: Rc<dyn SocketBackend>) {
         self.socket_backend = Some(backend);
+    }
+
+    /// The user's accessibility preferences, as the platform sees them. Also drives the style
+    /// engine, so `@media (prefers-reduced-motion: reduce)` in a stylesheet follows it.
+    pub fn set_media_prefs(&mut self, reduced_motion: bool, contrast_more: bool, contrast_less: bool) {
+        self.prefs_reduced_motion = reduced_motion;
+        self.prefs_contrast_more = contrast_more;
+        self.prefs_contrast_less = contrast_less;
+        self.engine.borrow_mut().set_reduced_motion(reduced_motion);
     }
 
     /// Disable persistence of localStorage (tests): values live in memory only.
@@ -1999,8 +2012,10 @@ impl Host for DomHost {
                 if ql.contains("prefers-contrast") {
                     matched = if ql.contains("more") {
                         self.prefs_contrast_more
-                    } else if ql.contains("no-preference") || ql.contains("less") {
-                        !self.prefs_contrast_more
+                    } else if ql.contains("less") {
+                        self.prefs_contrast_less
+                    } else if ql.contains("no-preference") {
+                        !self.prefs_contrast_more && !self.prefs_contrast_less
                     } else {
                         matched
                     };
