@@ -65,6 +65,12 @@
   forwarded winit's debug name, `SuperLeft` / `SuperRight`, so a script checking `e.code === 'MetaLeft'`
   (the Command key on macOS) never matched on any desktop. `key` was already `"Meta"`. Unit-tested on
   the winit key table; a physical key press on macOS has not been observed.
+- **Linux: windows carry the application's name as their Wayland `app_id` / X11 `WM_CLASS`.** winit sets an
+  `app_id` only when asked and the shell never asked, so every Wayland window was anonymous: compositors
+  could not match a `.desktop` file, group windows in the taskbar or pick an icon. The id is the bundle name
+  restricted to desktop-file-id characters (`My App` → `My-App`). The slug is unit-tested; the compositor
+  side has not been observed on a Wayland desktop. Window icons are still not set (design gap, see the
+  report).
 
 ### Added
 - **Runnable adapter examples and a Vue 3 adapter (R5.1):** `examples/react-contacts` and
