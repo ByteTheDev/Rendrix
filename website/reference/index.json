@@ -155,7 +155,8 @@
         "Conformance (WPT subset)",
         "Application platform",
         "Web target (wasm32-unknown-unknown, `rendrix-web`)",
-        "Android and iOS (experimental)"
+        "Android and iOS (experimental)",
+        "Framework adapters"
       ],
       "file": "compatibility.md"
     },

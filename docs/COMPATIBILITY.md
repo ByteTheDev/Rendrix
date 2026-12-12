@@ -32,6 +32,7 @@ triple, but no Linux build of any architecture has been manually run with GPU-vi
 | Dynamic `import()` | ✅ | Provided by QuickJS; the build rewrites static and dynamic specifiers to bundle paths (variable specifiers pass through to the runtime loader). Covered by CLI rewrite tests and `rendrix-js` chunk/TLA ordering tests plus a `Session` end-to-end test |
 | CommonJS / `require` / Node built-ins | ❌ | Build error with an explanation |
 | TypeScript, TSX | ✅ | Same transpile/bundle path as JS; type-checked with project `tsconfig.json` (`allowJs: true`, `checkJs: false` default; `rendrix build/check --check-js` opts JS into checking). Directories with TS/JSX must go through `rendrix dev`/`build` — `AppBundle::from_directory` is dev-JS-only and errors actionably |
+| JSX runtime per file (`@jsxImportSource` pragma) | ✅ | A `.tsx`/`.jsx` file chooses its JSX runtime with a leading `/** @jsxImportSource <pkg> */` comment, overriding the build's pinned `rendrix`; the import the transform synthesizes (`<pkg>/jsx-runtime`) is resolved and bundled like a written one. Covered by the CLI build tests and by `examples/react-contacts`, which targets `rendrix-react-adapter`. The project-level `jsxImportSource` in `tsconfig.json` is what the type-check reads, so keep the two in step |
 | Source maps | ✅ | `tsc` maps stored per module in `bundle.sourceMaps` (`rendrix-app/1` unchanged — additive field); runtime remaps `at name (file:line:col)` frames, invalid maps ignored |
 | Promises, microtask order, `queueMicrotask`, unhandled-rejection events | ✅ | Runaway scripts are interrupted by an execution budget (default 5 s/task) and reported as errors |
 | `setTimeout`/`setInterval`/`requestAnimationFrame` | ✅ | Frame-driven rAF; timers on the platform clock |
@@ -203,3 +204,16 @@ Android emulator and an iOS simulator. **Nothing has been run on a physical devi
 | Screen readers | ❌ Android / untested iOS | |
 | `rendrix dev` / `run` on a device | ❌ | Package, then install with `adb` or `simctl` |
 | Notifications | 🟡 iOS / ❌ Android | The iOS backend is type-checked but has not been exercised; Android refuses the API |
+
+## Framework adapters
+
+Optional packages in this monorepo run a UI framework on the same DOM, CSS, layout and event
+path the built-in JSX runtime uses. These are not browser compatibility claims: an adapter is
+✅ for the surface its own tests cover in the real runtime, at the version pinned below. Each
+one ships a runnable example app under `examples/` that its test suite builds and replays.
+
+| Adapter | Pinned framework | Status | Covered | Not covered |
+|---|---|---|---|---|
+| `packages/react-adapter` (`rendrix-react-adapter`) | `react@19.3.1`, `react-reconciler@0.34.0`, `scheduler@0.28.0` | ✅ | `react-reconciler` host config over the real DOM (no `react-dom`): hooks, `Suspense`/`lazy`, keyed lists, per-element events with `onChange`/`onFocus` normalization, effect and layout cleanup, root unmount, TSX via the per-file pragma, and the `examples/react-contacts` walk-through | SSR/hydration, SVG namespace, full controlled-input value restoration, React 19 View Transitions/`Activity` |
+| `packages/solid-adapter` (`rendrix-solid-adapter`) | `solid-js@1.9.19` | ✅ | Fine-grained reactivity straight onto the DOM: signals, memos, effects, `Show`/`For`/`Switch`, lifecycle and cleanups, delegated events, `h` with accessor props, and the `examples/solid-contacts` walk-through | SSR/hydration, SVG, the Solid JSX compiler (props are dynamic only when they are functions) |
+| `packages/vue-adapter` (`rendrix-vue-adapter`) | `vue@3.5.24` | 🟡 experimental | `createRenderer` custom renderer over the real DOM: Composition API, `watch` cleanups, components with props/emits/slots, keyed lists, class/style/event/`value` patching, unmount teardown, and the `examples/vue-contacts` walk-through | Templates and SFCs (the vendored build is runtime-only, so use `h`), `Transition`/`Teleport`/`KeepAlive`, SVG, SSR |

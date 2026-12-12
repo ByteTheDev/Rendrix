@@ -1,0 +1,4 @@
+# Generated ESM copy of the pinned Vue runtime. Regenerate with:
+#   node scripts/vendor.mjs
+# Never edit by hand.
+src/vendor/

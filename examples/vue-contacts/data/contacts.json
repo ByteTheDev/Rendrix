@@ -1,0 +1,10 @@
+[
+  { "id": "c1", "name": "Ada Lovelace", "role": "Engineering", "company": "Analytical Engines", "email": "ada@analytical.example", "tags": ["compiler", "math"], "note": "Wrote the first published program for a machine that did not exist yet." },
+  { "id": "c2", "name": "Grace Hopper", "role": "Engineering", "company": "Navy Research", "email": "grace@navy.example", "tags": ["compiler", "cobol"], "note": "Built the first compiler and popularised machine-independent programming." },
+  { "id": "c3", "name": "Margaret Hamilton", "role": "Engineering", "company": "MIT Instrumentation", "email": "margaret@mit.example", "tags": ["embedded", "guidance"], "note": "Led the flight software team for Apollo; coined the term software engineering." },
+  { "id": "c4", "name": "Katherine Johnson", "role": "Analysis", "company": "NASA Langley", "email": "katherine@nasa.example", "tags": ["orbital", "math"], "note": "Checked the first American orbital trajectory by hand before the machine did." },
+  { "id": "c5", "name": "Alan Kay", "role": "Research", "company": "Xerox PARC", "email": "alan@parc.example", "tags": ["oo", "interfaces"], "note": "Prototyped the laptop and the overlapping-window interface at PARC." },
+  { "id": "c6", "name": "Barbara Liskov", "role": "Research", "company": "MIT", "email": "barbara@mit.example", "tags": ["types", "substitution"], "note": "The substitution principle behind every interface an app compiles against." },
+  { "id": "c7", "name": "Ken Thompson", "role": "Systems", "company": "Bell Labs", "email": "ken@bell.example", "tags": ["unix", "tools"], "note": "Unix, B, and the habit of building the tool you need before the thing you need." },
+  { "id": "c8", "name": "Radia Perlman", "role": "Network", "company": "DEC", "email": "radia@dec.example", "tags": ["routing", "bridges"], "note": "Spanning tree protocol: the reason networks ever converged." }
+]

@@ -1,0 +1,5 @@
+{
+  "name": "react-contacts",
+  "window": { "title": "Contacts (React)", "width": 960, "height": 640 },
+  "permissions": { "network": false }
+}

@@ -99,7 +99,8 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   drag-and-drop, an AccessKit accessibility bridge, update checks, signing helpers, headless scripted
   testing (`--headless --script`, `--inspect`, `--screenshot`, `--pdf`, `--frame-dir`) and a frame benchmark.
 * **Developer ecosystem.** `init/dev/build/run/check/package/render/doctor`, state-preserving hot reload,
-  a direct-DOM JSX runtime, a Solid adapter and an experimental WebAssembly target (`rendrix-web`) that runs
+  a direct-DOM JSX runtime, React/Solid/Vue adapters that run the real framework on this DOM
+  (each with a runnable example app) and an experimental WebAssembly target (`rendrix-web`) that runs
   the same engine in a browser Worker with the browser's own JS engine.
 
 Not yet: full browser parity, a manually verified screen-reader pass, macOS/Linux hardware validation,
@@ -116,13 +117,15 @@ makes no browser-compatibility claim.
 | `engine/` | Rust workspace: `rendrix-css`, `-dom`, `-layout`, `-gfx`, `-core`, `-js`, `-runtime`, `-web` |
 | `packages/cli/` | The `rendrix` command (Node): build pipeline, packaging, templates, tests |
 | `packages/types/` | TypeScript declarations and JSX types (`rendrix`, `rendrix/jsx-runtime`) |
+| `packages/react-adapter/` | `react-reconciler` host config: React 19 on the Rendrix DOM, no `react-dom` |
 | `packages/solid-adapter/` | Solid reactivity adapter that renders on the Rendrix DOM |
-| `packages/react-adapter/` | Experimental `react-reconciler` adapter with a green real-runtime integration test |
+| `packages/vue-adapter/` | Experimental `createRenderer` adapter: Vue 3 on the Rendrix DOM |
+| `examples/react-contacts/`, `examples/solid-contacts/`, `examples/vue-contacts/` | A list/detail/form app per adapter, each with a scripted headless walk-through |
 | `examples/app-counter/` | The milestone application and its scripted end-to-end test |
 | `examples/app-3d/` | 3D scene example |
 | `website/` | Marketing site, in-page documentation tabs (synced from `docs/`) and the full documentation page (`documentation.html`, built from `packages/cli/docs/` by `node website/build-docs.mjs`) |
 | `video/` | Optional Remotion project that renders launch videos from the Render/frame-sequence pipeline (not part of the engine) |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [mobile](docs/MOBILE.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [adapters](docs/ADAPTERS.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [mobile](docs/MOBILE.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
 
 Earlier versions of this project compiled a static HTML subset to a native view tree and shipped an Electron
 compatibility layer. That direction was replaced; the old code remains in git history

@@ -92,3 +92,25 @@ test('React component mounts, updates, events, cleanup and unmounts in the real 
     assert.match(r.stdout, /\[expect\] ok/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+// The example under examples/ is the end-to-end proof a person can run: this builds it with
+// the type-check on and replays its own scripted walk-through (list, detail, form, filter) in the
+// real runtime, so a change that breaks either half of the story fails here.
+test('the react-contacts example builds with the type-check and replays its walk-through', { skip: SKIP }, async () => {
+  await ensureVendor();
+  const example = path.resolve(adapterRoot, '..', '..', 'examples', 'react-contacts');
+  const { bundle } = await buildApp(example, { typecheck: true });
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-react-contacts-'));
+  try {
+    const bundlePath = path.join(dir, 'app.rdxapp');
+    await writeBundle(bundle, bundlePath);
+    const r = spawnSync(findRuntime(), [
+      'run', bundlePath, '--headless',
+      '--script', path.join(example, 'e2e.json'),
+      '--screenshot', path.join(dir, 'final.png'),
+      '--size', '960x640',
+    ], { encoding: 'utf8' });
+    assert.equal(r.status, 0, (r.stderr || '') + (r.stdout || ''));
+    assert.match((r.stdout || '') + (r.stderr || ''), /ran \d+ scripted steps/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

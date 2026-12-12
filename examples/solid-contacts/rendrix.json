@@ -1,0 +1,5 @@
+{
+  "name": "solid-contacts",
+  "window": { "title": "Contacts (Solid)", "width": 960, "height": 640 },
+  "permissions": { "network": false }
+}
