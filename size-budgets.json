@@ -9,16 +9,16 @@
   ],
   "budgets": {
     "win32-x64": {
-      "bytes": 21714216,
-      "measured": 21288448,
-      "date": "2026-12-11",
-      "note": "Release build on windows-latest (fat LTO + strip), measured 2026-12-11: grew from 19,313,152 to 21,288,448 bytes (+1,975,296, ~1.88 MiB) when localStorage moved to SQLite - rusqlite is built with the bundled SQLite C source, which links into every target's binary (android-arm64 grew by the same ~2 MiB). Budget is the measurement + 2% headroom."
+      "bytes": 21846866,
+      "measured": 21418496,
+      "date": "2026-12-12",
+      "note": "Release build on windows-latest (fat LTO + strip), measured 2026-12-12 on the tree carrying both causes: rusqlite compiles the bundled SQLite C source into every target (the ~1.88 MiB step measured 2026-12-11), and the Intl/ECMA-402 prelude adds its formatter plus 36,579 B of bundled CLDR data, all include_str!-embedded. 20.43 MiB, budget is the measurement + 2%."
     },
     "android-arm64": {
-      "bytes": 16934260,
-      "measured": 16602216,
-      "date": "2026-12-11",
-      "note": "librendrix_runtime.so built by scripts/build-mobile-runtime.mjs android-arm64 on ubuntu-latest. Grew from 14,517,200 to 16,602,216 bytes (+2,085,016, ~1.99 MiB) when localStorage moved to SQLite: rusqlite is built with the bundled SQLite C source, which links into every target's binary. Durability (atomic commits, crash-safe writes) is the reason for the dependency; the budget is measurement + 2% headroom."
+      "bytes": 17054310,
+      "measured": 16719912,
+      "date": "2026-12-12",
+      "note": "librendrix_runtime.so built by scripts/build-mobile-runtime.mjs android-arm64 on ubuntu-latest, measured 2026-12-12 on the tree carrying both causes: rusqlite with the bundled SQLite C source (~1.99 MiB, measured 2026-12-11) and the Intl/ECMA-402 prelude with its 36,579 B of bundled CLDR data. 15.95 MiB, budget is the measurement + 2%."
     }
   }
 }

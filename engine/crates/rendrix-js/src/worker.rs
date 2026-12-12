@@ -43,6 +43,10 @@ const WORKER_PARK: Duration = Duration::from_millis(8);
 const SHUTDOWN_BUDGET: Duration = Duration::from_millis(500);
 
 const EVENTS_JS: &str = include_str!("prelude/events.js");
+/// `Intl` is available in workers too: the same CLDR subset and formatter prelude as the main
+/// context, so a worker can format dates and numbers exactly like the window.
+const LOCALE_DATA_JS: &str = include_str!("prelude/locale-data.js");
+const INTL_JS: &str = include_str!("prelude/intl.js");
 
 /// Subset prelude for worker threads. Everything a worker script can touch is installed on the
 /// global object here; `__native` is captured in the closure and never exposed. DOM-adjacent
@@ -922,7 +926,7 @@ fn worker_main(
             return;
         }
     };
-    let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{WORKER_JS}\n}})(globalThis);");
+    let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{WORKER_JS}\n{LOCALE_DATA_JS}\n{INTL_JS}\n}})(globalThis);");
     if let Err(e) = worker_task(&mut js, |js| {
         js.eval_script("rendrix:worker-prelude", &prelude)
     }) {
