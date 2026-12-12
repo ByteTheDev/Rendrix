@@ -33,21 +33,33 @@ impl GpuContext {
                 wgpu::Instance::new(&desc)
             }
         };
-        let adapter = instance
+        let adapter = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface,
                 force_fallback_adapter: false,
             })
             .await
-            .map_err(|e| format!("no suitable GPU adapter: {e}"))?;
+        {
+            Ok(adapter) => adapter,
+            // No hardware adapter on any enabled backend: a software rasterizer (lavapipe, WARP)
+            // still draws pixels, which beats refusing to start.
+            Err(first) => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface,
+                    force_fallback_adapter: true,
+                })
+                .await
+                .map_err(|_| format!("no suitable GPU adapter: {first}"))?,
+        };
         // WebGL2 (the fallback where WebGPU is unavailable) cannot honour the desktop defaults.
         #[cfg(target_arch = "wasm32")]
         let required_limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let required_limits = mobile_limits(&adapter);
         #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
-        let required_limits = wgpu::Limits::default();
+        let required_limits = desktop_limits(&adapter.limits());
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("rendrix device"),
@@ -85,7 +97,25 @@ fn mobile_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     base.using_resolution(have)
 }
 
-/// Native: the platform's primary APIs. Web: WebGPU where the browser has it, otherwise WebGL2.
+/// Desktop limits: the full defaults whenever the adapter meets them (every Vulkan, Metal and D3D12
+/// adapter), otherwise the largest set it can honour. Asking for more than a GLES-class adapter
+/// reports makes `request_device` fail, and the renderer already has a shader path for devices
+/// without storage buffers.
+#[cfg_attr(any(target_os = "android", target_os = "ios", target_arch = "wasm32"), allow(dead_code))]
+fn desktop_limits(have: &wgpu::Limits) -> wgpu::Limits {
+    let want = wgpu::Limits::default();
+    if want.check_limits(have) {
+        return want;
+    }
+    let base = if have.max_storage_buffers_per_shader_stage == 0 { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::downlevel_defaults() };
+    base.using_resolution(have.clone())
+}
+
+/// Native: the platform's primary APIs, plus GL (EGL) on Linux and the BSDs.
+///
+/// `Backends::PRIMARY` leaves GL out, so a Linux machine without a Vulkan driver (older Intel
+/// graphics, a VM, a stripped-down container) would find no adapter and the application could not
+/// open a window. wgpu ranks adapters by device type, so a working Vulkan GPU still wins. Web: WebGPU where the browser has it, otherwise WebGL2.
 pub fn default_backends() -> wgpu::Backends {
     #[cfg(target_arch = "wasm32")]
     {
@@ -96,8 +126,44 @@ pub fn default_backends() -> wgpu::Backends {
     {
         wgpu::Backends::VULKAN | wgpu::Backends::GL
     }
-    #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_os = "macos"))))]
+    {
+        wgpu::Backends::PRIMARY | wgpu::Backends::GL
+    }
+    #[cfg(not(any(all(unix, not(any(target_os = "android", target_os = "ios", target_os = "macos"))), target_os = "android", target_arch = "wasm32")))]
     {
         wgpu::Backends::PRIMARY
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capable_adapter_gets_the_full_defaults() {
+        assert_eq!(desktop_limits(&wgpu::Limits::default()), wgpu::Limits::default());
+    }
+
+    #[test]
+    fn gles_class_adapter_is_not_asked_for_more_than_it_has() {
+        let have = wgpu::Limits::downlevel_webgl2_defaults();
+        let got = desktop_limits(&have);
+        assert!(got.check_limits(&have));
+        assert_eq!(got.max_storage_buffers_per_shader_stage, 0);
+    }
+
+    #[test]
+    fn downlevel_adapter_with_storage_buffers_keeps_them() {
+        let have = wgpu::Limits::downlevel_defaults();
+        let got = desktop_limits(&have);
+        assert!(got.check_limits(&have));
+        assert!(got.max_storage_buffers_per_shader_stage > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keeps_gl_as_a_fallback_backend() {
+        assert!(default_backends().contains(wgpu::Backends::GL | wgpu::Backends::VULKAN));
     }
 }
