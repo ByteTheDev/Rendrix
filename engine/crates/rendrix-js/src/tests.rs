@@ -238,6 +238,32 @@ fn checkbox_radio_label_and_form_activation() {
 }
 
 #[test]
+fn a_listener_that_owns_current_target_does_not_break_the_dispatch() {
+    // A framework listener may replace `currentTarget` with a getter-only accessor on the
+    // in-flight event (Solid's delegated click/input handlers do). The dispatcher used to
+    // assign to it afterwards, and that throw aborted bubbling and the default action a
+    // native activation performs next — so a submit button never submitted its form.
+    let mut r = rt("<form id=f><button id=s type=submit>go</button></form>");
+    run(
+        &mut r,
+        "const $ = id => document.getElementById(id); globalThis.log = [];
+         $('s').addEventListener('click', e => { Object.defineProperty(e, 'currentTarget', { configurable: true, get: () => document }); log.push('owns'); });
+         $('s').addEventListener('click', () => log.push('second'));
+         document.addEventListener('click', () => log.push('doc'));
+         $('f').addEventListener('submit', e => { e.preventDefault(); log.push('submit'); });
+         globalThis.escaped = ''; globalThis.clicked = false;
+         try { $('s').click(); globalThis.clicked = true; } catch (e) { globalThis.escaped = String(e && e.message); }",
+    );
+    assert_eq!(
+        s(&mut r, "log.join(',')"),
+        "owns,second,doc,submit",
+        "later listeners, bubbling and the default submit still run"
+    );
+    assert_eq!(s(&mut r, "escaped"), "", "no error escapes the click dispatch");
+    assert_eq!(s(&mut r, "clicked"), "true");
+}
+
+#[test]
 fn form_control_values_selection_and_focus_events() {
     let mut r = rt("<input id=i value='héllo'><textarea id=t>line</textarea><select id=s><option value=a>A<option value=b selected>B</select><button id=b>x</button>");
     run(

@@ -187,16 +187,26 @@ class EventTarget {
       for (let i = 1; i < path.length && !event._stopped; i++) invoke(path[i], event, false);
     }
     event.eventPhase = 0;
-    event.currentTarget = null;
+    setCurrentTarget(event, null);
     return !event.defaultPrevented;
   }
+}
+
+// A listener may legitimately replace `currentTarget` with a getter-only accessor on the
+// in-flight event (Solid's delegated click/input handlers do exactly that). The dispatcher
+// still owns the property, so a thrown assignment here would abort the rest of the dispatch
+// — bubbling, and the default action a native activation performs afterwards (form submit
+// after a submit-button click). Keep only this assignment tolerant; every other error in a
+// dispatch keeps its own signalling.
+function setCurrentTarget(event, value) {
+  try { event.currentTarget = value; } catch { /* the listener owns the property now */ }
 }
 
 function invoke(target, event, capture) {
   const st = stateOf(target, false);
   const list = st && st.listeners.get(event.type);
   if (!list || list.length === 0) return;
-  event.currentTarget = target;
+  setCurrentTarget(event, target);
   for (const l of list.slice()) {
     if (l.removed || l.capture !== capture) continue;
     if (l.once) target.removeEventListener(event.type, l.callback, { capture: l.capture });
