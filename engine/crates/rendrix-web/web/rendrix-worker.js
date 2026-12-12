@@ -81,6 +81,7 @@ function tick() {
   if (report.textRects && !sameRects(last.textRects, report.textRects)) { last.textRects = report.textRects; out.textRects = report.textRects; dirty = true; }
   if (report.clipboard != null) { out.clipboard = report.clipboard; dirty = true; }
   if (report.notifications && report.notifications.length) { out.notifications = report.notifications; dirty = true; }
+  if (report.storage && report.storage.length) { out.storage = report.storage; dirty = true; }
   if (report.external && report.external.length) { out.external = report.external; dirty = true; }
   if (report.quit) { out.quit = true; dirty = true; }
   if (report.repainted) { out.painted = true; dirty = true; }
@@ -141,7 +142,7 @@ addMessageListener('message', async (e) => {
     try {
       await wasmReady;
       if (wasmError) throw wasmError;
-      app = await start(m.canvas, m.bundle, m.w, m.h, m.dpr, m.permission);
+      app = await start(m.canvas, m.bundle, m.w, m.h, m.dpr, m.permission, JSON.stringify(m.storage || {}));
       post({ t: 'ready', adapter: app.adapter() });
       for (const q of early.splice(0)) handle(q);
       settle = 5;

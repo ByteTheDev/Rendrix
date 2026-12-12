@@ -10,6 +10,35 @@
 
 const COARSE = () => matchMedia('(pointer: coarse)').matches;
 
+// `localStorage`/`sessionStorage` belong to the page, not the engine's Worker, so the page reads
+// them once at mount and applies every write the engine reports afterwards. A browser that
+// refuses storage (sandboxed iframe, blocked third-party data) simply starts with empty areas.
+const STORAGE_AREAS = ['local', 'session'];
+function readStorage() {
+  const out = {};
+  for (const area of STORAGE_AREAS) {
+    const items = {};
+    try {
+      const s = window[area + 'Storage'];
+      for (let i = 0; i < s.length; i++) { const k = s.key(i); items[k] = s.getItem(k); }
+    } catch (_) {}
+    out[area] = items;
+  }
+  return out;
+}
+function applyStorage(writes) {
+  for (const [area, key, value] of writes) {
+    try {
+      const s = window[area + 'Storage'];
+      if (key === null) s.clear();
+      else if (value === null) s.removeItem(key);
+      else s.setItem(key, value);
+    } catch (e) {
+      console.warn('[rendrix] could not write ' + area + 'Storage', e);
+    }
+  }
+}
+
 // Render-budget defaults. A 3x-DPI phone paints 9x the pixels of a 1x screen, and a large
 // high-DPI window can exceed 20M pixels/frame. Both are wasted work for most UIs; games get
 // the biggest win. Override with `mount(el, bundle, { maxDpr, maxPixels })` and adjust at
@@ -273,6 +302,7 @@ export async function mount(target, bundle, options = {}) {
         if (m.textInput !== undefined) { wantsText = m.textInput; applyTextInput(); }
         if (m.clipboard != null && navigator.clipboard) navigator.clipboard.writeText(m.clipboard).catch(() => {});
         if (m.notifications) for (const c of m.notifications) notify(c);
+        if (m.storage) applyStorage(m.storage);
         if (m.external) for (const url of m.external) window.open(url, '_blank', 'noopener,noreferrer');
         if (m.quit) { events.dispatchEvent(new Event('quit')); }
         if (m.painted) {
@@ -329,6 +359,6 @@ export async function mount(target, bundle, options = {}) {
 
   const s = sizeNow();
   const offscreen = canvas.transferControlToOffscreen();
-  send({ t: 'init', canvas: offscreen, bundle: json, w: s.w, h: s.h, dpr: s.dpr, permission: permission() }, [offscreen]);
+  send({ t: 'init', canvas: offscreen, bundle: json, w: s.w, h: s.h, dpr: s.dpr, permission: permission(), storage: readStorage() }, [offscreen]);
   return result;
 }
