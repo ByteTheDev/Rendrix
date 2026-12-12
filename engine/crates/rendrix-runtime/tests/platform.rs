@@ -299,6 +299,223 @@ fn update_download_verifies_the_hash_before_staging() {
     std::fs::remove_file(&staged).ok();
 }
 
+/// One-request HTTP server that records the whole request (headers + its `Content-Length` body)
+/// before answering; the receiver yields the request text.
+fn record_server(respond: impl Fn(&str) -> (String, Vec<u8>) + Send + 'static) -> (u16, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let Ok((mut stream, _)) = listener.accept() else { return };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut want: Option<usize> = None;
+        loop {
+            let read = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => k,
+            };
+            buf.extend_from_slice(&chunk[..read]);
+            if want.is_none() {
+                if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    want = Some(head_end + 4 + len);
+                }
+            }
+            if want.is_some_and(|w| buf.len() >= w) {
+                break;
+            }
+        }
+        let request = String::from_utf8_lossy(&buf).into_owned();
+        let (head, body) = respond(&request);
+        let mut out = head.into_bytes();
+        out.extend_from_slice(&body);
+        let _ = stream.write_all(&out);
+        let _ = stream.flush();
+        let _ = tx.send(request);
+    });
+    (port, rx)
+}
+
+#[test]
+fn xmlhttprequest_runs_the_full_data_flow_against_a_local_server() {
+    let payload = b"hello".to_vec();
+    let (port, requests) = record_server(move |_| {
+        (
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nX-Echo: yes\r\nSet-Cookie: jar=1\r\nConnection: close\r\n\r\n",
+                payload.len()
+            ),
+            payload.clone(),
+        )
+    });
+    let mut s = session("<html><body></body></html>", "");
+    s.js.host.borrow_mut().permissions.network = true;
+    s.js
+        .run_script(
+            "t",
+            &format!(
+                "globalThis.log = [];
+                 const x = new XMLHttpRequest();
+                 globalThis.initial = [x.readyState, x.status, x.statusText, x.responseText];
+                 x.onreadystatechange = () => log.push('rs' + x.readyState);
+                 for (const t of ['loadstart', 'progress', 'load', 'loadend']) x.addEventListener(t, () => log.push(t));
+                 x.open('POST', 'http://127.0.0.1:{port}/echo');
+                 globalThis.afterOpen = x.readyState;
+                 x.setRequestHeader('X-Token', 'abc');
+                 x.setRequestHeader('x-token', 'def');
+                 x.setRequestHeader('Cookie', 'forged=1');
+                 x.responseType = 'text';
+                 x.send('body-bytes');
+                 globalThis.afterSend = x.readyState;
+                 x.onload = () => {{
+                   globalThis.result = [x.readyState, x.status, x.statusText, x.responseText,
+                     x.getResponseHeader('X-ECHO'), x.getResponseHeader('missing'),
+                     x.getAllResponseHeaders().indexOf('x-echo: yes') > 0, x.responseURL.endsWith('/echo'), x.responseXML];
+                 }};"
+            ),
+        )
+        .unwrap();
+    pump(&mut s, 200);
+    assert_eq!(eval(&mut s, "initial"), r#"[0,0,"",""]"#);
+    assert_eq!(eval(&mut s, "afterOpen"), "1");
+    assert_eq!(eval(&mut s, "afterSend"), "1");
+    assert_eq!(eval(&mut s, "result"), r#"[4,200,"OK","hello","yes",null,true,true,null]"#);
+    let log = eval(&mut s, "log.join('|')");
+    let order: Vec<usize> = ["rs1", "loadstart", "rs2", "rs3", "progress", "rs4", "load", "loadend"]
+        .iter()
+        .map(|t| log.split('|').position(|l| l == *t).unwrap_or_else(|| panic!("'{t}' missing from {log}")))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "readyState/event order is wrong: {log}");
+
+    // What actually reached the server: method, combined header, default content type, body.
+    let request = requests.recv_timeout(Duration::from_secs(5)).expect("the server saw the request");
+    assert!(request.starts_with("POST /echo "), "{request}");
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.contains("x-token: abc, def"), "{request}");
+    assert!(lower.contains("content-type: text/plain;charset=utf-8"), "{request}");
+    assert!(!lower.contains("forged=1"), "a forbidden request header must be dropped: {request}");
+    assert!(request.ends_with("body-bytes"), "{request}");
+}
+
+#[test]
+fn xmlhttprequest_response_types() {
+    // Several requests in a row, so this server answers every connection rather than one.
+    let (port, _server) = http_server(|_| {
+        let json = br#"{"items":[1,2,3],"ok":true}"#.to_vec();
+        (format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", json.len()).into_bytes(), json)
+    });
+    let mut s = session("<html><body></body></html>", "");
+    s.js.host.borrow_mut().permissions.network = true;
+    s.js
+        .run_script(
+            "t",
+            &format!(
+                "globalThis.out = {{}};
+                 const withType = (type) => new Promise(res => {{
+                   const x = new XMLHttpRequest();
+                   x.open('GET', 'http://127.0.0.1:{port}/data');
+                   x.responseType = type;
+                   x.onload = () => res(x);
+                   x.onerror = () => res(x);
+                   x.send();
+                 }});
+                 (async () => {{
+                   const text = await withType('');       out.text = text.responseText.slice(0, 20);
+                   const json = await withType('json');   out.json = [json.response.ok, json.response.items.length, json.response.items[2]];
+                   const buf = await withType('arraybuffer');
+                   out.buffer = [buf.response instanceof ArrayBuffer, new Uint8Array(buf.response)[0], new TextDecoder().decode(buf.response.slice(0, 7))];
+                   const blob = await withType('blob');
+                   out.blob = [blob.response.size, blob.response.type];
+                   const bad = await withType('json');
+                   out.badJson = 'done';
+                   const rd = new XMLHttpRequest();
+                   rd.open('GET', 'data:application/json,not json');
+                   rd.responseType = 'json'; rd.send();
+                   rd.onload = () => {{ out.parseError = rd.response; out.done2 = true; }};
+                 }})();"
+            ),
+        )
+        .unwrap();
+    pump(&mut s, 300);
+    assert_eq!(eval(&mut s, "out.text"), r#"{"items":[1,2,3],"ok"#);
+    assert_eq!(eval(&mut s, "out.json"), "[true,3,3]");
+    assert_eq!(eval(&mut s, "out.buffer"), r#"[true,123,"{\"items"]"#);
+    assert_eq!(eval(&mut s, "out.blob[1] + ':' + (out.blob[0] > 20)"), "application/json:true");
+    assert_eq!(eval(&mut s, "out.parseError"), "null");
+    // `responseText` is only readable for text responses.
+    assert_eq!(eval(&mut s, "(() => { const x = new XMLHttpRequest(); x.open('GET', 'data:text/plain,x'); x.responseType = 'blob'; try { x.responseText; return 'no'; } catch (e) { return e.name; } })()"), "InvalidStateError");
+}
+
+#[test]
+fn xmlhttprequest_abort_timeout_and_the_network_permission() {
+    // A server that never answers in time: 250 ms is far past this test's abort and timeout.
+    let (port, _requests) = record_server(|_| {
+        std::thread::sleep(Duration::from_millis(250));
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(), Vec::new())
+    });
+    let mut s = session("<html><body></body></html>", "");
+    s.js.host.borrow_mut().permissions.network = true;
+    s.js
+        .run_script(
+            "t",
+            &format!(
+                "globalThis.log = [];
+                 const a = new XMLHttpRequest();
+                 a.open('GET', 'http://127.0.0.1:{port}/slow');
+                 a.onloadstart = () => log.push('a:start');
+                 a.onabort = () => log.push('a:abort:' + a.readyState + ':' + a.status);
+                 a.onloadend = () => log.push('a:end');
+                 a.onload = () => log.push('a:load');
+                 a.send();
+                 setTimeout(() => a.abort(), 20);
+                 globalThis.afterAbort = null;
+                 const t = new XMLHttpRequest();
+                 t.open('GET', 'http://127.0.0.1:{port}/slow');
+                 t.timeout = 25;
+                 t.ontimeout = () => log.push('t:timeout:' + t.readyState + ':' + t.status);
+                 t.onload = () => log.push('t:load');
+                 t.onreadystatechange = () => log.push('t:rs' + t.readyState);
+                 t.send();
+                 globalThis.timedOut = () => log.push('t:end');"
+            ),
+        )
+        .unwrap();
+    pump(&mut s, 400);
+    let log = eval(&mut s, "log");
+    assert!(log.contains("a:start"), "{log}");
+    assert!(log.contains("a:abort:4:0"), "{log}");
+    assert!(!log.contains("a:load"), "an aborted request must not load: {log}");
+    assert!(log.contains("t:timeout:4:0"), "{log}");
+    assert!(!log.contains("t:load"), "a timed-out request must not load: {log}");
+    assert_eq!(eval(&mut s, "(() => { const x = new XMLHttpRequest(); x.open('GET', 'data:text/plain,x'); x.send(); x.abort(); return x.readyState; })()"), "0");
+
+    // Same permission gate as fetch: with `permissions.network` off, no request leaves the machine.
+    let mut s = session("<html><body></body></html>", "");
+    s.js
+        .run_script(
+            "t",
+            &format!(
+                "globalThis.out = [];
+                 const x = new XMLHttpRequest();
+                 x.open('GET', 'http://127.0.0.1:{port}/blocked');
+                 x.onerror = () => out.push('error:' + x.readyState + ':' + x.status + ':' + x.responseText);
+                 x.send();
+                 fetch('http://127.0.0.1:{port}/blocked').then(() => out.push('fetch:ok'), e => out.push('fetch:rejected'));"
+            ),
+        )
+        .unwrap();
+    pump(&mut s, 120);
+    assert_eq!(eval(&mut s, "out.includes('error:4:0:')"), "true");
+    assert_eq!(eval(&mut s, "out.includes('fetch:rejected')"), "true");
+}
+
 #[test]
 fn session_cookie_jar_round_trip() {
     let (port, _server) = http_server(|req| {
