@@ -8,7 +8,7 @@
 
 mod taffy_engine;
 
-pub use taffy_engine::TaffyEngine;
+pub use taffy_engine::{has_calc_in_style, TaffyEngine};
 
 use rendrix_css::ComputedStyle;
 use rendrix_css::LineHeight;

@@ -28,11 +28,16 @@ the video frame pipeline is in place, but no codec is compiled in), R6.4 distrib
 manual accessibility verification, a quiet-machine cold-start absolute and scale measurement. A
 concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the performance audit).
 
-## Guiding priorities (updated 2026-11-24)
+## Guiding priorities (updated 2026-12-10)
 
-1. Re-measure cold start on a **quiet machine**. The concurrent-load 2026-11-22 run met the `< 0.2 s`
-   first-frame goal (81.0 ms), but no quiet absolute has been recorded.
-2. Mutation latency under 3 ms (120 FPS): residual Taffy re-solve + `InlineContent::key` rehashing.
+1. ~~Re-measure cold start on a quiet machine.~~ Done: 99.5 ms first frame (median of 5 quiet runs),
+   startup 454.3 ms — `docs/PERFORMANCE_AUDIT.md`, section "Quiet-machine baseline".
+2. Mutation latency under 3 ms (120 FPS) - **open, re-scoped as "needs a Taffy change"**. Quiet
+   measurement: 4.01 ms for a one-item text edit after removing two whole-tree layout passes. The
+   residual is Taffy's own solve: 1.03 ms at 1,000 items rising to 4.32 ms at 3,000, because Taffy 0.9
+   clears the caches of every ancestor when a descendant is marked dirty and then re-runs a dirty flex
+   container over all of its siblings. Removing it needs a Taffy change (an upstream fix, or a vendored
+   patch), which is a dependency decision, not an implementation detail.
 3. macOS/Linux validation on real hardware plus the manual screen-reader pass in [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md).
 4. Web-target gaps: browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage, import cycles, runaway-script interrupt.
 5. Scale measurement: 50k+ nodes and a second machine/GPU.
@@ -57,18 +62,21 @@ concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the perf
 ### R1.1 Incremental box generation — done
 Persistent per-element boxes and dirty-subtree patching replace the full `build_root` rebuild. Correctness
 is guarded by `patch_tree_splices_non_root_units_instead_of_rebuilding` and
-`patched_tree_matches_full_rebuild_across_mutations`. Mutations improved from ~8.7 ms to ~6.5–7 ms.
+`patched_tree_matches_full_rebuild_across_mutations`. Mutations improved from ~8.7 ms to ~6.5–7 ms,
+and to 4.01 ms for a one-item text edit once the two whole-tree post-passes were gated (2026-12-10).
 
 ### R1.2 Media-query-aware restyle — done
 Stylesheet/`RuleSet` caching plus media/viewport-dependency flags skip restyle when viewport-dependent rules
 are absent. Viewport resize improved from ~36 ms to ~10 ms (below the 15 ms goal).
 
-### R1.3 Cold-start font cache — landed; re-measured under load, quiet absolute still pending
+### R1.3 Cold-start font cache — done; quiet absolute recorded
 The font database is serialized to a disk cache (keyed to reject tampering) and shaping uses an LRU with
 quantised widths. 0.5.1 added template rewraps, parallel first-frame prewarm, a background font-DB load and
 headless-init overlap; medians of three concurrent-load `bench 1000` runs reported a first frame of 416.0 →
-81.0 ms and startup 684.6 → 419.5 ms. Those are relative signals, not quiet-machine absolutes; see
-[PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md) §"Cold start re-measured and cut".
+81.0 ms and startup 684.6 -> 419.5 ms. **The 81.0 ms figure was measured under concurrent load and is
+superseded**: the quiet-machine median is **99.5 ms to first frame** with 454.3 ms of startup
+(2026-12-10, five runs, no other compiler on the box), in
+[PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md) section "Quiet-machine baseline".
 
 ### R1.4 Glyph atlas LRU — done
 Least-recently-used eviction replaces the full clear; overflow recovery is covered by a renderer pixel test.

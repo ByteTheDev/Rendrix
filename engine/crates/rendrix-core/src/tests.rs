@@ -49,6 +49,76 @@ fn block_text_wraps_and_sizes_to_content() {
     assert!(rect(&e2, "p")[3] < 24.0, "one line high");
 }
 
+
+/// The float/clear re-arrange pass and Taffy's `calc()` probe are whole-tree walks that are
+/// skipped when no live style needs them. The counters that gate them must track styles as
+/// they are written, replaced and retired, or a float would silently stop being laid out.
+#[test]
+fn float_and_calc_style_counters_gate_the_post_passes() {
+    let mut e = engine(
+        r#"<div id="box"><div id="fl" class="f">float</div><p id="txt">body text that flows beside the float</p></div>"#,
+        "body{margin:0} #box{width:300px} .f{float:left;width:80px;height:40px} p{margin:0}",
+        800.0,
+        600.0,
+    );
+    assert!(e.has_float_or_clear(), "a floating box keeps the post-pass enabled");
+    assert!(!e.has_calc_styles(), "no calc() in this document");
+    let before = rect(&e, "txt");
+
+    // Dropping the float must retire its counter, or the gate would stay on forever.
+    let fl = by_id(&e, "fl");
+    e.doc.set_attr(fl, "class", "");
+    e.update(1.0);
+    assert!(!e.has_float_or_clear(), "removing the last float retires the counter");
+    let after = rect(&e, "txt");
+    // Floating, the div sits beside the paragraph (both at the top); in flow it pushes the paragraph
+    // down by its own line height, so the move proves the post-pass stopped re-arranging.
+    assert!(near(before[1], 0.0), "paragraph starts at the top beside the float: {before:?}");
+    assert!(after[1] > before[1], "without the float the div takes flow space above the paragraph: {before:?} -> {after:?}");
+
+    // Re-adding it re-arms the pass and the float is placed again.
+    e.doc.set_attr(fl, "class", "f");
+    e.update(2.0);
+    assert!(e.has_float_or_clear(), "float re-armed");
+    assert!(near(rect(&e, "txt")[1], before[1]), "float wrap restored");
+
+    // A generated box's float counts too: ::before content is a real box in the tree.
+    let g = engine(r#"<div id="box"><p id="txt">text</p></div>"#, "body{margin:0} #box{width:300px} p::before{content:'*';float:left;width:20px;height:20px}", 800.0, 600.0);
+    // The generated box is a real float in the box tree, so it must arm the same counter; float
+    // geometry itself is covered by `text_wraps_around_a_float` and the stacked-float test.
+    assert!(g.has_float_or_clear(), "a ::before float keeps the post-pass enabled");
+    assert!(rect(&g, "txt")[2] > 0.0);
+
+    // calc() dimensions are counted as well.
+    let mut c = engine(
+        r#"<div id="a"></div>"#,
+        "body{margin:0} #a{width:calc(50% - 10px);height:20px}",
+        800.0,
+        600.0,
+    );
+    assert!(c.has_calc_styles(), "the calc() width is counted");
+    assert!(near(rect(&c, "a")[2], 390.0), "calc() resolved against the parent: {:?}", rect(&c, "a"));
+    let a = by_id(&c, "a");
+    c.doc.set_attr(a, "style", "width:120px;height:20px");
+    c.update(1.0);
+    assert!(!c.has_calc_styles(), "removing the calc() width retires the counter");
+    assert!(near(rect(&c, "a")[2], 120.0));
+}
+
+/// A float added *after* a frame with none must re-enable the post-pass that was skipped, or the
+/// float would be laid out but never re-arranged.
+#[test]
+fn float_added_later_still_re_arranges() {
+    let mut e = engine(r#"<div id="box"><p id="txt">text beside nothing yet</p></div>"#, "body{margin:0} #box{width:300px} p{margin:0} .f{float:left;width:100px}", 800.0, 600.0);
+    assert!(!e.has_float_or_clear());
+    let y0 = rect(&e, "txt")[1];
+    let p = by_id(&e, "txt");
+    e.doc.set_attr(p, "class", "f");
+    e.update(1.0);
+    assert!(e.has_float_or_clear(), "the new float is counted");
+    assert!(near(rect(&e, "txt")[0], 0.0) && near(rect(&e, "txt")[1], y0), "the float is placed by the post-pass");
+}
+
 #[test]
 fn inline_elements_flow_inside_one_paragraph() {
     let e = engine(r#"<p id="p">Hello <b id="b">bold</b> and <i>italic</i> text</p>"#, "body{margin:0} p{margin:0}", 800.0, 600.0);
