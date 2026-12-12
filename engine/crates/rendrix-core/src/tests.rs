@@ -924,6 +924,26 @@ fn logical_units_follow_the_writing_mode() {
 }
 
 #[test]
+fn writing_mode_vertical_maps_logical_sizes_and_reports_itself() {
+    // `inline-size` is the height in a vertical mode and `block-size` is the width; a plain
+    // `width`/`height` stays physical.
+    let e = engine(
+        r#"<div id="v">text</div>"#,
+        "body{margin:0} #v{writing-mode:vertical-rl;inline-size:50px;block-size:120px}",
+        800.0,
+        600.0,
+    );
+    let v = by_id(&e, "v");
+    let r = rect(&e, "v");
+    assert!(near(r[3], 50.0), "inline-size is the height: {r:?}");
+    assert!(near(r[2], 120.0), "block-size is the width: {r:?}");
+    assert_eq!(e.computed_value(v, "writing-mode"), "vertical-rl");
+
+    let lr = engine(r#"<div id="v"></div>"#, "body{margin:0} #v{writing-mode:vertical-lr}", 800.0, 600.0);
+    assert_eq!(lr.computed_value(by_id(&lr, "v"), "writing-mode"), "vertical-lr");
+}
+
+#[test]
 fn table_columns_size_to_their_content() {
     let e = engine(
         r#"<table id="t"><tr><td id="a">x</td><td id="b">a considerably longer piece of cell text</td></tr></table>"#,

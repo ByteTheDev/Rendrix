@@ -1262,6 +1262,12 @@ impl Engine {
                 rendrix_css::Clear::Both => "both",
             }
             .into(),
+            "writing-mode" => match s.writing_mode {
+                rendrix_css::WritingMode::HorizontalTb => "horizontal-tb",
+                rendrix_css::WritingMode::VerticalRl => "vertical-rl",
+                rendrix_css::WritingMode::VerticalLr => "vertical-lr",
+            }
+            .into(),
             "table-layout" => match s.table_layout {
                 rendrix_css::TableLayout::Auto => "auto",
                 rendrix_css::TableLayout::Fixed => "fixed",

@@ -619,6 +619,27 @@ fn compute_with_measure(tree: &mut TaffyTree<Ctx>, root_node: NodeId, avail: Siz
                 (None, None) => Size { width: iw, height: ih },
             }
         }
+        Some(Ctx::Text(content)) if content.container.writing_mode.is_vertical() => {
+            // Vertical text: the inline axis is the physical height, so the constraint and the
+            // answer are transposed (see `TextMeasurer::measure`). The element's own `height`
+            // is its inline size; without one the content takes its max-content length. The
+            // block axis (the width here) is the columns, so a definite width still wins.
+            let max_inline = content
+                .container
+                .height
+                .px()
+                .or(known.height)
+                .or(match available.height {
+                    AvailableSpace::Definite(h) => Some(h),
+                    AvailableSpace::MinContent => Some(0.0),
+                    _ => None,
+                });
+            let (block, inline) = measurer.measure(content, max_inline);
+            // A declared width is the block size the author asked for; without one the box is
+            // as wide as its columns, not as wide as the containing block.
+            let width = if content.container.width.is_definite() { known.width.unwrap_or(block) } else { block };
+            Size { width, height: known.height.unwrap_or(inline) }
+        }
         Some(Ctx::Text(content)) => {
             let max_w = match known.width {
                 Some(w) => Some(w),
@@ -1213,6 +1234,42 @@ mod tests {
         );
         let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut FixedText);
         assert_eq!(r.boxes[&2].width, 40.0, "30px of text plus 2x5px content-box padding");
+    }
+
+    /// 10px of vertical advance per character, 20px per column: a measurer that really does
+    /// vertical text (the shape `rendrix-gfx` is expected to provide).
+    struct VerticalText;
+    impl TextMeasurer for VerticalText {
+        fn measure(&mut self, c: &InlineContent, max_inline: Option<f32>) -> (f32, f32) {
+            let text: String = c.runs.iter().map(|r| r.text.as_str()).collect();
+            let chars = text.chars().count() as f32;
+            match max_inline {
+                Some(limit) if limit > 0.0 && chars * 10.0 > limit => {
+                    let per_column = (limit / 10.0).floor().max(1.0);
+                    let columns = (chars / per_column).ceil();
+                    (columns * 20.0, per_column * 10.0)
+                }
+                _ => (20.0, chars * 10.0),
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_text_measures_in_columns_and_takes_its_height_limit() {
+        // `height` is the inline size in a vertical mode: 60px of it turns 10 characters of
+        // 10px advance into two columns of 20px.
+        let root = node(1, &[("width", "200px")], vec![text(2, &[("writing-mode", "vertical-rl"), ("height", "60px"), ("width", "fit-content")], "abcdefghij")]);
+        let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut VerticalText);
+        assert_eq!(r.boxes[&2].height, 60.0, "the inline extent fills its height: {:?}", r.boxes[&2]);
+        assert_eq!(r.boxes[&2].width, 40.0, "two columns of 20px: {:?}", r.boxes[&2]);
+    }
+
+    #[test]
+    fn vertical_text_without_a_height_takes_its_max_content_length() {
+        let root = node(1, &[], vec![text(2, &[("writing-mode", "vertical-rl"), ("width", "fit-content")], "abcdefghij")]);
+        let r = TaffyEngine::new().layout(&root, (800.0, 600.0), &mut VerticalText);
+        assert_eq!(r.boxes[&2].height, 100.0, "10 characters of 10px advance in one column: {:?}", r.boxes[&2]);
+        assert_eq!(r.boxes[&2].width, 20.0, "one column: {:?}", r.boxes[&2]);
     }
 
     #[test]
