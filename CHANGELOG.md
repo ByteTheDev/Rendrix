@@ -139,6 +139,13 @@
   controls the shape script sees), and `send`/`close` from script go straight to the browser
   socket. The browser owns `Origin` for its own sockets, so the engine's synthetic origin is
   ignored on this target.
+- **Web target: dedicated Workers.** `new Worker(...)` now runs the bundle module in a real browser
+  worker instead of answering `error` + `close`. Module resolution, liveness, `terminate()` and the
+  per-frame delivery cap are still the registry's, and `postMessage` keeps its
+  `structuredClone` semantics across the boundary, so a worker behaves the same as on desktop
+  apart from running on the browser's engine. Module workers get their bundle-relative imports
+  rewritten to blob URLs, since a worker created from a blob has no bundle directory to resolve
+  against. A worker's `console` output is not forwarded to the engine's console.
 - **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
   OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
   `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser

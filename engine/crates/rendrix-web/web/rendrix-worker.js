@@ -16,6 +16,11 @@ const wasmReady = init().catch((e) => { wasmError = e; });
 const post = self.postMessage.bind(self);
 const addMessageListener = self.addEventListener.bind(self);
 const realSetTimeout = self.setTimeout.bind(self);
+// The app's prelude replaces `Worker`, `Blob` and `URL` on this realm's global with its own
+// copies, so the platform's constructors are captured here, before the engine starts.
+const realWorker = self.Worker;
+const realBlob = self.Blob;
+const realUrl = self.URL;
 const realClearTimeout = self.clearTimeout.bind(self);
 const realRaf = typeof self.requestAnimationFrame === 'function' ? self.requestAnimationFrame.bind(self) : null;
 const realLog = self.console.error.bind(self.console);
@@ -23,6 +28,52 @@ const realLog = self.console.error.bind(self.console);
 let app = null;
 let booting = false;
 const early = [];
+
+// ---- dedicated Workers ---------------------------------------------------------------------
+// `WorkerRegistry` (wasm) resolves the spec to a bundle module and hands it here; the module runs
+// in a real browser Worker. A module worker's own relative imports are rewritten to blob URLs,
+// because a worker created from a blob has no bundle directory to resolve them against.
+
+function resolveKey(base, spec, modules) {
+  let joined;
+  if (spec.startsWith('./') || spec.startsWith('../')) {
+    const dir = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : '';
+    const parts = dir ? dir.split('/') : [];
+    for (const seg of spec.split('/')) {
+      if (seg === '.' || seg === '') continue;
+      if (seg === '..') parts.pop();
+      else parts.push(seg);
+    }
+    joined = parts.join('/');
+  } else {
+    joined = spec.replace(/^\/+/, '');
+  }
+  for (const candidate of [joined, joined + '.js', joined + '/index.js', joined + '.mjs']) {
+    if (modules[candidate] !== undefined) return candidate;
+  }
+  return null;
+}
+
+function moduleUrl(key, modules, cache) {
+  if (cache.has(key)) return cache.get(key);
+  let source = modules[key];
+  if (source === undefined) throw new Error("Worker module '" + key + "' is not in the bundle");
+  source = source.replace(/(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])([^'"]+)\2/g, (all, lead, quote, spec) => {
+    const dep = resolveKey(key, spec, modules);
+    if (dep === null) return all;
+    return lead + quote + moduleUrl(dep, modules, cache) + quote;
+  });
+  const url = realUrl.createObjectURL(new realBlob([source], { type: 'text/javascript' }));
+  cache.set(key, url);
+  return url;
+}
+
+self.__rendrixEngineWorker = (key, kind, modulesJson) => {
+  const modules = JSON.parse(modulesJson);
+  if (kind === 'module') return new realWorker(moduleUrl(key, modules, new Map()), { type: 'module' });
+  const url = realUrl.createObjectURL(new realBlob([modules[key] || ''], { type: 'text/javascript' }));
+  return new realWorker(url);
+};
 
 // ---- frame loop ---------------------------------------------------------------------------
 
