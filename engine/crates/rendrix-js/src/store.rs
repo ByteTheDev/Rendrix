@@ -50,12 +50,42 @@ fn failed(e: rusqlite::Error) -> StorageError {
 /// One app's key-value database.
 pub struct Store {
     conn: Connection,
-    /// Payload bytes (keys + values) currently stored, kept in step with every mutation so a
-    /// `setItem` never has to scan the table to answer the quota question.
+    /// Cached payload size and the SQLite change counter for other connections.
     bytes: u64,
+    data_version: i64,
 }
 
 impl Store {
+    pub(crate) fn import_legacy(&mut self, dir: &Path) {
+        // One-time import of the JSON file the previous format wrote. Existing keys win,
+        // and the file is renamed only after the transaction commits, so a crash in the
+        // middle repeats the (idempotent) import next start instead of losing data.
+        if !self.marked("legacy-json") {
+            let legacy = dir.join("localStorage.json");
+            match std::fs::read_to_string(&legacy) {
+                Ok(text) => match serde_json::from_str::<BTreeMap<String, String>>(&text) {
+                    Ok(entries) => match self.import(&entries) {
+                        Ok(n) => {
+                            let _ = std::fs::rename(&legacy, dir.join("localStorage.json.imported"));
+                            let _ = self.mark("legacy-json");
+                            eprintln!("rendrix: imported {n} localStorage entries from localStorage.json");
+                        }
+                        Err(e) => eprintln!("rendrix: could not import {}: {}", legacy.display(), e.message("")),
+                    },
+                    Err(e) => {
+                        eprintln!("rendrix: {} is not readable ({e}); kept as localStorage.json.unreadable", legacy.display());
+                        let _ = std::fs::rename(&legacy, dir.join("localStorage.json.unreadable"));
+                        let _ = self.mark("legacy-json");
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = self.mark("legacy-json");
+                }
+                Err(e) => eprintln!("rendrix: cannot read {} ({e}); will retry on next start", legacy.display()),
+            }
+        }
+    }
+
     /// Open (or create) the database at `path`, creating its directory.
     pub fn open(path: &Path) -> Result<Store, String> {
         if let Some(dir) = path.parent() {
@@ -78,13 +108,17 @@ impl Store {
              CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY NOT NULL, v TEXT NOT NULL) STRICT;",
         )
         .map_err(|e| format!("cannot create the storage schema: {e}"))?;
-        let mut store = Store { conn, bytes: 0 };
-        store.bytes = store.sum_payload().map_err(|e| e.to_string())?;
-        Ok(store)
+        let data_version = Self::version(&conn).map_err(|e| e.to_string())?;
+        let bytes = Self::sum_payload(&conn).map_err(|e| e.to_string())?;
+        Ok(Store { conn, bytes, data_version })
     }
 
-    fn sum_payload(&self) -> rusqlite::Result<u64> {
-        self.conn
+    fn version(conn: &Connection) -> rusqlite::Result<i64> {
+        conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+    }
+
+    fn sum_payload(conn: &Connection) -> rusqlite::Result<u64> {
+        conn
             .query_row(
                 "SELECT COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) FROM kv",
                 [],
@@ -112,10 +146,16 @@ impl Store {
         self.bytes
     }
 
-    /// Store `value` under `key`, or fail with [`StorageError::Quota`] before touching the file.
-    pub fn put(&mut self, key: &str, value: &str) -> Result<(), StorageError> {
-        let previous: u64 = self
-            .conn
+    // Reserve the writer before reading either size so no other commit can
+    // invalidate the quota calculation between the check and the mutation.
+    fn begin_change(&mut self, key: &str) -> Result<(rusqlite::Transaction<'_>, u64), StorageError> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
+        let version = Self::version(&tx).map_err(failed)?;
+        if version != self.data_version {
+            self.bytes = Self::sum_payload(&tx).map_err(failed)?;
+            self.data_version = version;
+        }
+        let previous = tx
             .query_row(
                 "SELECT LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB)) FROM kv WHERE key = ?1",
                 params![key],
@@ -125,11 +165,16 @@ impl Store {
             .map_err(failed)?
             .map(|n| n.max(0) as u64)
             .unwrap_or(0);
-        let next = self.bytes - previous + key.len() as u64 + value.len() as u64;
+        Ok((tx, self.bytes - previous))
+    }
+
+    pub fn put(&mut self, key: &str, value: &str) -> Result<(), StorageError> {
+        let (tx, used) = self.begin_change(key)?;
+        let wanted = key.len() as u64 + value.len() as u64;
+        let next = used + wanted;
         if next > LOCAL_QUOTA {
-            return Err(StorageError::Quota { used: self.bytes - previous, wanted: key.len() as u64 + value.len() as u64 });
+            return Err(StorageError::Quota { used, wanted });
         }
-        let tx = self.conn.transaction().map_err(failed)?;
         tx.execute("INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])
             .map_err(failed)?;
         tx.commit().map_err(failed)?;
@@ -139,21 +184,10 @@ impl Store {
 
     /// Drop `key` (a missing key is not an error, as in `removeItem`).
     pub fn remove(&mut self, key: &str) -> Result<(), StorageError> {
-        let previous: u64 = self
-            .conn
-            .query_row(
-                "SELECT LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB)) FROM kv WHERE key = ?1",
-                params![key],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(failed)?
-            .map(|n| n.max(0) as u64)
-            .unwrap_or(0);
-        let tx = self.conn.transaction().map_err(failed)?;
+        let (tx, remaining) = self.begin_change(key)?;
         tx.execute("DELETE FROM kv WHERE key = ?1", params![key]).map_err(failed)?;
         tx.commit().map_err(failed)?;
-        self.bytes -= previous;
+        self.bytes = remaining;
         Ok(())
     }
 
@@ -181,7 +215,7 @@ impl Store {
             }
         }
         tx.commit().map_err(failed)?;
-        self.bytes = self.sum_payload().map_err(failed)?;
+        self.bytes = Self::sum_payload(&self.conn).map_err(failed)?;
         Ok(imported)
     }
 
@@ -211,6 +245,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rendrix-store-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("storage.db")
+    }
+
+    #[test]
+    fn another_writer_can_grow_replace_and_remove_keys() {
+        let path = temp_db("concurrent");
+        let mut a = Store::open(&path).unwrap();
+        let mut b = Store::open(&path).unwrap();
+        a.put("a", "long value").unwrap();
+        b.put("a", "new").unwrap();
+        assert_eq!(b.bytes(), 4);
+        a.put("b", "another value").unwrap();
+        b.remove("b").unwrap();
+        assert_eq!(b.bytes(), 4);
+        a.clear().unwrap();
+        b.put("c", "1").unwrap();
+        assert_eq!(b.bytes(), 2);
+    }
+
+    #[test]
+    fn writers_share_one_quota() {
+        let path = temp_db("shared-quota");
+        let mut a = Store::open(&path).unwrap();
+        let mut b = Store::open(&path).unwrap();
+        a.put("a", &"x".repeat(LOCAL_QUOTA as usize - 1)).unwrap();
+        assert!(matches!(b.put("b", "1"), Err(StorageError::Quota { .. })));
+        assert!(!a.load().unwrap().contains_key("b"));
     }
 
     #[test]
@@ -277,6 +337,22 @@ mod tests {
         assert_eq!(all.get("fresh").map(String::as_str), Some("v"));
         assert_eq!(s.bytes(), (4 + 3) + (5 + 1));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unreadable_legacy_file_is_retried() {
+        let path = temp_db("retry");
+        let dir = path.parent().unwrap();
+        let legacy = dir.join("localStorage.json");
+        let mut db = Store::open(&path).unwrap();
+        std::fs::create_dir(&legacy).unwrap();
+        db.import_legacy(dir);
+        assert!(!db.marked("legacy-json"));
+        std::fs::remove_dir(&legacy).unwrap();
+        std::fs::write(&legacy, r#"{"draft":"saved"}"#).unwrap();
+        db.import_legacy(dir);
+        assert_eq!(db.load().unwrap()["draft"], "saved");
+        assert!(db.marked("legacy-json"));
     }
 
     #[test]
