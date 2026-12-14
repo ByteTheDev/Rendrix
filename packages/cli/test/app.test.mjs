@@ -5,7 +5,7 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { buildApp, BuildError } from '../src/app/build.mjs';
-import { init, clean, templateNames, findRuntime, packExecutable, MAGIC } from '../src/app/commands.mjs';
+import { init, clean, templateNames, findRuntime, packExecutable, MAGIC, pack } from '../src/app/commands.mjs';
 
 async function project(files) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-cli-test-'));
@@ -17,6 +17,17 @@ async function project(files) {
   return dir;
 }
 const cleanup = dir => rm(dir, { recursive: true, force: true });
+
+test('pack rejects path separators in versions before staging files', async () => {
+  const dir = await project({ 'src/main.ts': 'export const value = 1;' });
+  try {
+    for (const appVersion of ['release/../other', 'release\\..\\other']) {
+      await assert.rejects(pack(dir, {
+        target: 'linux-x64', runtime: path.join(dir, 'index.html'), typecheck: false, appVersion,
+      }), /invalid app version/i);
+    }
+  } finally { await cleanup(dir); }
+});
 
 test('compiles TypeScript to ES modules and rewrites imports to bundle paths', async () => {
   const dir = await project({

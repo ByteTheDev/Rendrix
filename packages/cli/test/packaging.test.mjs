@@ -191,6 +191,20 @@ test('generated icons are valid PNG/ICNS and user art is validated', () => {
   assert.equal(pngFromIcon({ ext: '.icns', data: icns }, m => warnings.push(m)).subarray(1, 4).toString(), 'PNG');
 });
 
+test('invalid trailer lengths leave the original executable intact', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-pack-test-'));
+  try {
+    const file = path.join(dir, 'runtime');
+    for (const length of [0n, 4n, 5n, 2n ** 64n - 1n]) {
+      const bytes = Buffer.concat([Buffer.from('stub'), Buffer.alloc(8), MAGIC]);
+      bytes.writeBigUInt64LE(length, 4);
+      await writeFile(file, bytes);
+      await assert.rejects(packExecutable(file, {}, file), /invalid runtime trailer/i);
+      assert.deepEqual(await readFile(file), bytes);
+    }
+  } finally { await cleanup(dir); }
+});
+
 test('packExecutable writes a re-packable trailer for a target', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-pack-test-'));
   try {
