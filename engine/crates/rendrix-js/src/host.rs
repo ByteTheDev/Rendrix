@@ -268,6 +268,16 @@ impl Storage {
     /// Store one pair. Fails (and leaves memory and disk untouched) on quota or I/O, so script sees
     /// a `QuotaExceededError`/`UnknownError` instead of a value that silently never persisted.
     fn put(&mut self, area: &str, key: String, value: String) -> Result<(), String> {
+        // The in-memory mirror can be stale after another instance frees space.
+        // Let SQLite check the shared quota under its write lock.
+        #[cfg(not(target_arch = "wasm32"))]
+        if area != "session" {
+            if let Some(db) = &mut self.db {
+                db.put(&key, &value).map_err(|e| e.message(&key))?;
+                self.local.insert(key, value);
+                return Ok(());
+            }
+        }
         if area != "session" {
             let replaced = self.local.get(&key).map(|v| (key.len() + v.len()) as u64).unwrap_or(0);
             let total = self.local_bytes().saturating_sub(replaced) + (key.len() + value.len()) as u64;
@@ -277,12 +287,6 @@ impl Storage {
                     total - (key.len() + value.len()) as u64,
                     (key.len() + value.len()) as u64
                 ));
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if area != "session" {
-            if let Some(db) = &mut self.db {
-                db.put(&key, &value).map_err(|e| e.message(&key))?;
             }
         }
         self.area(area).insert(key, value);
@@ -504,32 +508,7 @@ impl DomHost {
         if let Some(dir) = durable.then(|| storage_dir(app_name)).flatten() {
             match crate::store::Store::open(&dir.join("storage.db")) {
                 Ok(mut db) => {
-                    // One-time import of the JSON file the previous format wrote. Existing keys win,
-                    // and the file is renamed only after the transaction commits, so a crash in the
-                    // middle repeats the (idempotent) import next start instead of losing data.
-                    if !db.marked("legacy-json") {
-                        let legacy = dir.join("localStorage.json");
-                        match std::fs::read_to_string(&legacy) {
-                            Ok(text) => match serde_json::from_str::<BTreeMap<String, String>>(&text) {
-                                Ok(entries) => match db.import(&entries) {
-                                    Ok(n) => {
-                                        let _ = std::fs::rename(&legacy, dir.join("localStorage.json.imported"));
-                                        let _ = db.mark("legacy-json");
-                                        eprintln!("rendrix: imported {n} localStorage entries from localStorage.json");
-                                    }
-                                    Err(e) => eprintln!("rendrix: could not import {}: {}", legacy.display(), e.message("")),
-                                },
-                                Err(e) => {
-                                    eprintln!("rendrix: {} is not readable ({e}); kept as localStorage.json.unreadable", legacy.display());
-                                    let _ = std::fs::rename(&legacy, dir.join("localStorage.json.unreadable"));
-                                    let _ = db.mark("legacy-json");
-                                }
-                            },
-                            Err(_) => {
-                                let _ = db.mark("legacy-json");
-                            }
-                        }
-                    }
+                    db.import_legacy(&dir);
                     storage.local = db.load().unwrap_or_default();
                     storage.db = Some(db);
                 }

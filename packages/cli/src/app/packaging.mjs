@@ -13,8 +13,11 @@ export async function packExecutable(runtimePath, bundle, outFile, target) {
   const win = target ? target.platform === 'win32' : process.platform === 'win32';
   let bytes = await readFile(runtimePath);
   if (bytes.subarray(bytes.length - 8).equals(MAGIC)) {
-    const len = Number(bytes.readBigUInt64LE(bytes.length - 16));
-    bytes = bytes.subarray(0, bytes.length - 16 - len);
+    const end = bytes.length - 16;
+    if (end <= 0) throw new Error('Invalid runtime trailer: missing executable or length');
+    const len = bytes.readBigUInt64LE(end);
+    if (len === 0n || len >= BigInt(end)) throw new Error('Invalid runtime trailer: impossible bundle length');
+    bytes = bytes.subarray(0, end - Number(len));
   }
   const json = Buffer.from(JSON.stringify(bundle));
   const trailer = Buffer.alloc(16);
