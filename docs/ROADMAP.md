@@ -1,204 +1,43 @@
-# Rendrix Implementation Roadmap
+# Rendrix roadmap
 
-Date of original audit: 2026-11-14. **Updated 2026-11-24** to reflect the 0.5.1 release and the
-2026-11-22 cold-start measurements. Status reflects verified source and tests, not README claims. The
-authoritative feature list is [COMPATIBILITY.md](COMPATIBILITY.md); measurements are in
-[PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md). 0.5.2 (2026-12-03) added container units, the range input,
-table spans, notifications, global shortcuts, the tray and new CLI templates. A 2026-11-24 run reported 410 Rust tests passing (2 ignored),
-44 CLI tests and 2 Solid adapter tests; older counts in this repo (234/375/393 Rust, 22 CLI) were recorded
-at earlier points. Re-run `cargo test --workspace` on the revision you are building for the current count.
+**Status reviewed: 2026-12-14.** This page records verified open work and points to the source of truth for
+implemented features. It replaces earlier milestone notes and test counts that no longer describe the
+current checkout. The latest tagged/released version documented here is 0.5.3; consult [CHANGELOG.md](../CHANGELOG.md)
+for shipped changes and [COMPATIBILITY.md](COMPATIBILITY.md) for feature-level status and test evidence.
 
-## Current state
+## Current priorities
 
-A 2026-11-24 run reported **410 passed / 0 failed / 2 ignored** (the two ignored session-level variants
-are superseded by engine/renderer-level tests); CLI 44/44, Solid adapter 2/2. The React adapter has 2 passing
-tests and 1 failing real-runtime test. CSS at-rules, compositing, DOM APIs, canvas, forms, 3D and the web
-target are **committed and released** in 0.5.0/0.5.1.
+1. **Validate desktop platforms and accessibility in practice.** CI runs engine tests on Windows, macOS and
+   Linux, but GPU-visible manual runs are recorded only for Windows x64. No manual Narrator, NVDA,
+   VoiceOver or Orca pass is recorded. Follow [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) and
+   [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md), then record the OS, hardware, build and results.
+2. **Verify web-target behavior in browsers.** The WebGL2 fallback has a native downlevel-limits pixel test,
+   but no recorded browser run without WebGPU. Browser-backed WebSocket, Workers and persistent storage,
+   import cycles and runaway-script interruption remain open; see [COMPATIBILITY.md](COMPATIBILITY.md).
+3. **Measure scaling on more than one machine.** The published performance numbers are single-machine
+   observations. Add a quiet-machine cold-start measurement, 50k+ node coverage and a second machine/GPU
+   before treating them as general performance claims.
+4. **Close high-value compatibility gaps.** Current documented gaps include WOFF2, vertical text and box
+   layout, full table and float behavior, validation bubble UI, and spatially varying masks. Prioritize based
+   on target applications and add tests with each implementation.
+5. **Check the experimental React adapter's real-runtime integration.** Existing project docs report one
+   integration failure, but that report predates this status review and has not been rerun here. Verify the
+   current test before treating it as a confirmed live failure or promoting the adapter.
+6. **Improve developer inspection.** `--inspect` produces a JSON snapshot; an interactive overlay or
+   devtools protocol has not been implemented.
 
-Landed task IDs: R0.2, R1.1–R1.4, R2.1, R2.3, R3.1, R3.2, R3.5, R4.1–R4.3,
-R5.1 (Solid), R5.2 (snapshot inspector), plus 3D scenes, the wasm web target and mobile-input scaffolding.
-Partial: R3.3, R3.4, R2.3 (real-OS verification of notifications/shortcuts/tray), R6.x distribution. Open: R2.2, the web-target follow-ups,
-manual accessibility verification, a quiet-machine cold-start absolute and scale measurement. A
-concurrent-load cold-start re-measurement landed in 0.5.1 (see R1.3 and the performance audit).
+## Known scope limits
 
-## Guiding priorities (updated 2026-11-24)
+- Rendrix is an application runtime, not a browser. It does not promise full HTML/CSS/JavaScript parity or
+  isolate hostile code; see [SAFETY.md](SAFETY.md).
+- The 3D scene API is experimental, not a full 3D engine. Media playback is not implemented.
+- Android and iOS support is experimental. CI emulator/simulator smoke checks do not replace device
+  validation; see [MOBILE.md](MOBILE.md).
+- Packaging targets beyond Windows x64 are compile-checked or cross-packaged, not all hardware-verified.
 
-1. Re-measure cold start on a **quiet machine**. The concurrent-load 2026-11-22 run met the `< 0.2 s`
-   first-frame goal (81.0 ms), but no quiet absolute has been recorded.
-2. Mutation latency under 3 ms (120 FPS): residual Taffy re-solve + `InlineContent::key` rehashing.
-3. macOS/Linux validation on real hardware plus the manual screen-reader pass in [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md).
-4. Web-target gaps: browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage, import cycles, runaway-script interrupt.
-5. Scale measurement: 50k+ nodes and a second machine/GPU.
-6. Compatibility gaps with high web value: WOFF2, `writing-mode`, spatially-varying masks, automatic table
-   column sizing, float text wrap, validation bubble UI.
-7. Ecosystem: make the experimental React adapter's integration test green, and build an overlay inspector on top of the existing `--inspect` snapshot.
+## Verification notes
 
-## Phase 0 — Stabilize and measure
-
-### R0.1 Fix review and commit — done
-- The CSS parser (non-finite keyframe offsets), border-width, QuickJS array unwrap and session element-unwrap
-  fixes landed with the engine rewrite and are shipped in 0.5.0/0.5.1. No uncommitted batch is pending.
-
-### R0.2 Expand benchmarks
-- **Status:** done. Criterion micro-benchmarks live in `engine/crates/*/benches/` (css, engine, taffy,
-  text, js, pipeline) plus a Node transpile bench; allocation/shape assertions in
-  `rendrix-runtime/tests/regression.rs`. Timing is informational; budgets are asserted.
-
-## Phase 1 — Performance foundations
-
-### R1.1 Incremental box generation — done
-Persistent per-element boxes and dirty-subtree patching replace the full `build_root` rebuild. Correctness
-is guarded by `patch_tree_splices_non_root_units_instead_of_rebuilding` and
-`patched_tree_matches_full_rebuild_across_mutations`. Mutations improved from ~8.7 ms to ~6.5–7 ms.
-
-### R1.2 Media-query-aware restyle — done
-Stylesheet/`RuleSet` caching plus media/viewport-dependency flags skip restyle when viewport-dependent rules
-are absent. Viewport resize improved from ~36 ms to ~10 ms (below the 15 ms goal).
-
-### R1.3 Cold-start font cache — landed; re-measured under load, quiet absolute still pending
-The font database is serialized to a disk cache (keyed to reject tampering) and shaping uses an LRU with
-quantised widths. 0.5.1 added template rewraps, parallel first-frame prewarm, a background font-DB load and
-headless-init overlap; medians of three concurrent-load `bench 1000` runs reported a first frame of 416.0 →
-81.0 ms and startup 684.6 → 419.5 ms. Those are relative signals, not quiet-machine absolutes; see
-[PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md) §"Cold start re-measured and cut".
-
-### R1.4 Glyph atlas LRU — done
-Least-recently-used eviction replaces the full clear; overflow recovery is covered by a renderer pixel test.
-
-## Phase 2 — Accessibility and platform
-
-### R2.1 Accessibility tree (AccessKit) — code done, verification open
-`rendrix-js` builds role/name/state/bounds from the DOM; `accesskit_winit` bridges UIA/NSAccessibility/AT-SPI
-and routes AT actions into `Session`. `tests/platform.rs` and `tests/regression.rs` assert tree shape.
-**No manual Narrator/NVDA/VoiceOver/Orca pass has been recorded** — see [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md).
-
-### R2.2 macOS and Linux validation — open
-CI config builds and tests three desktop targets, but no results are recorded and no hardware run has been
-done. Font paths, clipboard and IME are the expected portability risks. Procedure:
-[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
-
-### R2.3 Platform services — mostly done
-Native file dialogs (`rfd`), multi-window, native file drag-and-drop, external links and the update client
-are implemented and tested (`tests/platform.rs`). 0.5.2 added notifications, global shortcuts and the tray
-(Windows, macOS, Linux; notifications also on the web and in the iOS backend), tested against a headless
-backend; hands-on checks per OS are still open.
-Android and iOS shells and packaging exist as an experimental first version ([MOBILE.md](MOBILE.md)); device
-testing, a composing Android IME, system clipboard and platform dialogs remain.
-
-## Phase 3 — Rendering and web platform
-
-### R3.1 Canvas 2D — done (subset)
-CPU-rasterized, GPU-composited context: paths, fill/stroke/gradients, transforms, text, shadows, images,
-`get/putImageData`, `toDataURL`/`toBlob`, clipping, Porter-Duff and separable blend modes, `Path2D` and
-`OffscreenCanvas`. Video sources, patterns, canvas filters and `webgpu`/`bitmaprenderer` contexts remain out.
-
-### R3.2 IntersectionObserver — done
-Thresholds, `rootMargin` and per-frame delivery, with observer tests in `rendrix-js`.
-
-### R3.3 Form controls — partial
-Undo/redo, full constraint validation API, select popup and keyboard navigation, file and date pickers,
-`stepUp`/`stepDown`/`valueAsDate`, native file drops and the range input (0.5.2) are in. Open: visual
-validation bubble UI, script-synthesized draggable-element DnD.
-
-### R3.4 CSS gaps — partial
-Landed: `:has()`, `@supports` (real evaluation), `@layer` (reversed for `!important`), `@container` size
-queries, nesting, `@import`, `calc()` with mixed units, `grid-template-areas`, `word-break`, line-clamp,
-`text-overflow: ellipsis`, real blur/backdrop-filter/polygon clips, per-side border colours and dashed/
-dotted borders, `:focus-visible`, font-DB cache. Container units, table spans and column sizing landed in 0.5.2. Open: WOFF2,
-vertical text layout (`writing-mode`), spatially-varying masks, full table (shrink-to-fit,
-`table-layout`) and float (text wrap, packing) fidelity.
-
-### R3.5 Shadow DOM and custom elements — done (minimal)
-Open/closed shadow roots, `customElements.define/get/whenDefined/upgrade` and connected/disconnected
-callbacks. No closed-root styling APIs or full form-associated custom elements.
-
-### R3.6 3D scenes — experimental, GPU path upgraded
-`RendrixScene.createScene(...)` plus a `webgl`/`webgl2` alias rasterize JSON-described scenes into a canvas
-texture; a GPU scene backend (`scene3d.rs`, `Item::Scene3D`) composites `<rendrix-scene>` / `<canvas data-3d>`
-hosts. The JS→GPU bridge was repaired (it silently rejected every scene before) and the GPU forward pass now
-has Depth24Plus testing, up to 4 directional + 4 point lights with range falloff, alpha blending with
-back-to-front sorting, optional backface culling, frustum culling, and UV-mapped material textures
-(`RendrixScene.setTexture`). Still missing: shadows, glTF, PBR, skeletal animation, instancing, and
-real WebGL shaders/framebuffers. This is not a full 3D engine.
-
-### R3.7 Web target (`rendrix-web`) — experimental
-The same engine compiled to wasm runs in a Worker using the browser's JS engine. Pointer/touch/keyboard/IME,
-fetch, canvas and rendering work under SwiftShader WebGPU. The renderer now has a WebGL2 fallback
-(uniform-backed instances and polygon clip, selected from device limits) covered by a native
-downlevel-limits pixel test; a browser run without WebGPU is still unrecorded. Open: browser-backed
-WebSocket/Workers/localStorage persistence, static import cycles, and a runaway-script interrupt
-(native QuickJS has a 5 s/task budget).
-
-## Phase 4 — JavaScript and TypeScript parity
-
-### R4.1 Direct JS support — done
-`--check-js` and the `allowJs: true` / `checkJs: false` contract, an actionable dev-loader error for TS/JSX
-directories, and JS/linker micro-benchmarks all landed.
-
-### R4.2 Source maps — done
-`tsc` maps stored per module in `bundle.sourceMaps` (an additive `rendrix-app/1` field); the runtime remaps
-`at name (file:line:col)` frames. Invalid maps are ignored.
-
-### R4.3 Hot reload — done
-The dev loop diffs `bundle.modules`, writes `.rendrix/hot-update.json`, and the running app hot-swaps modules
-in a fresh JS runtime on the live DOM. State preservation is script-cooperative; failed updates keep the
-last-good tree. `--no-hot` restores restart behaviour.
-
-## Phase 5 — Developer ecosystem
-
-### R5.1 Framework adapters — Solid done; React present but not green; Vue not started
-`packages/solid-adapter` runs upstream `solid-js` on the Rendrix DOM (mount/update/cleanup/events/`Show`/`For`,
-14-step headless matrix). `packages/react-adapter` is an experimental `react-reconciler` host config: 2 of its
-3 tests pass, but the real-runtime integration test fails (`cannot read property 'textContent' of null` in the
-headless expect step). A Vue adapter has not been started.
-
-### R5.2 Devtools / inspector — snapshot done, overlay open
-`rendrix-runtime --inspect out.json` dumps DOM, computed styles, layout rects, engine stats and console tail
-with zero per-frame cost. No overlay UI or devtools protocol.
-
-### R5.3 Headless rendering — done
-`rendrix render <page.html|dir> -o out.png|out.pdf|frames/` produces PNG, a one-page PDF or a PNG frame
-sequence (the handoff to the video pipeline).
-
-## Phase 6 — Application capabilities (longer term)
-
-| Task | Status |
-|---|---|
-| R6.1 Multi-process / security model | Not started; single-process with capability grants is the current scope. Execution limits are not a sandbox |
-| R6.2 3D rendering | Experimental scene API landed (R3.6); a full 3D engine is a separate effort |
-| R6.3 Media playback (`<video>`/`<audio>`) | Not started |
-| R6.4 Distribution | Signing, NSIS installer, manifest and update client are wired; no signed/macOS/Linux install runs are recorded |
-| R6.5 Mobile shells | Experimental: Android and iOS runtimes and packaging, exercised on emulator/simulator in CI only |
-
-## Task ordering (current)
-
-| Order | Task | Impact |
-|---:|---|---|
-| 1 | Re-measure cold start on a quiet machine and publish mutation numbers | Performance claims |
-| 2 | macOS/Linux validation + manual AT pass | Real-world use |
-| 3 | Browser verification of the WebGL2 fallback and web-target API gaps | Browser target viability |
-| 4 | 50k-node and second-machine benchmarks | Scaling knowledge |
-| 5 | CSS/API gap list (R3.3/R3.4) | Web compatibility |
-| 6 | Fix the experimental React adapter's integration test + overlay inspector | Ecosystem |
-
-## What Rendrix is NOT close to today
-
-- Browser: no full HTML5 tree builder, no security/multi-process model, no navigation, no full CSS.
-- IDE class app: no terminal/pty, no process model, no overlays/devtools protocol.
-- Full 3D engine or video editor: the GPU scene path has depth testing, but there is no PBR, glTF, skeletal animation or instancing; no media decoding or timeline either.
-- Complex multi-window desktop: several windows, dialogs, tray and global shortcuts exist; none are verified beyond Windows.
-
-## Dependencies and blockers
-
-- Cold-start and mutation work depend on trustworthy measurements, not on new architecture.
-- Web-target features are independent of native features but must not regress the 1 ms hover/scroll path.
-- Framework adapters beyond Solid depend on DOM fidelity (R3.3/R3.4) and stable hot reload (R4.3).
-- macOS/Linux validation and the AT pass need hardware/CI runs, not code changes alone.
-
-## Tests required per phase
-
-- Performance: re-run `bench 1000` on a quiet machine after each change; keep the equivalence tests green.
-- Platform: `tests/platform.rs`, `tests/mobile.rs`, plus recorded manual runs per OS.
-- Rendering: `tests/paint_gaps.rs` and renderer pixel tests for every compositing change.
-- Web platform: `rendrix-js` tests plus the curated WPT subset (`node scripts/wpt.mjs`).
-- Developer ecosystem: CLI tests, hot-reload session tests, Solid adapter matrix.
+The compatibility matrix and tests beside the implementation are authoritative for feature support. CI
+configuration is in [.github/workflows/ci.yml](../.github/workflows/ci.yml). This review updated documentation
+against the checked-in source and release notes; it did not execute the test suite or manually run platform,
+screen-reader or browser checks. Do not infer a fresh pass/fail result from this page.

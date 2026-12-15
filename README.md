@@ -95,13 +95,14 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   a direct-DOM JSX runtime, a Solid adapter and an experimental WebAssembly target (`rendrix-web`) that runs
   the same engine in a browser Worker with the browser's own JS engine.
 
-Not yet: full browser parity, a manually verified screen-reader pass, macOS/Linux hardware validation,
-a browser-verified WebGL2 run (the renderer has a WebGL2 path, tested so far only under native downlevel
-limits), browser-backed WebSocket/Workers/storage on the web target,
-Service Workers, XHR, IndexedDB, video/audio playback, canvas WebGPU, a *working* React adapter (the
-experimental `packages/react-adapter` currently has a failing integration test), full table/float
-fidelity, `writing-mode`, WOFF2 and complex masks. Rendrix is not a browser and makes no browser-compatibility
-claim.
+Known gaps include full browser parity, manual screen-reader and macOS/Linux GPU-visible validation,
+browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage on the web target,
+Service Workers, XHR, IndexedDB, video/audio playback, canvas WebGPU, full table/float fidelity, vertical
+text layout, WOFF2 and complex masks. `writing-mode` is parsed and used for selected CSS behavior (including
+container units and range inputs), but it does not provide vertical text layout. The experimental React
+adapter's integration test has been reported as failing; see [the roadmap](docs/ROADMAP.md) for its current
+verification status. Rendrix is not a browser and makes no browser-compatibility claim. See the
+[compatibility matrix](docs/COMPATIBILITY.md) for feature-level status and test evidence.
 
 ## Repository
 
@@ -111,7 +112,7 @@ claim.
 | `packages/cli/` | The `rendrix` command (Node): build pipeline, packaging, templates, tests |
 | `packages/types/` | TypeScript declarations and JSX types (`rendrix`, `rendrix/jsx-runtime`) |
 | `packages/solid-adapter/` | Solid reactivity adapter that renders on the Rendrix DOM |
-| `packages/react-adapter/` | Experimental `react-reconciler` adapter; its real-runtime integration test is not green |
+| `packages/react-adapter/` | Experimental `react-reconciler` adapter; integration status is tracked in the [roadmap](docs/ROADMAP.md) |
 | `examples/app-counter/` | The milestone application and its scripted end-to-end test |
 | `examples/app-3d/` | 3D scene example |
 | `website/` | Marketing site, in-page documentation tabs (synced from `docs/`) and the full documentation page (`documentation.html`, built from `packages/cli/docs/` by `node website/build-docs.mjs`) |

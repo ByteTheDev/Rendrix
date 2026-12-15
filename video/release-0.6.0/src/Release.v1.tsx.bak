@@ -1,0 +1,242 @@
+import React from "react";
+import { AbsoluteFill, Audio, Img, Sequence, staticFile, useVideoConfig } from "remotion";
+import tl from "./timeline.json";
+import { At, BLUE, Cam, EMBER, Floor, Ghost, Glint, glass, ICE, Impacts, Kicker, Lens, ramp, Slam, Space, Sub, useT } from "./fx";
+import { theme } from "./theme";
+import { MediaViz } from "./MediaViz";
+
+const center: React.CSSProperties = { position: "absolute", left: 0, right: 0, display: "flex", flexDirection: "column", alignItems: "center" };
+const left: React.CSSProperties = { justifyContent: "flex-start" };
+const mono = theme.fonts.mono;
+
+/** Frame sequence captured from the real runtime, looped. */
+const Seq: React.FC<{ dir: string; n: number; fps: number; w: number; h: number; hold?: number }> = ({ dir, n, fps, w, h, hold }) => {
+  const t = useT();
+  const i = hold !== undefined ? hold : Math.floor(t * fps) % n;
+  return <Img src={staticFile(`f/${dir}/${String(i).padStart(3, "0")}.png`)} style={{ width: w, height: h, display: "block" }} />;
+};
+
+const Chips: React.FC<{ items: string[]; at: number; color?: string; style?: React.CSSProperties }> = ({ items, at, color = ICE, style }) => {
+  const t = useT();
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 12, ...style }}>
+      {items.map((s, i) => {
+        const p = ramp(t, at + i * 0.12, at + i * 0.12 + 0.5);
+        return (
+          <div key={s} style={{ fontFamily: mono, fontSize: 21, fontWeight: 700, letterSpacing: "0.06em", color, padding: "9px 16px", borderRadius: 999, border: `1px solid ${color}66`, background: "rgba(20,40,80,0.35)", opacity: p, transform: `translateY(${(1 - p) * 20}px)`, textShadow: `0 0 14px ${color}88` }}>{s}</div>
+        );
+      })}
+    </div>
+  );
+};
+
+const Stat: React.FC<{ value: string; label: string; at: number; color?: string; size?: number }> = ({ value, label, at, color = "#fff", size = 150 }) => {
+  const t = useT();
+  const p = ramp(t, at, at + 0.7);
+  return (
+    <div style={{ opacity: p, transform: `translateY(${(1 - p) * 40}px) scale(${0.92 + p * 0.08})` }}>
+      <div style={{ fontFamily: theme.fonts.display, fontWeight: 900, fontStyle: "italic", fontSize: size, lineHeight: 1, letterSpacing: "-0.03em", color, textShadow: `0 0 50px ${color === "#fff" ? "rgba(122,200,255,0.5)" : color + "88"}` }}>{value}</div>
+      <div style={{ fontFamily: mono, fontSize: 22, letterSpacing: "0.14em", textTransform: "uppercase", color: theme.colors.dim, marginTop: 10 }}>{label}</div>
+    </div>
+  );
+};
+
+const Typed: React.FC<{ text: string; at: number; cps?: number; size?: number; prompt?: string }> = ({ text, at, cps = 22, size = 40, prompt = "$" }) => {
+  const t = useT();
+  const n = Math.max(0, Math.min(text.length, Math.floor((t - at) * cps)));
+  const done = n >= text.length;
+  const blink = Math.floor(t * 2.4) % 2 === 0 || !done;
+  return (
+    <div style={{ fontFamily: mono, fontSize: size, color: "#fff", whiteSpace: "pre", opacity: t >= at ? 1 : 0, textShadow: "0 0 20px rgba(122,200,255,0.5)" }}>
+      <span style={{ color: ICE }}>{prompt} </span>{text.slice(0, n)}<span style={{ opacity: blink ? 1 : 0, color: ICE }}>█</span>
+    </div>
+  );
+};
+
+const Mark: React.FC<{ width: number }> = ({ width }) => (
+  <svg viewBox="480 296 545 424" width={width} height={(width * 424) / 545} style={{ display: "block", overflow: "visible", filter: "drop-shadow(0 0 40px rgba(122,200,255,0.7))" }}>
+    <path d="M603 304H885C965 304 1020 358 1020 430C1020 500 962 552 877 562L1013 713H870L679 487H836C882 487 908 464 908 436C908 406 884 385 852 385H689L606 687H487Z" fill="#fff" />
+  </svg>
+);
+
+const Frame: React.FC<{ w: number; h: number; at: number; children: React.ReactNode; title?: string }> = ({ w, h, at, children, title }) => (
+  <div style={{ ...glass, width: w, height: h + 44, borderRadius: 20, position: "relative" }}>
+    <div style={{ height: 44, display: "flex", alignItems: "center", gap: 9, padding: "0 18px", borderBottom: "1px solid rgba(170,210,255,0.16)", background: "rgba(255,255,255,0.03)" }}>
+      {["#ff5f57", "#febc2e", "#28c840"].map((c) => <div key={c} style={{ width: 13, height: 13, borderRadius: "50%", background: c, opacity: 0.85 }} />)}
+      <div style={{ marginLeft: 14, fontFamily: mono, fontSize: 15, color: theme.colors.faint, letterSpacing: "0.08em" }}>{title}</div>
+    </div>
+    <div style={{ width: w, height: h, overflow: "hidden" }}>{children}</div>
+    <Glint at={at} />
+  </div>
+);
+
+/* ───────────────────────── scenes ───────────────────────── */
+
+const ColdOpen: React.FC = () => {
+  const t = useT();
+  const lines: [string, number, number, string?][] = [["REAL VIDEO.", 0.5, 1.9], ["REAL 3D.", 2, 3.4], ["REAL LAYOUT.", 3.5, 5.1, ICE]];
+  return (
+    <AbsoluteFill>
+      {lines.map(([s, a, b, c]) => t >= a - 0.05 && t < b && (
+        <div key={s} style={{ ...center, top: 460, transform: `scale(${1 + (t - a) * 0.09})`, opacity: ramp(t, b - 0.12, b, 1, 0) }}><Slam text={s} at={a} size={150} italic color={c ?? "#fff"} /></div>
+      ))}
+    </AbsoluteFill>
+  );
+};
+
+const Title: React.FC<{ dur: number }> = ({ dur }) => (
+  <Cam dur={dur} yaw={[-12, 9]} pitch={[5, -2]} push={[-80, 90]}>
+    <Floor y={700} />
+    <div style={{ ...center, top: 250, gap: 8 }}>
+      <div style={{ filter: "none" }}><Mark width={190} /></div>
+      <Slam text="RENDRIX" at={0.15} size={250} italic style={{ marginTop: 18 }} />
+      <Slam text="0.6.0" at={0.9} size={130} color={ICE} />
+      <Sub text="72 commits. 180 files. Our biggest release." at={1.9} style={{ marginTop: 26, fontFamily: mono, fontSize: 30, letterSpacing: "0.06em" }} />
+    </div>
+  </Cam>
+);
+
+const Media: React.FC<{ dur: number }> = ({ dur }) => (
+  <Cam dur={dur} yaw={[9, -8]}>
+    <Ghost text="H.264 · MP4 · H.264 · MP4" y={130} />
+    <Floor y={820} color={BLUE} />
+    <div style={{ position: "absolute", left: 120, top: 250, width: 800 }}>
+      <Kicker text="Media" at={0.2} />
+      <Slam text="REAL" at={0.35} size={170} italic style={{ ...left, marginTop: 20 }} />
+      <Slam text="VIDEO." at={0.6} size={170} italic style={left} color={ICE} />
+      <Sub text="H.264 in MP4 decodes and paints, as a GPU texture." at={1.3} style={{ marginTop: 20, fontSize: 30 }} />
+      <Chips items={["B-FRAMES", "ROTATION", "NON-SQUARE PIXELS"]} at={1.9} style={{ marginTop: 22 }} />
+      <Chips items={["MP3", "AAC", "FLAC", "VORBIS"]} at={2.6} color="#9bf0b2" style={{ marginTop: 12 }} />
+    </div>
+    <At x={1000} y={270} ry={-17} at={0.3} from={[700, 400, -800]}>
+      <Frame w={780} h={480} at={1.6} title="B-frames · decode vs presentation"><MediaViz /></Frame>
+    </At>
+  </Cam>
+);
+
+const ThreeD: React.FC<{ dur: number }> = ({ dur }) => (
+  <Cam dur={dur} yaw={[-9, 8]}>
+    <Ghost text="SHADOWS · PBR · GLTF" y={140} dir={-1} />
+    <Floor y={830} color="#7a4bff" />
+    <At x={110} y={235} ry={15} at={0.3} from={[-700, 400, -800]}>
+      <Frame w={960} h={600} at={1.6} title="glTF 2.0 · shadows · PBR · rendrix-runtime"><Seq dir="3d" n={D3_N} fps={20} w={960} h={600} /></Frame>
+    </At>
+    <div style={{ position: "absolute", left: 1100, top: 240, width: 760 }}>
+      <Kicker text="3D" at={0.2} />
+      <Slam text="REAL" at={0.35} size={170} italic style={{ ...left, marginTop: 20 }} />
+      <Slam text="SHADOWS." at={0.6} size={128} italic style={left} color={ICE} />
+      <Sub text="Shadow maps. GGX PBR. glTF 2.0 import." at={1.3} style={{ marginTop: 20, fontSize: 30 }} />
+      <Chips items={["SHADOW MAPS", "GGX PBR", "GLTF 2.0"]} at={1.9} style={{ marginTop: 22 }} color="#c9b2ff" />
+    </div>
+  </Cam>
+);
+
+const Css: React.FC<{ dur: number }> = ({ dur }) => (
+  <Cam dur={dur} yaw={[8, -9]}>
+    <Ghost text="TABLES · TABLES · TABLES" y={120} />
+    <Floor y={830} color={BLUE} />
+    <div style={{ position: "absolute", left: 120, top: 250, width: 760 }}>
+      <Kicker text="Layout" at={0.2} />
+      <Slam text="REAL" at={0.35} size={170} italic style={{ ...left, marginTop: 20 }} />
+      <Slam text="TABLES." at={0.6} size={160} italic style={left} color={ICE} />
+      <Sub text="Tables that size like a browser." at={1.3} style={{ marginTop: 20, fontSize: 30 }} />
+      <Chips items={["TABLES", "TABLE-LAYOUT: FIXED", "MIN-WIDTH COLUMNS"]} at={1.9} style={{ marginTop: 22 }} />
+    </div>
+    <At x={960} y={250} ry={-14} at={0.3} from={[700, 400, -800]}>
+      <Frame w={880} h={550} at={1.6} title="css · rendered by rendrix"><Img src={staticFile("f/css.png")} style={{ width: 880, height: 550 }} /></Frame>
+    </At>
+  </Cam>
+);
+
+const Tooling: React.FC<{ dur: number }> = ({ dur }) => (
+  <Cam dur={dur} yaw={[-8, 9]}>
+    <Ghost text="--DEVTOOLS · REACT · SOLID · VUE" y={130} dir={-1} size={290} />
+    <Floor y={830} color="#2a6cff" />
+    <At x={110} y={245} ry={14} at={0.3} from={[-700, 400, -800]}>
+      <Frame w={880} h={550} at={1.7} title="rendrix run --devtools"><Img src={staticFile("f/devtools.png")} style={{ width: 880, height: 550 }} /></Frame>
+    </At>
+    <div style={{ position: "absolute", left: 1060, top: 250, width: 780 }}>
+      <Kicker text="Ecosystem" at={0.2} />
+      <Slam text="DEVTOOLS." at={0.35} size={150} italic style={{ ...left, marginTop: 20 }} />
+      <Slam text="BUILT IN." at={0.6} size={150} italic style={left} color={ICE} />
+      <Sub text="An inspector drawn by the engine itself. Plus runnable React and Solid apps, and an experimental Vue 3 adapter." at={1.3} style={{ marginTop: 20, fontSize: 28 }} />
+      <Chips items={["REACT", "SOLID", "VUE 3 · EXPERIMENTAL", "@JSXIMPORTSOURCE"]} at={2.1} style={{ marginTop: 22 }} />
+    </div>
+  </Cam>
+);
+
+const Ship: React.FC<{ dur: number }> = ({ dur }) => (
+  <Cam dur={dur} yaw={[7, -8]}>
+    <Ghost text="ONE COMMAND · ONE COMMAND" y={110} />
+    <Floor y={830} color={EMBER} opacity={0.35} />
+    <div style={{ position: "absolute", left: 120, top: 220, width: 1680 }}>
+      <Kicker text="Release engineering + performance" at={0.2} />
+      <Slam text="ONE COMMAND." at={0.35} size={150} italic style={{ ...left, marginTop: 20 }} />
+      <div style={{ marginTop: 26 }}><Typed text="npm run release -- minor" at={1.3} size={44} /></div>
+      <Sub text="Rewrites sixteen version tokens. Fails rather than ship one stale." at={2.3} style={{ marginTop: 14, fontSize: 28 }} />
+      <div style={{ display: "flex", gap: 90, marginTop: 56 }}>
+        <Stat value="99.5ms" label="cold start to first frame" at={2.9} />
+        <Stat value="4.01ms" label="mutation, was 4.44" at={3.2} color={ICE} />
+        <Stat value="74,298" label="frames, 30-minute soak" at={3.5} />
+        <Stat value="17/18" label="WPT, 94.4%" at={3.8} color="#9bf0b2" />
+      </div>
+    </div>
+  </Cam>
+);
+
+const Montage: React.FC = () => {
+  const t = useT();
+  const words = ["VIDEO", "3D", "SHADOWS", "PBR", "GLTF", "X"];
+  const i = Math.max(0, Math.min(7, Math.floor(t / 0.5)));
+  const d = t - i * 0.5;
+  return (
+    <AbsoluteFill style={{ background: i % 2 ? "#eaf5ff" : "transparent", alignItems: "center", justifyContent: "center" }}>
+      <div style={{ fontFamily: theme.fonts.display, fontWeight: 900, fontStyle: "italic", fontSize: 300, color: i % 2 ? "#02040a" : "#fff", transform: `scale(${1 + Math.exp(-d * 18) * 0.5 + d * 0.14})` }}>{words[i]}</div>
+    </AbsoluteFill>
+  );
+};
+
+const Statement: React.FC<{ dur: number }> = ({ dur }) => (
+  <Cam dur={dur + 1} yaw={[-6, 6]}>
+    <Floor y={780} color={EMBER} />
+    <div style={{ ...center, top: 300 }}>
+      <Slam text="NOTHING" at={0.2} size={190} italic color="#ffc299" />
+      <Slam text="ASPIRATIONAL." at={0.7} size={190} italic color="#ffc299" />
+      <Sub text="Every item is on main. Every limit is written down." at={1.9} style={{ marginTop: 40, fontSize: 36 }} />
+    </div>
+  </Cam>
+);
+
+const Outro: React.FC<{ dur: number }> = ({ dur }) => (
+  <Cam dur={dur + 1} yaw={[5, -5]}>
+    <Floor y={780} color={EMBER} />
+    <div style={{ ...center, top: 200, gap: 10 }}>
+      <Mark width={140} />
+      <Slam text="RENDRIX 0.6.0" at={0.2} size={150} italic style={{ marginTop: 16 }} color="#ffc299" />
+      <div style={{ marginTop: 40 }}><Typed text="rendrix init my-app && cd my-app && rendrix dev" at={1.4} size={36} cps={26} /></div>
+      <Sub text="github.com/ByteTheDev/Rendrix" at={3.4} style={{ marginTop: 34, fontFamily: mono, fontSize: 34, color: ICE }} />
+    </div>
+  </Cam>
+);
+
+const scenes: React.FC<{ dur: number }>[] = [ColdOpen, Title, Media, ThreeD, Css, Tooling, Ship, Montage, Statement, Outro];
+export const VIDEO_N = 40;
+export const D3_N = 60;
+
+export const Release: React.FC = () => {
+  const { fps } = useVideoConfig();
+  return (
+    <AbsoluteFill style={{ background: "#000" }}>
+      <Space />
+      {scenes.map((S, i) => {
+        const start = tl.starts[i]!;
+        const end = tl.starts[i + 1] ?? tl.total;
+        const from = Math.round(start * fps);
+        return <Sequence key={i} from={from} durationInFrames={Math.round(end * fps) - from}><S dur={end - start} /></Sequence>;
+      })}
+      <Impacts />
+      <Lens />
+      <Audio src={staticFile("audio/score.wav")} />
+    </AbsoluteFill>
+  );
+};
