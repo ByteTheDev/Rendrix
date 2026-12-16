@@ -34,9 +34,9 @@ async function buildFixture() {
 // fallback/resolve, conditional unmount + cleanup, list update, root unmount.
 const STEPS = [
   { type: 'expect', js: "document.getElementById('b').textContent + '|' + document.getElementById('sf').textContent", equals: 'n=0/0|loading' },
-  // Passive effects flush via the scheduler and the lazy retry honors React's
-  // fallback-throttle window, so this wait is longer than the one before the
-  // effect-only assertion below.
+  // The fixture's lazy leaf stays suspended until the script resolves it; the wait then
+  // lets passive effects flush (scheduler) and the retry clear React's fallback throttle.
+  { type: 'eval', js: 'resolveLazy()' },
   { type: 'wait', ms: 500 },
   { type: 'expect', js: "document.getElementById('lazy').textContent + '|' + log.join('|')", equals: 'lazy-hi|layout:0|mounted|effect:0' },
   { type: 'expect', js: "document.getElementById('child').className + '|' + document.getElementById('child').style.color + '|' + document.querySelectorAll('#list .it').length", equals: 'even|blue|2' },
@@ -90,5 +90,27 @@ test('React component mounts, updates, events, cleanup and unmounts in the real 
     const r = spawnSync(findRuntime(), ['run', bundlePath, '--headless', '--script', stepsPath, '--size', '300x200'], { encoding: 'utf8' });
     assert.equal(r.status, 0, (r.stderr || '') + (r.stdout || ''));
     assert.match(r.stdout, /\[expect\] ok/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// The example under examples/ is the end-to-end proof a person can run: this builds it with
+// the type-check on and replays its own scripted walk-through (list, detail, form, filter) in the
+// real runtime, so a change that breaks either half of the story fails here.
+test('the react-contacts example builds with the type-check and replays its walk-through', { skip: SKIP }, async () => {
+  await ensureVendor();
+  const example = path.resolve(adapterRoot, '..', '..', 'examples', 'react-contacts');
+  const { bundle } = await buildApp(example, { typecheck: true });
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-react-contacts-'));
+  try {
+    const bundlePath = path.join(dir, 'app.rdxapp');
+    await writeBundle(bundle, bundlePath);
+    const r = spawnSync(findRuntime(), [
+      'run', bundlePath, '--headless',
+      '--script', path.join(example, 'e2e.json'),
+      '--screenshot', path.join(dir, 'final.png'),
+      '--size', '960x640',
+    ], { encoding: 'utf8' });
+    assert.equal(r.status, 0, (r.stderr || '') + (r.stdout || ''));
+    assert.match((r.stdout || '') + (r.stderr || ''), /ran \d+ scripted steps/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

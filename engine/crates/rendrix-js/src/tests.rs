@@ -9,9 +9,8 @@ fn rt_with(html: &str, assets: MapAssets) -> JsRuntime {
     let mut engine = Engine::with_document(doc, Box::new(assets));
     engine.set_viewport(400.0, 300.0, 1.0);
     let engine = Rc::new(RefCell::new(engine));
-    let rt = JsRuntime::new(engine, "rendrix-test", Permissions::allow_all()).expect("runtime");
+    let rt = JsRuntime::in_memory(engine, "rendrix-test", Permissions::allow_all()).expect("runtime");
     rt.host.borrow_mut().echo_console = false;
-    rt.host.borrow_mut().disable_storage_persistence();
     rt
 }
 
@@ -235,6 +234,32 @@ fn checkbox_radio_label_and_form_activation() {
     assert_eq!(s(&mut r, "log.join(',')"), "input:c,change:c:true,input:r2,change:r2:true,submit");
     assert_eq!(s(&mut r, "state"), "[true,false,true]", "radio group is exclusive");
     assert_eq!(s(&mut r, "cancelled"), "true", "preventDefault restores the toggle");
+}
+
+#[test]
+fn a_listener_that_owns_current_target_does_not_break_the_dispatch() {
+    // A framework listener may replace `currentTarget` with a getter-only accessor on the
+    // in-flight event (Solid's delegated click/input handlers do). The dispatcher used to
+    // assign to it afterwards, and that throw aborted bubbling and the default action a
+    // native activation performs next — so a submit button never submitted its form.
+    let mut r = rt("<form id=f><button id=s type=submit>go</button></form>");
+    run(
+        &mut r,
+        "const $ = id => document.getElementById(id); globalThis.log = [];
+         $('s').addEventListener('click', e => { Object.defineProperty(e, 'currentTarget', { configurable: true, get: () => document }); log.push('owns'); });
+         $('s').addEventListener('click', () => log.push('second'));
+         document.addEventListener('click', () => log.push('doc'));
+         $('f').addEventListener('submit', e => { e.preventDefault(); log.push('submit'); });
+         globalThis.escaped = ''; globalThis.clicked = false;
+         try { $('s').click(); globalThis.clicked = true; } catch (e) { globalThis.escaped = String(e && e.message); }",
+    );
+    assert_eq!(
+        s(&mut r, "log.join(',')"),
+        "owns,second,doc,submit",
+        "later listeners, bubbling and the default submit still run"
+    );
+    assert_eq!(s(&mut r, "escaped"), "", "no error escapes the click dispatch");
+    assert_eq!(s(&mut r, "clicked"), "true");
 }
 
 #[test]
@@ -522,6 +547,38 @@ fn resize_observer_and_media_queries_follow_the_viewport() {
     assert_eq!(s(&mut r, "[innerWidth, innerHeight, devicePixelRatio]"), "[250,300,1]");
 }
 
+#[test]
+fn reduced_motion_and_contrast_follow_the_platform() {
+    let mut r = rt("<style>body{margin:0} #a { width: 50px; height: 10px } @media (prefers-reduced-motion: reduce) { #a { width: 10px; height: 10px } }</style><div id=a></div>");
+    run(
+        &mut r,
+        "globalThis.mq = []; globalThis.m = matchMedia('(prefers-reduced-motion: reduce)');
+         mq.push(m.matches); m.addEventListener('change', e => mq.push([e.matches, e.media]));
+         globalThis.more = matchMedia('(prefers-contrast: more)'); globalThis.less = matchMedia('(prefers-contrast: less)');
+         globalThis.none = matchMedia('(prefers-contrast: no-preference)'); globalThis.width = () => getComputedStyle(document.getElementById('a')).width;",
+    );
+    assert_eq!(s(&mut r, "[mq, width()]"), r#"[[false],"50px"]"#);
+    assert_eq!(s(&mut r, "[more.matches, less.matches, none.matches]"), "[false,false,true]");
+
+    // The platform reports "reduce motion" + "more contrast": matchMedia answers and fires a single
+    // change event, and stylesheets re-filter so the reduced-motion block now wins.
+    r.host.borrow_mut().set_media_prefs(true, true, false);
+    r.media_prefs_changed();
+    assert_eq!(s(&mut r, "mq"), r#"[false,[true,"(prefers-reduced-motion: reduce)"]]"#);
+    assert_eq!(s(&mut r, "[more.matches, less.matches, none.matches]"), "[true,false,false]");
+    assert_eq!(s(&mut r, "width()"), "10px");
+
+    // And back: no change event when nothing moved, one when it does.
+    r.host.borrow_mut().set_media_prefs(true, true, false);
+    r.media_prefs_changed();
+    assert_eq!(s(&mut r, "mq.length"), "2");
+    r.host.borrow_mut().set_media_prefs(false, false, true);
+    r.media_prefs_changed();
+    assert_eq!(s(&mut r, "mq"), r#"[false,[true,"(prefers-reduced-motion: reduce)"],[false,"(prefers-reduced-motion: reduce)"]]"#);
+    assert_eq!(s(&mut r, "[more.matches, less.matches, none.matches]"), "[false,true,false]");
+    assert_eq!(s(&mut r, "width()"), "50px");
+}
+
 fn a_resize(r: &mut JsRuntime) {
     run(r, "document.getElementById('a').style.width = '80px';");
     r.run_animation_frame(32.0);
@@ -696,7 +753,7 @@ fn unsupported_apis_are_honestly_absent_or_throw() {
     let mut r = rt("<canvas id=c width=10 height=10></canvas>");
     assert_eq!(
         s(&mut r, "[typeof WebSocket, typeof XMLHttpRequest, typeof IntersectionObserver]"),
-        r#"["function","undefined","function"]"#
+        r#"["function","function","function"]"#
     );
     assert_eq!(
         s(&mut r, "[typeof WebGLRenderingContext, typeof WebGL2RenderingContext, typeof RendrixScene, typeof Rendrix3D]"),
@@ -710,6 +767,90 @@ fn unsupported_apis_are_honestly_absent_or_throw() {
     assert_eq!(s(&mut r, "e"), "attached");
     run(&mut r, "globalThis.e2 = (() => { try { document.body.attachShadow({ mode: 'open' }); return 'second-ok'; } catch (e) { return e.name; } })();");
     assert_eq!(s(&mut r, "e2"), "NotSupportedError");
+}
+
+#[test]
+fn xmlhttprequest_runs_the_2_0_sequence_over_a_data_url() {
+    let mut r = rt("");
+    run(
+        &mut r,
+        "globalThis.log = [];
+         const x = new XMLHttpRequest();
+         globalThis.initial = [x.readyState, x.status, x.responseText, x.response, x.getAllResponseHeaders(), x.getResponseHeader('x')];
+         x.onreadystatechange = () => log.push('rs' + x.readyState);
+         for (const t of ['loadstart', 'progress', 'load', 'loadend']) x.addEventListener(t, () => log.push(t));
+         x.open('GET', 'data:application/json;charset=utf-8,{\"a\":1}');
+         globalThis.opened = [x.readyState, log.join('|')];
+         x.send();
+         globalThis.sent = x.readyState;
+         x.onload = () => {
+           globalThis.done = [x.readyState, x.status, x.statusText, x.responseText, x.responseURL.indexOf('data:')];
+         };",
+    );
+    pump(&mut r, 50);
+    assert_eq!(s(&mut r, "initial"), "[0,0,\"\",\"\",\"\",null]");
+    assert_eq!(s(&mut r, "opened"), r#"[1,"rs1"]"#);
+    assert_eq!(s(&mut r, "sent"), "1");
+    assert_eq!(s(&mut r, "done"), r#"[4,200,"OK","{\"a\":1}",0]"#);
+    let log = s(&mut r, "log.join('|')");
+    let order: Vec<usize> = ["loadstart", "rs2", "rs3", "progress", "rs4", "load", "loadend"]
+        .iter()
+        .map(|t| log.split('|').position(|l| l == *t).unwrap_or_else(|| panic!("'{t}' missing from {log}")))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "event order wrong: {log}");
+    // GET with no body: no upload events, and a second send() is refused.
+    assert_eq!(s(&mut r, "(() => { try { x.send(); return 'no'; } catch (e) { return e.name; } })()"), "InvalidStateError");
+}
+
+#[test]
+fn xmlhttprequest_response_types_and_abort() {
+    let mut r = rt("");
+    run(
+        &mut r,
+        "globalThis.out = {};
+         const j = new XMLHttpRequest(); j.open('GET', 'data:application/json,{\"n\":7}'); j.responseType = 'json'; j.send();
+         const b = new XMLHttpRequest(); b.open('GET', 'data:text/plain,hi'); b.responseType = 'arraybuffer'; b.send();
+         const t = new XMLHttpRequest(); t.open('GET', 'data:text/plain,hi'); t.responseType = 'text'; t.send();
+         t.onload = () => { try { t.responseText.length; out.textOk = true; } catch (e) { out.textOk = e.name; } };
+         const e = new XMLHttpRequest();
+         e.open('GET', 'http://127.0.0.1:1/nope');
+         e.responseType = 'blob';
+         e.onerror = () => { out.error = [e.readyState, e.status, e.response]; };
+         e.send();
+         const a = new XMLHttpRequest();
+         a.open('GET', 'data:text/plain,gone');
+         a.onabort = () => { out.aborted = [a.readyState, a.status]; };
+         globalThis.abortEnd = 0;
+         a.onloadend = () => { abortEnd++; };
+         a.send(); a.abort();",
+    );
+    // The refused connection completes asynchronously; give the host thread room.
+    for _ in 0..150 {
+        pump(&mut r, 20);
+        if s(&mut r, "out.error !== undefined") == "true" { break; }
+    }
+    assert_eq!(s(&mut r, "j.response && j.response.n"), "7");
+    assert_eq!(s(&mut r, "new TextDecoder().decode(b.response)"), "hi");
+    assert_eq!(s(&mut r, "out.textOk"), "true");
+    // A refused/failed request reports status 0 and a null response, never a fake body.
+    assert_eq!(s(&mut r, "out.error"), "[4,0,null]", "{:?}", logs(&mut r));
+    // abort(): DONE + event, then UNSENT, with no response.
+    assert_eq!(s(&mut r, "out.aborted"), "[4,0]");
+    assert_eq!(s(&mut r, "abortEnd"), "1");
+    assert_eq!(s(&mut r, "(() => { try { const x = new XMLHttpRequest(); x.open('GET', 'data:text/plain,x', false); return 'no'; } catch (e) { return e.name; } })()"), "NotSupportedError");
+}
+
+#[test]
+fn storage_quota_and_usage_are_reported() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "rendrix.store.quota"), "5242880");
+    run(&mut r, "localStorage.setItem('a', '12345');");
+    assert_eq!(s(&mut r, "rendrix.store.usage()"), r#"{"bytes":6,"quota":5242880}"#);
+    assert_eq!(
+        s(&mut r, "(() => { try { localStorage.setItem('big', 'x'.repeat(5242880)); return 'no'; } catch (e) { return e.name + ':' + (e instanceof DOMException); } })()"),
+        "QuotaExceededError:true"
+    );
+    assert_eq!(s(&mut r, "localStorage.getItem('big')"), "null");
 }
 
 #[test]
@@ -731,6 +872,55 @@ fn form_validation_reflects_constraints_and_invalid_events() {
     assert_eq!(s(&mut r, "document.getElementById('req').checkValidity()"), "false");
     run(&mut r, "document.getElementById('req').setCustomValidity('');");
     assert_eq!(s(&mut r, "document.getElementById('req').checkValidity()"), "true");
+}
+
+#[test]
+fn failed_validation_shows_a_message_bubble_that_input_dismisses() {
+    let mut r = rt("<form id=f><input id=req required value=''><input id=em type=email value='nope'><input id=num type=number min=5 value='3'></form>");
+    // The message names the constraint that failed, in browser wording.
+    assert_eq!(s(&mut r, "document.getElementById('req').validationMessage"), "Please fill out this field.");
+    assert_eq!(s(&mut r, "document.getElementById('em').validationMessage"), "Please enter an email address.");
+    assert_eq!(s(&mut r, "document.getElementById('num').validationMessage"), "Value must be greater than or equal to 5.");
+    assert_eq!(
+        s(&mut r, "(() => { const i = document.getElementById('req'); i.setCustomValidity('Name is taken'); return i.validationMessage; })()"),
+        "Name is taken"
+    );
+    run(&mut r, "document.getElementById('req').setCustomValidity('');");
+    assert_eq!(s(&mut r, "document.getElementById('em').validationMessage.length > 0 && document.getElementById('req').validationMessage !== document.getElementById('em').validationMessage"), "true");
+
+    // Reporting an invalid form focuses the offending control and shows one bubble.
+    run(&mut r, "document.getElementById('f').reportValidity();");
+    // The bubble is positioned from the painted control box, so a frame has to run first.
+    r.engine.borrow_mut().update(0.016);
+    {
+        let e = r.engine.borrow();
+        let (node, message) = e.validation_bubble().expect("a bubble is shown");
+        assert_eq!(Some(node), e.doc.get_element_by_id("req"), "anchored to the first invalid control");
+        assert_eq!(message, "Please fill out this field.");
+        let rect = e.validation_bubble_rect().expect("the bubble has a place on screen");
+        assert!(rect[2] > 0.0 && rect[3] > 0.0, "{rect:?}");
+    }
+    // The message is in the accessibility tree too, as an `alert` under the control, so a screen
+    // reader gets it while the bubble is up.
+    {
+        let tree = crate::host::a11y::build_tree(&r.host.borrow());
+        let roles: Vec<(String, Option<String>)> = tree
+            .nodes
+            .iter()
+            .map(|(_, n)| (format!("{:?}", n.role()), n.label().map(|l| l.to_string())))
+            .collect();
+        assert!(
+            roles.iter().any(|(role, label)| role == "Alert" && label.as_deref() == Some("Please fill out this field.")),
+            "the bubble message is exposed: {roles:?}"
+        );
+    }
+    // Typing in the control dismisses it, as does leaving it.
+    run(&mut r, "document.getElementById('req').dispatchEvent(new Event('input'));");
+    assert!(r.engine.borrow().validation_bubble().is_none(), "input dismisses the bubble");
+    run(&mut r, "document.getElementById('f').reportValidity();");
+    assert!(r.engine.borrow().validation_bubble().is_some(), "a second report shows it again");
+    run(&mut r, "document.getElementById('req').dispatchEvent(new Event('blur'));");
+    assert!(r.engine.borrow().validation_bubble().is_none(), "blur dismisses the bubble");
 }
 
 #[test]
@@ -1283,7 +1473,9 @@ fn date_input_show_picker_opens_a_calendar() {
          globalThis.popup = document.body.lastElementChild;
          globalThis.title = popup.children[0].textContent;",
     );
-    assert_eq!(s(&mut r, "title"), "2024-05");
+    // The month heading is a live region now, and it says the month in words rather than ISO digits
+    // so a screen reader announces "May 2024".
+    assert_eq!(s(&mut r, "title"), "May 2024");
 }
 
 #[test]
@@ -1584,8 +1776,19 @@ fn canvas_draws_do_not_restlye_or_relayout_siblings() {
 // 3D scenes (v1 subset): primary RendrixScene API, webgl2-context alias, CPU rasterizer
 // ------------------------------------------------------------------------------------
 
+/// The gfx scene store is process-global and keyed by DOM node id, and every runtime in this
+/// file builds a fresh document that hands out the same ids from 1. Two scene tests running in
+/// parallel therefore share keys: one test's scene is the other's "should be empty" store. The
+/// real fix is a store per document; until then, tests that touch it hold this guard so the
+/// assertion under test is about the bridge, not about which test won a race.
+fn scene_store_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn scene3d_api_presence_and_aliases() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=20 height=10></canvas><rendrix-scene id=s></rendrix-scene>");
     run(
         &mut r,
@@ -1624,6 +1827,7 @@ fn scene3d_api_presence_and_aliases() {
 
 #[test]
 fn scene3d_validation_errors_and_unsupported_gl_calls() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=20 height=10></canvas>");
     run(
         &mut r,
@@ -1663,6 +1867,7 @@ fn scene3d_validation_errors_and_unsupported_gl_calls() {
 
 #[test]
 fn scene3d_renders_into_the_canvas_bitmap_only_when_dirty() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=200 height=150></canvas>");
     run(
         &mut r,
@@ -1701,6 +1906,7 @@ fn scene3d_renders_into_the_canvas_bitmap_only_when_dirty() {
 
 #[test]
 fn scene3d_element_removal_drops_the_scene() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=40 height=30></canvas>");
     run(
         &mut r,
@@ -1733,6 +1939,7 @@ fn scene3d_element_removal_drops_the_scene() {
 
 #[test]
 fn scene3d_js_scenes_reach_the_gpu_store() {
+    let _scene_store = scene_store_guard();
     // The JS scene API bridges every upsert into the gfx scene store, which drives the
     // GPU viewport for <rendrix-scene> / <canvas data-3d>. A schema mismatch used to be
     // silently discarded by upsert(), leaving the GPU path empty. This test pins the
@@ -1776,6 +1983,7 @@ fn scene3d_js_scenes_reach_the_gpu_store() {
 
 #[test]
 fn scene3d_set_texture_reaches_the_gpu_texture_store() {
+    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c data-3d width=20 height=10></canvas>");
     // A 2x2 RGBA checker passed as a Uint8Array through the public JS API. The prelude
     // base64-encodes it and the native op stages it for the GPU renderer.
@@ -1926,4 +2134,638 @@ fn tray_menus_nest_and_checkable_items_toggle() {
     run(&mut r, "t.update({ tooltip: 'again' });");
     assert_eq!(r.host.borrow().headless_desktop.tray.clone().unwrap().menu[0].submenu[0].checked, Some(true), "update keeps the chosen state");
     assert_eq!(s(&mut r, "String(options.menu[0].submenu[0].checked)"), "undefined", "the caller's object is left alone");
+}
+
+// ----- media elements -----------------------------------------------------------------------
+
+fn tone_assets() -> MapAssets {
+    let mut assets = MapAssets::default();
+    assets.0.insert("tone.wav".to_string(), rendrix_media::wav::sine_wav(8000, 1, 1.0, 440.0));
+    assets
+}
+
+fn num_of(rt: &mut JsRuntime, expr: &str) -> f64 {
+    s(rt, expr).parse::<f64>().unwrap_or_else(|_| panic!("'{expr}' is not a number: {}", s(rt, expr)))
+}
+
+const MEDIA_LISTENERS: &str = "globalThis.log = []; for (const t of ['loadstart','loadedmetadata','canplay','canplaythrough','play','pause','timeupdate','seeking','seeked','ended','error']) a.addEventListener(t, () => log.push(t));";
+
+#[test]
+fn audio_element_loads_plays_seeks_and_fires_events() {
+    let mut r = rt_with("<audio id=\"a\" src=\"tone.wav\"></audio>", tone_assets());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.a = document.getElementById('a');");
+    run(&mut r, MEDIA_LISTENERS);
+    // A bundled asset: decoding is synchronous, so the metadata is there before the next frame.
+    run(&mut r, "a.load();");
+    assert_eq!(s(&mut r, "a.readyState"), "1", "HAVE_METADATA after load");
+    assert!((num_of(&mut r, "a.duration") - 1.0).abs() < 1e-9);
+    r.tick();
+    assert_eq!(s(&mut r, "log.join(',')"), "loadstart,loadedmetadata,canplay,canplaythrough");
+
+    run(&mut r, "globalThis.played = a.play();");
+    r.tick();
+    assert_eq!(s(&mut r, "a.paused"), "false");
+    assert!(s(&mut r, "log.join(',')").ends_with("play"));
+
+    // The clock is the output device's, not a timer: nothing moves until frames are consumed.
+    assert!(num_of(&mut r, "a.currentTime") < 1e-9);
+    r.host.borrow_mut().media_advance(250.0);
+    r.tick();
+    assert!((num_of(&mut r, "a.currentTime") - 0.25).abs() < 1e-9, "currentTime {}", s(&mut r, "a.currentTime"));
+
+    // ... and it stays monotonic while frames keep being consumed.
+    run(&mut r, "globalThis.samples = [a.currentTime];");
+    for _ in 0..5 {
+        r.host.borrow_mut().media_advance(40.0);
+        r.tick();
+        run(&mut r, "samples.push(a.currentTime);");
+    }
+    let samples: Vec<f64> = serde_json::from_str(&s(&mut r, "JSON.stringify(samples)")).expect("samples");
+    assert!(samples.windows(2).all(|w| w[1] >= w[0]), "currentTime went backwards: {samples:?}");
+
+    // A seek lands exactly on the target and announces itself.
+    run(&mut r, "a.currentTime = 0.8;");
+    assert!((num_of(&mut r, "a.currentTime") - 0.8).abs() < 1e-9);
+    r.tick();
+    assert!(s(&mut r, "log.join(',')").ends_with("seeking,seeked,timeupdate"), "log {}", s(&mut r, "log.join(',')"));
+
+    // Playing past the end reports ended once and leaves `paused` false, as the web platform
+    // does: only `ended` turns true, and `pause()` is what makes a finished element paused.
+    for _ in 0..10 {
+        r.host.borrow_mut().media_advance(50.0);
+        r.tick();
+    }
+    assert_eq!(s(&mut r, "a.paused"), "false", "a finished element is still not paused");
+    assert_eq!(s(&mut r, "a.ended"), "true");
+    assert_eq!(s(&mut r, "log.filter(t => t === 'ended').length"), "1");
+    run(&mut r, "a.pause();");
+    assert_eq!(s(&mut r, "a.paused"), "true", "pause() pauses a finished element");
+    assert_eq!(s(&mut r, "a.ended"), "true", "pause() does not clear ended");
+}
+
+#[test]
+fn timeupdate_fires_while_playing_and_pause_freezes_the_clock() {
+    let mut r = rt_with("<audio id=\"a\" src=\"tone.wav\"></audio>", tone_assets());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.a = document.getElementById('a');");
+    run(&mut r, MEDIA_LISTENERS);
+    run(&mut r, "a.load(); a.play();");
+    r.tick();
+    // The device consumes in small chunks, as a real one does.
+    for _ in 0..10 {
+        r.host.borrow_mut().media_advance(60.0);
+        r.tick();
+    }
+    assert!(s(&mut r, "log.filter(t => t === 'timeupdate').length").parse::<usize>().unwrap() >= 2, "log {}", s(&mut r, "log.join(',')"));
+
+    run(&mut r, "a.pause();");
+    r.tick();
+    let paused_at = num_of(&mut r, "a.currentTime");
+    r.host.borrow_mut().media_advance(500.0);
+    r.tick();
+    assert!(s(&mut r, "log.join(',')").contains("pause"));
+    assert!((num_of(&mut r, "a.currentTime") - paused_at).abs() < 1e-9, "a paused element's clock moved");
+
+    // Resuming continues from where it paused.
+    run(&mut r, "a.play();");
+    r.host.borrow_mut().media_advance(100.0);
+    r.tick();
+    let resumed = num_of(&mut r, "a.currentTime");
+    let log = s(&mut r, "log.join(',')");
+    assert!((resumed - (paused_at + 0.1)).abs() < 1e-6, "paused_at {paused_at} resumed {resumed} paused {} log {log}", s(&mut r, "a.paused"));
+}
+
+#[test]
+fn audio_from_a_data_url_plays_and_a_broken_resource_errors() {
+    let b64 = crate::host::base64_encode(&rendrix_media::wav::sine_wav(8000, 1, 0.5, 440.0));
+    let html = format!(
+        "<audio id=\"ok\" src=\"data:audio/wav;base64,{b64}\"></audio><audio id=\"bad\" src=\"data:audio/wav;base64,AAAAAAAA\"></audio>"
+    );
+    let mut r = rt_with(&html, MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.ok = document.getElementById('ok'); globalThis.bad = document.getElementById('bad'); globalThis.log = []; for (const el of [ok, bad]) for (const t of ['loadedmetadata','canplay','error','play']) el.addEventListener(t, () => log.push(el.id + ':' + t));");
+    run(&mut r, "ok.load(); bad.load();");
+    r.tick();
+    assert!((num_of(&mut r, "ok.duration") - 0.5).abs() < 1e-9);
+    assert_eq!(s(&mut r, "bad.readyState"), "0");
+    assert_eq!(s(&mut r, "bad.error.code"), "3", "MEDIA_ERR_DECODE");
+    assert!(s(&mut r, "log.join(',')").contains("bad:error"));
+
+    // play() on a resource that cannot be decoded rejects with the spec's exception.
+    run(&mut r, "globalThis.rejection = null; bad.play().catch(e => { rejection = e.name + ': ' + (e instanceof DOMException); });");
+    r.tick();
+    assert_eq!(s(&mut r, "rejection"), "NotSupportedError: true");
+
+    run(&mut r, "ok.play();");
+    r.tick();
+    assert_eq!(s(&mut r, "ok.paused"), "false");
+    r.host.borrow_mut().media_advance(500.0);
+    r.tick();
+    assert!(num_of(&mut r, "ok.currentTime") > 0.4);
+}
+
+#[test]
+fn a_missing_media_asset_fires_error_and_canplaytype_is_honest() {
+    let mut r = rt_with("<audio id=\"a\" src=\"nope.wav\"></audio>", MapAssets::default());
+    run(&mut r, "globalThis.a = document.getElementById('a'); globalThis.log = []; a.addEventListener('error', () => log.push('error')); a.load();");
+    r.tick();
+    assert_eq!(s(&mut r, "a.error.code"), "2", "MEDIA_ERR_NETWORK for a missing bundled asset");
+    assert!(s(&mut r, "log.join(',')").contains("error"));
+    assert_eq!(s(&mut r, "a.canPlayType('audio/mpeg')"), "probably");
+    assert_eq!(s(&mut r, "a.canPlayType('video/mp4')"), "");
+    assert_eq!(s(&mut r, "a.canPlayType('')"), "");
+    // A never-loaded element reports the empty state rather than throwing.
+    assert_eq!(s(&mut r, "String(document.createElement('audio').duration)"), "NaN");
+    assert_eq!(s(&mut r, "document.createElement('video').videoWidth"), "0");
+}
+
+#[test]
+fn audio_volume_mute_and_loop_reflect_their_properties() {
+    let mut r = rt_with("<audio id=\"a\" src=\"tone.wav\"></audio>", tone_assets());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.a = document.getElementById('a'); a.load();");
+    assert_eq!(s(&mut r, "a.volume"), "1");
+    run(&mut r, "a.volume = 0.25; a.muted = true; a.loop = true;");
+    assert_eq!(s(&mut r, "a.volume"), "0.25");
+    assert_eq!(s(&mut r, "a.muted"), "true");
+    assert_eq!(s(&mut r, "a.loop"), "true");
+    // The web throws for a volume outside [0, 1].
+    run(&mut r, "globalThis.volErr = null; try { a.volume = 2; } catch (e) { volErr = e.name + '/' + (e instanceof DOMException); }");
+    assert_eq!(s(&mut r, "volErr"), "IndexSizeError/true");
+    assert_eq!(s(&mut r, "a.volume"), "0.25");
+}
+
+// ----- `<video>`: element → pipeline → texture ----------------------------------------------
+
+/// Wait (bounded) for the decode-ahead worker to put a picture on the element. The bound is
+/// only a guard against a broken pipeline: what is waited for is the picture itself, never a
+/// fixed amount of elapsed time, so a slow CI machine cannot turn this into a failure.
+fn wait_for_video_frame(r: &mut JsRuntime, node: rendrix_dom::NodeId, ms: u64) -> Option<(u32, u32)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        r.tick();
+        if let Some(size) = r.engine.borrow().video_size(node) {
+            return Some(size);
+        }
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_video_element_shows_the_frame_the_clock_asks_for() {
+    let mut r = rt_with("<video id=\"v\" src=\"mock:video\"></video>", MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.vid = document.getElementById('v'); globalThis.log = []; for (const t of ['loadedmetadata','canplay','play','timeupdate']) vid.addEventListener(t, () => log.push(t));");
+    let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+    let audio = rendrix_media::open(rendrix_media::wav::sine_wav(8000, 1, 1.0, 440.0)).expect("audio track");
+    let video = rendrix_media::video::generated(16, 8, 300, 10.0);
+    r.host.borrow_mut().media.set_media_mock(node, audio, Some(video));
+
+    run(&mut r, "vid.play();");
+    assert_eq!(s(&mut r, "vid.videoWidth"), "16");
+    assert_eq!(s(&mut r, "vid.videoHeight"), "8");
+    assert_eq!(s(&mut r, "vid.paused"), "false");
+
+    let size = wait_for_video_frame(&mut r, node, 10_000).expect("a picture reached the engine");
+    assert_eq!(size, (16, 8), "intrinsic size comes from the decoded frame");
+
+    // The frame is queued for the GPU under the element's id, and the display list paints it.
+    let uploads = r.engine.borrow().take_video_uploads();
+    assert!(!uploads.is_empty(), "the frame was handed to the shell");
+    assert_eq!(&uploads.last().expect("upload").rgba[..4], &rendrix_media::video::GENERATED_PALETTE[0]);
+    r.engine.borrow_mut().update(0.0);
+    let wanted = rendrix_gfx::video_image_id(node);
+    let painted = r.engine.borrow().display_list().items.iter().any(|i| matches!(i, rendrix_gfx::Item::Image(im) if im.image == wanted));
+    assert!(painted, "the video paints like an image");
+
+    // Playing on: the clock moves, and the picture changes with it. The clock is the in-memory
+    // sink's and is advanced by hand here, so this waits for a different picture to arrive
+    // rather than assuming the decode-ahead worker was scheduled within a fixed handful of
+    // 2 ms sleeps — which is what made this assertion fail on loaded CI machines.
+    let first = rendrix_media::video::GENERATED_PALETTE[0];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut advanced: Option<[u8; 4]> = None;
+    while std::time::Instant::now() < deadline {
+        r.host.borrow_mut().media_advance(40.0);
+        r.tick();
+        for upload in r.engine.borrow_mut().take_video_uploads() {
+            let px = [upload.rgba[0], upload.rgba[1], upload.rgba[2], upload.rgba[3]];
+            if px != first && advanced.is_none() {
+                advanced = Some(px);
+            }
+        }
+        if advanced.is_some() && num_of(&mut r, "vid.currentTime") >= 0.4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(num_of(&mut r, "vid.currentTime") >= 0.4, "the clock advanced: currentTime {}", s(&mut r, "vid.currentTime"));
+    assert!(s(&mut r, "log.join(',')").contains("play"));
+    // A later frame is a different colour from the first: the pipeline followed the clock.
+    assert!(advanced.is_some_and(|px| px != first), "the picture advances with playback ({advanced:?})");
+
+    // A seek asks the pipeline for the picture at the new time.
+    run(&mut r, "vid.currentTime = 0.0;");
+    assert_eq!(s(&mut r, "vid.currentTime"), "0");
+    r.tick();
+}
+
+/// A real H.264 file, opened by OpenH264 and painted from the decoded pictures. Desktop targets
+/// only: they are the ones that ship the decoder (`h264` feature on `rendrix-media`).
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_real_h264_file_reports_its_size_and_paints_its_frames() {
+    let clip = rendrix_media::video::sample_clip(64, 48, 10, &[[220, 32, 32], [32, 200, 48], [40, 48, 220]]);
+    let b64 = crate::host::base64_encode(&clip);
+    let html = format!("<video id=\"v\" src=\"data:video/mp4;base64,{b64}\"></video>");
+    let mut r = rt_with(&html, MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.vid = document.getElementById('v'); globalThis.log = []; for (const t of ['loadedmetadata','canplay','play','error']) vid.addEventListener(t, () => log.push(t));");
+    run(&mut r, "vid.load();");
+    r.tick();
+
+    assert_eq!(s(&mut r, "log.join(',')").contains("error"), false, "the clip must decode: {}", s(&mut r, "vid.error.message"));
+    assert_eq!(s(&mut r, "vid.videoWidth"), "64", "intrinsic width comes from the decoded track");
+    assert_eq!(s(&mut r, "vid.videoHeight"), "48");
+    // Three 10 fps pictures occupy 0..0.3 s; the duration covers the last picture's display time.
+    assert!((num_of(&mut r, "vid.duration") - 0.3).abs() < 1e-6, "duration {}", s(&mut r, "vid.duration"));
+
+    let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+    run(&mut r, "vid.play();");
+    let size = wait_for_video_frame(&mut r, node, 10_000).expect("a decoded picture reached the engine");
+    assert_eq!(size, (64, 48));
+    let uploads = r.engine.borrow_mut().take_video_uploads();
+    let last = uploads.last().expect("a frame was handed to the shell");
+    let centre = ((48 / 2) * 64 + 64 / 2) * 4;
+    let pixel = &last.rgba[centre..centre + 3];
+    assert!(pixel[0] > pixel[1] + 40 && pixel[0] > pixel[2] + 40, "the first picture is the red frame, got {pixel:?}");
+}
+
+/// Real ffmpeg-encoded files (B-frames, rotation metadata, non-square pixels) through the
+/// element: the properties a page reads come from the container, and the picture painted is the
+/// displayed (rotated, square-pixel) one.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn real_bframe_and_rotated_clips_report_display_geometry_in_the_element() {
+    for (clip, width, height, duration) in [
+        (include_bytes!("../../rendrix-media/tests/assets/video/ramp_bframes.mp4").as_slice(), "128", "96", 1.2),
+        (include_bytes!("../../rendrix-media/tests/assets/video/rotated.mp4").as_slice(), "96", "128", 0.6),
+        (include_bytes!("../../rendrix-media/tests/assets/video/anamorphic.mp4").as_slice(), "256", "96", 0.6),
+    ] {
+        let b64 = crate::host::base64_encode(clip);
+        let html = format!("<video id=\"v\" src=\"data:video/mp4;base64,{b64}\"></video>");
+        let mut r = rt_with(&html, MapAssets::default());
+        r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+        run(&mut r, "globalThis.vid = document.getElementById('v'); vid.load();");
+        r.tick();
+        assert_eq!(s(&mut r, "vid.videoWidth"), width, "videoWidth for a {width}x{height} display");
+        assert_eq!(s(&mut r, "vid.videoHeight"), height);
+        let got = num_of(&mut r, "vid.duration");
+        assert!((got - duration).abs() < 0.03, "duration was {got}, want {duration}");
+        assert_eq!(s(&mut r, "vid.error === null"), "true", "no error event");
+
+        let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+        run(&mut r, "vid.play();");
+        let size = wait_for_video_frame(&mut r, node, 5000).expect("a decoded picture reached the engine");
+        assert_eq!(size, (width.parse::<u32>().unwrap(), height.parse::<u32>().unwrap()), "the painted frame is the displayed size");
+    }
+}
+
+/// A real B-frame clip keeps painting while it plays, not just after a seek. `ctts` puts the
+/// first decoded picture at a later presentation time than 0, so a pipeline that only uploads
+/// when a picture is exactly due can sit on one frame for the whole clip.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_real_bframe_clip_keeps_painting_while_it_plays() {
+    let bytes = include_bytes!("../../rendrix-media/tests/assets/video/ramp_bframes.mp4");
+    let b64 = crate::host::base64_encode(bytes);
+    let html = format!("<video id=\"v\" src=\"data:video/mp4;base64,{b64}\" muted></video>");
+    let mut r = rt_with(&html, MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.vid = document.getElementById('v'); vid.load();");
+    r.tick();
+    run(&mut r, "vid.play();");
+    let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+    assert!(wait_for_video_frame(&mut r, node, 10_000).is_some(), "the clip decodes");
+    let first = r.engine.borrow_mut().take_video_uploads().last().map(|u| u.rgba[..4].to_vec());
+
+    // Play into the clip and watch what reaches the GPU. Bounded by the condition, not by a
+    // count of sleeps: the decode-ahead worker is a thread, and a loaded machine may schedule
+    // it late — the assertion must be about pictures, not about elapsed time.
+    let mut last = first.clone();
+    let mut distinct = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        r.host.borrow_mut().media_advance(40.0);
+        r.tick();
+        for upload in r.engine.borrow_mut().take_video_uploads() {
+            let px = upload.rgba[..4].to_vec();
+            if Some(&px) != last.as_ref() {
+                last = Some(px);
+                distinct += 1;
+            }
+        }
+        if distinct >= 3 && num_of(&mut r, "vid.currentTime") >= 0.4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(distinct >= 3, "the picture keeps advancing during playback: {distinct} new pictures, first {first:?}");
+}
+
+#[test]
+fn a_video_without_a_decoder_plays_its_audio_and_paints_nothing() {
+    let mut r = rt_with("<video id=\"v\" src=\"mock:video\"></video>", MapAssets::default());
+    r.host.borrow_mut().set_media_clock(crate::media::MediaClock::Manual);
+    run(&mut r, "globalThis.vid = document.getElementById('v');");
+    let node = r.engine.borrow().doc.get_element_by_id("v").expect("#v");
+    let audio = rendrix_media::open(rendrix_media::wav::sine_wav(8000, 1, 1.0, 440.0)).expect("audio track");
+    r.host.borrow_mut().media.set_media_mock(node, audio, None);
+
+    run(&mut r, "vid.play();");
+    r.host.borrow_mut().media_advance(250.0);
+    r.tick();
+    assert!((num_of(&mut r, "vid.currentTime") - 0.25).abs() < 1e-9, "audio still plays");
+    assert!(r.engine.borrow().video_size(node).is_none(), "no picture without a decoder");
+    assert_eq!(s(&mut r, "vid.videoWidth"), "0");
+    assert!(r.engine.borrow_mut().take_video_uploads().is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod browser_workers {
+    //! The wasm `WorkerRegistry` (the browser-backed one) compiled for the host, so its routing
+    //! rules — module resolution, the per-frame cap, liveness, no-backend failure — are tested
+    //! without a browser.
+
+    use crate::runtime::worker_stub::{WorkerBackend, WorkerEvent, WorkerRegistry, WORKER_MAX_PER_TICK};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::mpsc::Sender;
+
+    #[derive(Default)]
+    struct FakeWorkers {
+        spawned: RefCell<Vec<(u32, String, String, String)>>,
+        posted: RefCell<Vec<(u32, String)>>,
+        terminated: RefCell<Vec<u32>>,
+        events: RefCell<Option<Sender<WorkerEvent>>>,
+    }
+
+    impl FakeWorkers {
+        fn emit(&self, ev: WorkerEvent) {
+            self.events.borrow().as_ref().unwrap().send(ev).unwrap();
+        }
+    }
+
+    impl WorkerBackend for FakeWorkers {
+        fn spawn(&self, id: u32, key: &str, source: &str, kind: &str, _modules: &HashMap<String, String>, events: Sender<WorkerEvent>) {
+            self.spawned.borrow_mut().push((id, key.to_string(), source.to_string(), kind.to_string()));
+            *self.events.borrow_mut() = Some(events);
+        }
+        fn post(&self, id: u32, json: &str) {
+            self.posted.borrow_mut().push((id, json.to_string()));
+        }
+        fn terminate(&self, id: u32) {
+            self.terminated.borrow_mut().push(id);
+        }
+    }
+
+    fn registry() -> WorkerRegistry {
+        let mut reg = WorkerRegistry::new();
+        let mut modules = HashMap::new();
+        modules.insert("worker.js".to_string(), "postMessage('hi')".to_string());
+        modules.insert("lib/helper.js".to_string(), "export const x = 1".to_string());
+        reg.set_modules(modules);
+        reg.set_network(true);
+        reg
+    }
+
+    #[test]
+    fn spawn_without_a_backend_fails_loudly() {
+        let mut reg = registry();
+        reg.spawn(1, "worker.js", "module");
+        let (events, more) = reg.drain_capped(WORKER_MAX_PER_TICK);
+        assert!(!more);
+        assert!(matches!(&events[0], WorkerEvent::Error { worker: 1, message } if message.contains("no Worker backend")));
+        assert!(matches!(&events[1], WorkerEvent::Closed { worker: 1 }));
+        assert!(!reg.alive());
+    }
+
+    #[test]
+    fn spawn_resolves_the_bundle_module_and_reports_events_capped() {
+        let mut reg = registry();
+        let fake = Rc::new(FakeWorkers::default());
+        reg.set_backend(fake.clone());
+        reg.spawn(1, "./worker.js", "module");
+        reg.spawn(2, "lib/helper.js", "classic");
+        assert_eq!(
+            fake.spawned.borrow().as_slice(),
+            [(1, "worker.js".to_string(), "postMessage('hi')".to_string(), "module".to_string()), (2, "lib/helper.js".to_string(), "export const x = 1".to_string(), "classic".to_string())]
+        );
+        assert!(reg.alive());
+
+        for i in 0..20 {
+            fake.emit(WorkerEvent::Message { worker: 1, json: format!("{i}") });
+        }
+        let (events, more) = reg.drain_capped(WORKER_MAX_PER_TICK);
+        assert_eq!(events.len(), WORKER_MAX_PER_TICK);
+        assert!(more);
+        assert_eq!(reg.drain_capped(WORKER_MAX_PER_TICK).0.len(), 20 - WORKER_MAX_PER_TICK);
+
+        reg.post(1, "[1,\"x\"]");
+        assert_eq!(fake.posted.borrow().as_slice(), [(1, "[1,\"x\"]".to_string())]);
+        // An unknown or dead worker swallows a post instead of resurrecting it.
+        reg.post(9, "[]");
+        assert_eq!(fake.posted.borrow().len(), 1);
+
+        reg.terminate(2);
+        assert_eq!(fake.terminated.borrow().as_slice(), [2]);
+        reg.note_closed(2);
+        assert!(reg.alive());
+        reg.note_closed(1);
+        assert!(!reg.alive());
+        reg.shutdown();
+        assert!(!reg.alive());
+    }
+
+    #[test]
+    fn a_spec_outside_the_bundle_is_an_error_then_close() {
+        let mut reg = registry();
+        reg.set_backend(Rc::new(FakeWorkers::default()));
+        reg.spawn(1, "missing.js", "classic");
+        let (events, _) = reg.drain_capped(WORKER_MAX_PER_TICK);
+        assert!(matches!(&events[0], WorkerEvent::Error { worker: 1, message } if message.contains("Worker module not found")));
+        assert!(matches!(&events[1], WorkerEvent::Closed { worker: 1 }));
+        assert!(!reg.alive());
+    }
+}
+// ----- Intl: formatted output per locale -------------------------------------------------------
+// Every assertion here is an exact formatted string, because the point of `Intl` is the text it
+// produces. Expectations were cross-checked against Node's ICU on 6 084 (format, locale, option)
+// combinations while the formatter was written; see docs/LOCALES.md.
+
+#[test]
+fn intl_number_format_decimal_percent_and_currency() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US').format(1234567.891)"), "1,234,567.891");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-DE').format(1234567.891)"), "1.234.567,891");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'percent'}).format(0.256)"), "26%");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'}).format(1234.5)"), "$1,234.50");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-DE', {style:'currency', currency:'EUR'}).format(1234.5)"), "1.234,50\u{a0}\u{20ac}");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('ja-JP', {style:'currency', currency:'JPY'}).format(1234.5)"), "\u{ffe5}1,235", "zero-decimal currency rounds to a whole yen");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencySign:'accounting'}).format(-1234.5)"), "($1,234.50)");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencyDisplay:'name'}).format(1.5)"), "1.50 US dollars");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', currencyDisplay:'code'}).format(5)"), "USD\u{a0}5.00");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'UAH', currencyDisplay:'name'}).format(3)"), "3.00 Ukrainian hryvnias", "a named currency without a local symbol still gets its name");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('fr-FR', {style:'currency', currency:'CZK', currencyDisplay:'name'}).format(3)"), "3,00 couronnes tch\u{e8}ques");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'ZMW', currencyDisplay:'name'}).format(3)"), "3.00 ZMW", "an unnamed currency falls back to its ISO code, as documented in LOCALES.md");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'ISK', currencyDisplay:'name'}).format(3)"), "3 ISK", "zero-decimal fallback currency keeps its fraction-digit rule");
+}
+
+#[test]
+fn intl_number_format_compact_notation() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {notation:'compact'}).format(1234)"), "1.2K");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {notation:'compact'}).format(1234567)"), "1.2M");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {notation:'compact', compactDisplay:'long'}).format(1200)"), "1.2 thousand");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('ja-JP', {notation:'compact'}).format(12345678)"), "1235\u{4e07}", "Japanese groups by 10^4");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-DE', {notation:'compact'}).format(1500000)"), "1,5\u{a0}Mio.");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('fr-FR', {notation:'compact'}).format(1500)"), "1,5\u{a0}k", "the unit is separated with a no-break space");
+}
+
+#[test]
+fn intl_number_format_digits_signs_and_grouping() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}).format(1.005)"), "1.01", "rounds the shortest decimal, like the web");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {maximumSignificantDigits:3}).format(1234.5)"), "1,230");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {useGrouping:false}).format(1234567)"), "1234567");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('es-ES').format(1234)"), "1234", "Spanish does not group four-digit numbers");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('es-ES').format(12345)"), "12.345");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US', {signDisplay:'always'}).format(5)"), "+5");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('en-US').format(-0)"), "-0");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-DE').format(123456789012345678901234567890n)"), "123.456.789.012.345.678.901.234.567.890", "BigInt keeps every digit");
+    assert_eq!(
+        s(&mut r, "new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'}).formatToParts(-1234.5).map(p => p.type + '=' + JSON.stringify(p.value)).join(' ')"),
+        "minusSign=\"-\" currency=\"$\" integer=\"1\" group=\",\" integer=\"234\" decimal=\".\" fraction=\"50\""
+    );
+}
+
+#[test]
+fn intl_date_time_format_styles() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.d = new Date(Date.UTC(2026, 0, 5, 15, 4, 9));");
+    let fmt = |r: &mut JsRuntime, locale: &str, opts: &str| s(r, &format!("new Intl.DateTimeFormat('{locale}', {{timeZone:'UTC', {opts}}}).format(d)"));
+    assert_eq!(fmt(&mut r, "en-US", "dateStyle:'full'"), "Monday, January 5, 2026");
+    assert_eq!(fmt(&mut r, "en-GB", "dateStyle:'medium'"), "5 Jan 2026");
+    assert_eq!(fmt(&mut r, "de-DE", "dateStyle:'long'"), "5. Januar 2026");
+    assert_eq!(fmt(&mut r, "fr-FR", "dateStyle:'short'"), "05/01/2026");
+    assert_eq!(fmt(&mut r, "es-ES", "dateStyle:'long'"), "5 de enero de 2026");
+    assert_eq!(fmt(&mut r, "ja-JP", "dateStyle:'full'"), "2026\u{5e74}1\u{6708}5\u{65e5}\u{6708}\u{66dc}\u{65e5}");
+    assert_eq!(fmt(&mut r, "en-US", "timeStyle:'medium'"), "3:04:09\u{202f}PM");
+    assert_eq!(fmt(&mut r, "de-DE", "timeStyle:'short'"), "15:04");
+    assert_eq!(fmt(&mut r, "en-US", "dateStyle:'full', timeStyle:'short'"), "Monday, January 5, 2026 at 3:04\u{202f}PM");
+    assert_eq!(fmt(&mut r, "en-US", "timeStyle:'long'"), "3:04:09\u{202f}PM UTC", "no tz database: zone names render as the offset");
+}
+
+#[test]
+fn intl_date_time_format_components_and_hour_cycles() {
+    let mut r = rt("");
+    run(&mut r, "globalThis.d = new Date(Date.UTC(2026, 0, 5, 15, 4, 9)); globalThis.old = new Date(Date.UTC(1912, 5, 1));");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('de-DE', {year:'numeric', month:'long', day:'numeric', timeZone:'UTC'}).format(d)"), "5. Januar 2026");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {weekday:'short', year:'2-digit', month:'2-digit', day:'2-digit', timeZone:'UTC'}).format(d)"), "Mon, 01/05/26");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {hour:'numeric', minute:'2-digit', hour12:false, timeZone:'UTC'}).format(d)"), "15:04");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('de-DE', {hour:'numeric', minute:'2-digit', hour12:true, timeZone:'UTC'}).format(d)"), "3:04\u{202f}PM");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {year:'numeric', month:'numeric', day:'numeric', era:'short', timeZone:'UTC'}).format(old)"), "6/1/1912 AD");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {dateStyle:'short', timeStyle:'short', timeZone:'+05:30'}).format(d)"), "1/5/26, 8:34\u{202f}PM", "fixed offsets shift the wall clock");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('ja-JP', {timeZone:'UTC'}).format(d)"), "2026/1/5", "the default is the date without a time");
+    assert_eq!(s(&mut r, "new Intl.DateTimeFormat('en-US', {hour:'numeric', timeZone:'UTC'}).resolvedOptions().hour12"), "true");
+}
+
+#[test]
+fn intl_relative_time_format() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('en-US', {numeric:'auto'}).format(-1, 'day')"), "yesterday");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('en-US').format(3, 'day')"), "in 3 days");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('de-DE', {style:'short'}).format(-2, 'hour')"), "vor 2 Std.");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('fr-FR').format(1, 'month')"), "dans 1 mois");
+    assert_eq!(s(&mut r, "new Intl.RelativeTimeFormat('en-US', {numeric:'auto'}).format(2, 'day')"), "in 2 days", "numeric:auto only short-circuits -1/0/1");
+}
+
+#[test]
+fn intl_plural_rules_cardinal_and_ordinal() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('en-US').select(1)"), "one");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('en-US').select(1.5)"), "other");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('en-US', {type:'ordinal'}).select(3)"), "few");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('ja-JP').select(1)"), "other", "Japanese has no cardinal distinction");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('de-DE').select(0)"), "other");
+    assert_eq!(s(&mut r, "new Intl.PluralRules('en-US').resolvedOptions().pluralCategories.join(',')"), "one,other");
+}
+
+#[test]
+fn intl_collator_orders_by_base_letters_accents_and_numbers() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "new Intl.Collator('en-US').compare('apple', 'Banana')"), "-1", "case-insensitive at the primary level");
+    assert_eq!(s(&mut r, "new Intl.Collator('en-US').compare('cafe', 'caf\u{e9}')"), "-1", "accents break the tie after the base letters");
+    assert_eq!(s(&mut r, "new Intl.Collator('en-US', {sensitivity:'base'}).compare('cafe', 'caf\u{e9}')"), "0");
+    assert_eq!(s(&mut r, "new Intl.Collator('en-US', {numeric:true}).compare('item10', 'item9')"), "1");
+    assert_eq!(s(&mut r, "new Intl.Collator('de-DE').compare('M\u{fc}ller', 'Muller')"), "1", "umlauts sort after the base letter");
+    assert_eq!(s(&mut r, "Intl.Collator.supportedLocalesOf(['de-AT']).join(',')"), "de-AT");
+}
+
+#[test]
+fn locale_aware_prototypes_route_through_the_real_formatters() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "(1234.5).toLocaleString('de-DE')"), "1.234,5");
+    assert_eq!(s(&mut r, "(1234567890123456789n).toLocaleString('en-US')"), "1,234,567,890,123,456,789");
+    assert_eq!(s(&mut r, "new Date(Date.UTC(2026, 0, 5, 15, 4, 9)).toLocaleDateString('en-GB', {timeZone:'UTC'})"), "05/01/2026");
+    assert_eq!(s(&mut r, "new Date(Date.UTC(2026, 0, 5, 15, 4, 9)).toLocaleTimeString('ja-JP', {timeZone:'UTC'})"), "15:04:09");
+    assert_eq!(
+        s(&mut r, "new Date(Date.UTC(2026, 0, 5, 15, 4, 9)).toLocaleString('en-US', {timeZone:'UTC'})"),
+        "1/5/2026, 3:04:09\u{202f}PM",
+        "toLocaleString defaults to the full numeric date and time"
+    );
+    assert_eq!(s(&mut r, "'apple'.localeCompare('Apple')"), "-1", "lowercase sorts before uppercase at the tertiary level");
+    assert_eq!(s(&mut r, "['10','9','2'].sort((a,b) => a.localeCompare(b, 'en', {numeric:true})).join(',')"), "2,9,10");
+}
+
+#[test]
+fn intl_resolves_locales_the_way_the_web_does() {
+    let mut r = rt("");
+    assert_eq!(s(&mut r, "Intl.getCanonicalLocales(['en_us','DE-de']).join(',')"), "en-US,de-DE");
+    assert_eq!(s(&mut r, "Intl.NumberFormat.supportedLocalesOf(['de-AT','xx-YY','en-GB']).join(',')"), "de-AT,en-GB");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-AT').resolvedOptions().locale"), "de-AT", "a supported language keeps the requested tag");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('de-AT').format(1234.5)"), "1.234,5", "de-AT formats with the de-DE data");
+    assert_eq!(s(&mut r, "new Intl.NumberFormat('xx-YY').resolvedOptions().locale"), "en-US", "unknown languages fall back to the default");
+    assert_eq!(s(&mut r, "Intl.supportedValuesOf('currency').indexOf('EUR') >= 0"), "true");
+}
+
+#[test]
+fn intl_rejects_what_it_cannot_format_honestly() {
+    let mut r = rt("");
+    let err = |r: &mut JsRuntime, expr: &str| s(r, &format!("(()=>{{try{{{expr};return 'no error';}}catch(e){{return e.name;}}}})()"));
+    assert_eq!(err(&mut r, "new Intl.DateTimeFormat('en-US', {timeZone:'America/New_York'})"), "RangeError", "no IANA database is bundled");
+    assert_eq!(err(&mut r, "new Intl.NumberFormat('en-US', {style:'currency'})"), "TypeError");
+    assert_eq!(err(&mut r, "new Intl.NumberFormat('en-US', {style:'bogus'})"), "RangeError");
+    assert_eq!(err(&mut r, "new Intl.NumberFormat('en-US', {notation:'scientific'})"), "RangeError", "scientific notation is not implemented");
+    assert_eq!(err(&mut r, "new Intl.DateTimeFormat('en-US', {dateStyle:'full', year:'numeric'})"), "TypeError");
+    assert!(
+        s(&mut r, "(()=>{try{new Intl.DateTimeFormat('en-US', {timeZone:'America/New_York'}).format(new Date())}catch(e){return e.message}})()").contains("no IANA time-zone database"),
+        "the error explains why"
+    );
+}
+
+#[test]
+fn workers_can_format_with_intl() {
+    let mut r = wrt(&[(
+        "worker.js",
+        "onmessage = e => postMessage(new Intl.NumberFormat('de-DE', {style:'currency', currency:'EUR'}).format(e.data) + '|' + new Intl.DateTimeFormat('en-GB', {timeZone:'UTC'}).format(new Date(Date.UTC(2026, 0, 5))));",
+    )]);
+    run(&mut r, "globalThis.got = []; const w = new Worker('worker.js'); w.onmessage = e => got.push(e.data); w.postMessage(1234.5);");
+    wpump(&mut r, 400);
+    assert_eq!(s(&mut r, "got.join('~')"), "1.234,50\u{a0}\u{20ac}|05/01/2026");
 }

@@ -31,7 +31,7 @@ pub struct AnimState {
 
 impl Engine {
     pub fn media_context(&self) -> MediaContext {
-        MediaContext { width: self.viewport.0, height: self.viewport.1, dpr: self.scale, dark: self.dark, reduced_motion: false }
+        MediaContext { width: self.viewport.0, height: self.viewport.1, dpr: self.scale, dark: self.dark, reduced_motion: self.reduced_motion }
     }
 
     /// Rebuild the map of container sizes from the most recent layout. Nested
@@ -93,7 +93,7 @@ impl Engine {
     /// instead of re-tokenising anything.
     pub(crate) fn refresh_rules(&mut self) -> bool {
         let media = self.media_context();
-        let media_sig = (media.width.to_bits(), media.height.to_bits(), media.dpr.to_bits(), media.dark);
+        let media_sig = (media.width.to_bits(), media.height.to_bits(), media.dpr.to_bits(), media.dark, media.reduced_motion);
         if !self.doc.sheets_dirty && !self.rules_dirty && self.rules_media_sig == Some(media_sig) {
             return false;
         }
@@ -296,10 +296,15 @@ impl Engine {
                     }
                     match fresh {
                         Some(s) => {
-                            self.pseudo.insert((id, key), s);
+                            if let Some(prev) = self.pseudo.insert((id, key), s.clone()) {
+                                self.retire_style_features(Some(&prev));
+                            }
+                            self.count_style_features(&s);
                         }
                         None => {
-                            self.pseudo.remove(&(id, key));
+                            if let Some(prev) = self.pseudo.remove(&(id, key)) {
+                                self.retire_style_features(Some(&prev));
+                            }
                         }
                     }
                 }
@@ -318,8 +323,12 @@ impl Engine {
                     }
                 }
                 self.update_motion(id, old.as_ref(), &new);
+                if !unchanged {
+                    self.retire_style_features(old.as_deref());
+                }
                 // Keep the old Arc when nothing changed so cached comparisons stay cheap.
                 let kept = if unchanged { old.unwrap() } else { new };
+                self.count_style_features(&kept);
                 self.styles[id as usize] = Some(kept.clone());
                 let kids: Vec<NodeId> = self.doc.children(id).collect();
                 for k in kids {

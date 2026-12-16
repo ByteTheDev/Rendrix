@@ -13,9 +13,15 @@
 
 mod desktop;
 mod engine;
+mod sockets;
+mod storage;
+mod workers;
 
 use desktop::{WebDesktop, WebDesktopState};
 use engine::{console_log, do_fetch, random_f64, BrowserEngine};
+use sockets::WebSockets;
+use storage::{StorageWrite, WebStorage};
+use workers::BrowserWorkers;
 use rendrix_gfx::{GpuContext, Renderer};
 use rendrix_js::host::{FetchResult, HttpRequest};
 use rendrix_runtime::session::{Clipboard, GamepadState, KeyInput, Mods};
@@ -56,6 +62,10 @@ pub struct WebApp {
     clip_pending: Rc<RefCell<Option<String>>>,
     adapter: String,
     desktop: WebDesktopState,
+    /// `localStorage`/`sessionStorage` writes the page has not applied yet.
+    storage_writes: Rc<RefCell<Vec<StorageWrite>>>,
+    /// The page's own sockets; freed of finished listeners once per frame.
+    sockets: Rc<WebSockets>,
 }
 
 fn install_panic_hook() {
@@ -90,9 +100,13 @@ fn http_backend(req: HttpRequest) {
 
 /// Boot an app on `canvas` (transferred from the page). `bundle_json` is a `rendrix-app/1` bundle
 /// as produced by `rendrix build`. Sizes are CSS pixels; `dpr` is the device pixel ratio;
-/// `notification_permission` is the page's `Notification.permission`.
+/// `notification_permission` is the page's `Notification.permission`; `storage_json` is the
+/// snapshot of the browser's `localStorage`/`sessionStorage` the page took at mount
+/// (`{"local": {…}, "session": {…}}`, empty areas when the browser blocks storage); `prefs_json`
+/// is `{"reducedMotion": bool, "contrastMore": bool, "contrastLess": bool}` from the page's
+/// `matchMedia` (the browser, not an environment variable, owns those preferences).
 #[wasm_bindgen]
-pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w: f32, css_h: f32, dpr: f32, notification_permission: String) -> Result<WebApp, JsValue> {
+pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w: f32, css_h: f32, dpr: f32, notification_permission: String, storage_json: String, prefs_json: String) -> Result<WebApp, JsValue> {
     install_panic_hook();
     let bundle = AppBundle::from_json(&bundle_json).map_err(|e| JsValue::from_str(&format!("invalid app bundle: {e}")))?;
     let size = (((css_w * dpr).round() as u32).max(1), ((css_h * dpr).round() as u32).max(1));
@@ -119,18 +133,27 @@ pub async fn start(canvas: web_sys::OffscreenCanvas, bundle_json: String, css_w:
     let clipboard = Box::new(WebClipboard { text: clip_text.clone(), pending: clip_pending.clone() });
     let desktop = WebDesktopState::new(&notification_permission);
     let backend = WebDesktop(desktop.clone());
-    let session = Session::new_with_engine(&bundle, clipboard, (css_w, css_h, dpr), |host| {
+    let web_storage = WebStorage::new(serde_json::from_str(&storage_json).unwrap_or_else(|_| json!({})));
+    let storage_writes = web_storage.writes();
+    let sockets = WebSockets::new();
+    let workers = BrowserWorkers::new();
+    let prefs: serde_json::Value = serde_json::from_str(&prefs_json).unwrap_or_else(|_| json!({}));
+    let pref = |k: &str| prefs.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let session = Session::new_with_engine_setup(&bundle, clipboard, (css_w, css_h, dpr), |host| {
         {
             let mut h = host.borrow_mut();
             h.echo_console = false;
             h.rng = Some(Box::new(random_f64));
             h.http_backend = Some(Rc::new(http_backend));
+            h.set_storage_backend(Rc::new(web_storage));
+            h.set_socket_backend(sockets.clone());
+            h.set_media_prefs(pref("reducedMotion"), pref("contrastMore"), pref("contrastLess"));
             h.set_desktop_backend(Box::new(backend));
         }
         Ok(Box::new(BrowserEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
-    })
+    }, |session| session.set_worker_backend(workers.clone()))
     .map_err(|e| JsValue::from_str(&e))?;
-    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop })
+    Ok(WebApp { session, renderer, surface, config, canvas, size, scale: dpr, frames: 0, clip_text, clip_pending, adapter, desktop, storage_writes, sockets })
 }
 
 fn cursor_css(c: rendrix_css::Cursor) -> &'static str {
@@ -161,6 +184,7 @@ impl WebApp {
     /// Run one frame: timers, rAF, style, layout, paint, present. Returns a JSON report telling the
     /// page what to do next (see the doc on the module).
     pub fn frame(&mut self) -> String {
+        self.sockets.reap();
         let info = self.session.frame();
         let console = self.session.js.host.borrow_mut().take_console();
         for (level, msg) in console {
@@ -187,6 +211,7 @@ impl WebApp {
             "external": external,
             "textRects": text_rects,
             "notifications": self.desktop.take_commands(),
+            "storage": storage::take_report(&self.storage_writes),
         })
         .to_string()
     }
@@ -224,6 +249,9 @@ impl WebApp {
             let engine = self.session.engine.borrow();
             for img in engine.take_image_uploads() {
                 self.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
+            }
+            for frame in engine.take_video_uploads() {
+                self.renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
             }
             for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
                 if up.rgba.is_empty() {
@@ -311,6 +339,12 @@ impl WebApp {
     pub fn notification_event(&mut self, id: u32, kind: &str) {
         self.desktop.notification_event(id, kind);
     }
+    /// The user's accessibility preferences, after the browser reported a change:
+    /// `prefers-reduced-motion`, `prefers-contrast: more` and `prefers-contrast: less`.
+    pub fn set_media_prefs(&mut self, reduced_motion: bool, contrast_more: bool, contrast_less: bool) {
+        self.session.set_media_prefs(reduced_motion, contrast_more, contrast_less);
+    }
+
     /// The page's `Notification.permission`, after a prompt or a change.
     pub fn set_notification_permission(&mut self, permission: &str) {
         self.desktop.set_permission(permission);

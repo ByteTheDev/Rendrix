@@ -35,6 +35,7 @@ keyword_enum!(FlexDirection {
     Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse",
 } default Row);
 keyword_enum!(FlexWrap { NoWrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse" } default NoWrap);
+keyword_enum!(TableLayout { Auto => "auto", Fixed => "fixed" } default Auto);
 keyword_enum!(Align {
     Auto => "auto", Normal => "normal", Start => "start", End => "end", FlexStart => "flex-start", FlexEnd => "flex-end",
     Center => "center", Stretch => "stretch", Baseline => "baseline", SpaceBetween => "space-between",
@@ -373,6 +374,8 @@ pub struct ComputedStyle {
     pub column_width: Dim,
     /// `column-span: all` pulls a child across every column; `none` (default) keeps it in one.
     pub column_span_all: bool,
+    /// `table-layout: fixed` takes column widths from the declarations only (no content sizing).
+    pub table_layout: TableLayout,
 
     // grid
     pub grid_template_columns: Vec<TrackItem>,
@@ -490,6 +493,7 @@ impl Default for ComputedStyle {
             column_count: None,
             column_width: Dim::Auto,
             column_span_all: false,
+            table_layout: TableLayout::Auto,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
             grid_template_areas: Vec::new(),
@@ -624,6 +628,7 @@ impl ComputedStyle {
             && self.column_count == other.column_count
             && self.column_width == other.column_width
             && self.column_span_all == other.column_span_all
+            && self.table_layout == other.table_layout
             && self.grid_template_columns == other.grid_template_columns
             && self.grid_template_rows == other.grid_template_rows
             && self.grid_template_areas == other.grid_template_areas

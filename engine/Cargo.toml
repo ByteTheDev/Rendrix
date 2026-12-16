@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rendrix-css",
     "crates/rendrix-dom",
+    "crates/rendrix-media",
     "crates/rendrix-layout",
     "crates/rendrix-gfx",
     "crates/rendrix-core",
@@ -12,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 
@@ -29,12 +30,22 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"
+# `@font-face` web-font containers: Brotli for WOFF2's compressed table stream and zlib for
+# WOFF1's per-table streams. Both are pure Rust with no host toolchain, so every packaging
+# target builds. The WOFF2 container and glyf transform themselves are in rendrix-gfx.
+brotli-decompressor = "6"
+miniz_oxide = "0.9"
 glam = "0.34"
+# `localStorage` durability: SQLite compiled from its C source (`bundled`), so the store needs no
+# system library and behaves identically on every desktop, mobile and BSD target. `rusqlite` has no
+# wasm32 backend, so the web target keeps the page-backed mirror instead (see `rendrix-web`).
+rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 
 rendrix-css = { path = "crates/rendrix-css" }
 rendrix-dom = { path = "crates/rendrix-dom" }
 rendrix-layout = { path = "crates/rendrix-layout" }
 rendrix-gfx = { path = "crates/rendrix-gfx" }
+rendrix-media = { path = "crates/rendrix-media" }
 rendrix-core = { path = "crates/rendrix-core" }
 rendrix-js = { path = "crates/rendrix-js" }
 

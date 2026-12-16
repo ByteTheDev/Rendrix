@@ -1,9 +1,8 @@
 # Rendrix roadmap
 
-**Status reviewed: 2026-12-14.** This page records verified open work and points to the source of truth for
-implemented features. It replaces earlier milestone notes and test counts that no longer describe the
-current checkout. The latest tagged/released version documented here is 0.5.3; consult [CHANGELOG.md](../CHANGELOG.md)
-for shipped changes and [COMPATIBILITY.md](COMPATIBILITY.md) for feature-level status and test evidence.
+This page tracks open work on the current branch. See the [0.6.0 release notes](../RELEASE.md) and
+[changelog](../CHANGELOG.md) for shipped changes, and [COMPATIBILITY.md](COMPATIBILITY.md) for
+feature-level status and test evidence.
 
 ## Current priorities
 
@@ -11,33 +10,38 @@ for shipped changes and [COMPATIBILITY.md](COMPATIBILITY.md) for feature-level s
    Linux, but GPU-visible manual runs are recorded only for Windows x64. No manual Narrator, NVDA,
    VoiceOver or Orca pass is recorded. Follow [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) and
    [A11Y_CHECKLIST.md](A11Y_CHECKLIST.md), then record the OS, hardware, build and results.
-2. **Verify web-target behavior in browsers.** The WebGL2 fallback has a native downlevel-limits pixel test,
-   but no recorded browser run without WebGPU. Browser-backed WebSocket, Workers and persistent storage,
-   import cycles and runaway-script interruption remain open; see [COMPATIBILITY.md](COMPATIBILITY.md).
-3. **Measure scaling on more than one machine.** The published performance numbers are single-machine
-   observations. Add a quiet-machine cold-start measurement, 50k+ node coverage and a second machine/GPU
-   before treating them as general performance claims.
-4. **Close high-value compatibility gaps.** Current documented gaps include WOFF2, vertical text and box
-   layout, full table and float behavior, validation bubble UI, and spatially varying masks. Prioritize based
-   on target applications and add tests with each implementation.
-5. **Check the experimental React adapter's real-runtime integration.** Existing project docs report one
-   integration failure, but that report predates this status review and has not been rerun here. Verify the
-   current test before treating it as a confirmed live failure or promoting the adapter.
-6. **Improve developer inspection.** `--inspect` produces a JSON snapshot; an interactive overlay or
-   devtools protocol has not been implemented.
+2. **Verify web-target behavior in browsers.** Chromium has a recorded SwiftShader WebGPU smoke run, and
+   the WebGL2 fallback has a native pixel test under downlevel limits. Run the fallback in a browser
+   without WebGPU and exercise a browser on a physical GPU. Browser-backed WebSockets, dedicated workers
+   and storage have landed. Static import cycles and runaway-script interruption remain open.
+3. **Measure scaling and reduce mutation latency.** The [performance audit](PERFORMANCE_AUDIT.md)
+   records a quiet-machine median of 99.5 ms to first frame and 4.01 ms for a one-item text edit. Add
+   50k+ node coverage and repeat the measurements on another machine and GPU. Reaching the 3 ms
+   mutation goal depends on reducing the work Taffy does when a descendant invalidates a container.
+4. **Close high-value compatibility gaps.** Prioritize rotated glyph runs in vertical writing modes,
+   float interaction across containing blocks, percentage columns in auto-width tables and CSS mask
+   sizing and positioning based on target applications. See the compatibility matrix for coverage.
+5. **Improve developer inspection.** `--inspect` produces a JSON snapshot, and `--devtools` adds a live
+   element picker, box model, computed styles and engine statistics. An attachable devtools protocol
+   remains open.
 
 ## Known scope limits
 
-- Rendrix is an application runtime, not a browser. It does not promise full HTML/CSS/JavaScript parity or
-  isolate hostile code; see [SAFETY.md](SAFETY.md).
-- The 3D scene API is experimental, not a full 3D engine. Media playback is not implemented.
-- Android and iOS support is experimental. CI emulator/simulator smoke checks do not replace device
-  validation; see [MOBILE.md](MOBILE.md).
-- Packaging targets beyond Windows x64 are compile-checked or cross-packaged, not all hardware-verified.
+- Rendrix is an application runtime with partial HTML, CSS and JavaScript coverage. See
+  [SAFETY.md](SAFETY.md) for the execution and permissions model.
+- The experimental GPU scene path supports instancing, shadows, PBR and static glTF. Animation and
+  skinning remain open.
+- Desktop audio and progressive H.264/MP4 video playback have landed. Mobile and web still lack a
+  video decoder, and fragmented MP4, HLS and subtitles remain open across targets.
+- Android and iOS support is experimental, with emulator and simulator smoke coverage. Device
+  validation remains open. See [MOBILE.md](MOBILE.md).
+- Packaging targets beyond Windows x64 have compile or cross-packaging coverage. See the
+  [release checklist](RELEASE_CHECKLIST.md) for hardware verification.
 
 ## Verification notes
 
-The compatibility matrix and tests beside the implementation are authoritative for feature support. CI
-configuration is in [.github/workflows/ci.yml](../.github/workflows/ci.yml). This review updated documentation
-against the checked-in source and release notes; it did not execute the test suite or manually run platform,
-screen-reader or browser checks. Do not infer a fresh pass/fail result from this page.
+The compatibility matrix and tests beside the implementation describe feature coverage. The
+[adapter guide](ADAPTERS.md) lists the recorded headless walkthroughs for React, Solid and Vue, including
+React's passing 16-step real-runtime matrix. Those adapter runs were local. See the
+[CI workflow](../.github/workflows/ci.yml) for the current automated checks and run the suites on
+the revision you are building for current results.

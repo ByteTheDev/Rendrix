@@ -1,0 +1,24 @@
+{
+  "$comment": [
+    "Byte budgets for the shipped rendrix-runtime, per packaging target. CI checks 'win32-x64' on",
+    "every run (scripts/check-binary-size.mjs, on the release build in the `runtime` job) and the",
+    "Android and iOS artifacts in their own legs; the release workflow checks each target it builds.",
+    "A target with no entry is reported with the number to record and passes, so adding a packaging",
+    "target is a follow-up rather than a red build. Budgets are measurement + 2% headroom; raise one",
+    "only in a PR that says what grew and why."
+  ],
+  "budgets": {
+    "win32-x64": {
+      "bytes": 21846866,
+      "measured": 21418496,
+      "date": "2026-12-12",
+      "note": "Release build on windows-latest (fat LTO + strip), measured 2026-12-12 on the tree carrying both causes: rusqlite compiles the bundled SQLite C source into every target (the ~1.88 MiB step measured 2026-12-11), and the Intl/ECMA-402 prelude adds its formatter plus 36,579 B of bundled CLDR data, all include_str!-embedded. 20.43 MiB, budget is the measurement + 2%."
+    },
+    "android-arm64": {
+      "bytes": 17054310,
+      "measured": 16719912,
+      "date": "2026-12-12",
+      "note": "librendrix_runtime.so built by scripts/build-mobile-runtime.mjs android-arm64 on ubuntu-latest, measured 2026-12-12 on the tree carrying both causes: rusqlite with the bundled SQLite C source (~1.99 MiB, measured 2026-12-11) and the Intl/ECMA-402 prelude with its 36,579 B of bundled CLDR data. 15.95 MiB, budget is the measurement + 2%."
+    }
+  }
+}

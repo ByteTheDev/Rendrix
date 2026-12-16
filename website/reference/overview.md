@@ -39,5 +39,5 @@ project/                         rendrix CLI (Node)                 rendrix-runt
    the DOM yourself.
 2. Only ES modules. `require`, CommonJS packages, `node:` imports and `http(s):` imports fail the build.
 3. Network, filesystem, notifications, global shortcuts and tray are denied unless `rendrix.json` grants them.
-4. Not every web API exists. `XMLHttpRequest`, `IndexedDB`, `<video>`, `<audio>`, `Intl` and `WebAssembly`
+4. Not every web API exists. `IndexedDB`, `<video>`, `<audio>`, `Intl` and `WebAssembly`
    are missing.

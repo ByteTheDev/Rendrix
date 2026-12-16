@@ -1,8 +1,398 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **`<video>` plays real-world files.** Three things a synthetic clip never exercises now work, each
+  proven against a real ffmpeg-encoded file and covered by a committed regression fixture
+  (`engine/crates/rendrix-media/tests/assets/`, <50 KB total): B-frames (presentation order comes from
+  the `ctts` composition offsets, so pictures are handed out at their real times and `duration` is the
+  last presentation time rather than the last sample in the file), rotation metadata (the `tkhd` matrix
+  turns phone-style portrait clips upright, and `videoWidth`/`videoHeight` report the displayed size),
+  and non-square pixels (a `pasp`-style ratio is recovered from `tkhd`'s stated presentation size and
+  the picture is resampled to square pixels, so a 2:1 clip displays twice as wide instead of squashed).
+  A seek into a B-frame stream returns the same pixels sequential playback would have shown.
+- **The audio format matrix is tested, not just claimed — and it found three bugs.** MP3,
+  AAC-in-MP4, FLAC and Ogg Vorbis each have a committed half-second fixture (silence, a tone burst,
+  silence) and tests for decode, stated duration, channel layout, a seek that lands in the burst and
+  one that lands in the silence, and an orderly end of stream. `tests/assets/README.md` holds the
+  ffmpeg command that regenerates every fixture. The fixes:
+  - MP4 duration comes from the edit list (`elst`) — the presentation length and the encoder's
+    priming — instead of the sample-table sum, so a 0.5 s AAC track reports 0.5 s rather than
+    0.557 s, and the priming samples are trimmed from playback.
+  - A decoded packet's channel layout now overrides the container/codec-parameter guess (symphonia
+    reports stereo for mono AAC), and the first packet is decoded during load so the element
+    reports the real `channels` before it creates its audio sink. Mono AAC-in-MP4 used to be
+    interpreted as stereo, halving its duration and corrupting the framing.
+  - Seeking at or past the end is an orderly end of stream (the element reaches `ended`) instead of
+    a `DecodeError`, on every container.
+- **A finished `<audio>`/`<video>` is no longer `paused`.** Reaching the end sets `ended` and leaves
+  `paused` false, as the web platform does, so `currentTime = 0.5` on a finished clip plays on
+  instead of doing nothing until `play()` is called. `pause()` on a finished element pauses it and
+  keeps `ended`.
+- **A real B-frame clip is pinned as painting while it plays**, not only after a seek: an element
+  test drives the committed `ramp_bframes.mp4` and asserts successive pictures reach the GPU.
+- **Linux and BSD: a GPU without Vulkan no longer stops the window opening.** The wgpu backend set for
+  desktops was `PRIMARY` (Vulkan, Metal, D3D12), which leaves out GL, so a machine whose only usable driver
+  is Mesa GL/EGL found no adapter. Linux and the BSDs now also enable GL (a working Vulkan GPU still wins,
+  wgpu ranks by device type), retry with a software adapter when no hardware one exists, and request only
+  the limits the adapter reports instead of always asking for the full desktop set. Unchanged on Windows
+  and macOS for any adapter that meets the defaults. Not run on a Linux GPU: the GL path is compile-checked
+  in CI only.
+
+### Performance
+- **Layout no longer pays two whole-tree walks it cannot use.** The `float`/`clear` re-arrange pass and
+  Taffy's mixed-`calc()` probe ran over every box on every layout; both now run only when some live
+  computed style actually floats, clears or carries a `calc()` dimension. The engine counts those styles
+  as they are written, replaced and freed (including `::before`/`::after`), so a float or `calc()`
+  appearing or disappearing later still re-arms the pass. Quiet-machine medians, five interleaved runs
+  against the previous build: a one-item text edit 4.44 → 4.01 ms, add/remove ten items 3.98 → 3.17 ms,
+  hover 2.04 → 1.74 ms, scroll 2.31 → 1.97 ms, resize 10.67 → 9.84 ms, idle 1.99 → 1.78 ms, with the
+  display list unchanged. See [docs/PERFORMANCE_AUDIT.md](docs/PERFORMANCE_AUDIT.md).
+- **The benchmark reports where layout time goes.** `npm run bench` now splits the layout column into
+  box generation and Taffy work, splits Taffy again into sync / solve / collect, and prints a `csv,` line
+  per scenario so runs can be diffed by parsing. On 1,000 items a one-item text edit spends 1.08 ms of
+  its 1.41 ms layout inside Taffy's own solve — re-solving the whole flex column, not the changed node.
+- **A memory soak driver exists.** `rendrix-runtime soak <app> --seconds N [--frame-ms MS]` runs an app's
+  frame loop headless for a fixed wall-clock span, so the soak in
+  [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) is reproducible; the first 30-minute run is
+  recorded in its results log.
+- **macOS: notification click and dismiss events survive extra windows.** Each window built its own
+  `UNUserNotificationCenter` setup and replaced the process-wide delegate; closing a `window.open` window
+  dropped the delegate (the center holds it weakly) and silenced events for all windows. One shared center
+  and delegate now serve every window. Compile-checked in CI only; never run on a Mac.
+- **`KeyboardEvent.code` for the Command / Windows key is `MetaLeft` / `MetaRight`.** The native shell
+  forwarded winit's debug name, `SuperLeft` / `SuperRight`, so a script checking `e.code === 'MetaLeft'`
+  (the Command key on macOS) never matched on any desktop. `key` was already `"Meta"`. Unit-tested on
+  the winit key table; a physical key press on macOS has not been observed.
+- **Linux: windows carry the application's name as their Wayland `app_id` / X11 `WM_CLASS`.** winit sets an
+  `app_id` only when asked and the shell never asked, so every Wayland window was anonymous: compositors
+  could not match a `.desktop` file, group windows in the taskbar or pick an icon. The id is the bundle name
+  restricted to desktop-file-id characters (`My App` → `My-App`). The slug is unit-tested; the compositor
+  side has not been observed on a Wayland desktop. Window icons are still not set (design gap, see the
+  report).
+- **Unix: packed programs are executable and self-update works across filesystems.** `rendrix-runtime pack`
+  wrote its output with mode 0644, so a program packed directly (not through `rendrix package`, which
+  already ran `chmod`) could not be launched on Linux or macOS; the output now inherits the runtime's
+  execute bits. `update.install` renamed the download straight from the temp directory over the running
+  executable, which fails with `EXDEV` wherever `/tmp` is a separate filesystem (tmpfs on most Linux
+  distributions) and only added the execute bit after the swap; it now copies next to the executable,
+  sets the mode first, and renames atomically. Covered by a unit test; the `EXDEV` case itself needs a
+  Linux machine with tmpfs `/tmp`.
+- **A timed-out swapchain acquire no longer loses the frame.** On `SurfaceError::Timeout` the driver returned
+  without presenting, but the engine had already consumed its display list, so nothing asked for the frame
+  again and the window could stay stale after being un-minimized or un-occluded (seen as a risk on
+  Wayland/Vulkan). It now requests a forced present. Compile-checked only; the timeout needs a compositor
+  that withholds buffers to reproduce.
+
+### Added
+- **Runnable adapter examples and a Vue 3 adapter (R5.1):** `examples/react-contacts` and
+  `examples/solid-contacts` are small but real apps — an async `fetch` of a bundled asset, a
+  filtered list, a detail pane and a validated form that adds and deletes contacts — built and
+  run through the CLI (`rendrix check` / `run --headless --script`). Each adapter's test suite
+  builds its example with the type-check on and replays its `e2e.json` in the real runtime, so
+  the examples are proof rather than decoration. `packages/vue-adapter` is a new **experimental**
+  package: a `createRenderer` custom renderer (`nodeOps` + `patchProp`) runs the pinned
+  `vue@3.5.24` runtime over Rendrix's real DOM, with `examples/vue-contacts` as its walk-through.
+  The Vue runtime is vendored from the self-contained browser ESM build because `vue`'s package
+  entry reads `process.env`. `docs/ADAPTERS.md` and the new Framework adapters section of
+  `docs/COMPATIBILITY.md` state the pinned version and the gaps for each adapter.
+- **JSX runtime per file:** a `.tsx`/`.jsx` source can choose its JSX runtime with a leading
+  `/** @jsxImportSource <pkg> */` comment, overriding the build's pinned `rendrix`. The import
+  the transform synthesizes (`<pkg>/jsx-runtime`) is now resolved and bundled like a written
+  one, which is what lets a React component file target `rendrix-react-adapter` under the CLI.
+Storage` is durable.** Local storage is one SQLite database per app
+  (`%LOCALAPPDATA%\Rendrix\<app>\storage.db`; `$XDG_DATA_HOME`/`~/.local/share` elsewhere) instead of
+  a JSON file rewritten on every write. Every mutation is a transaction on a WAL database with
+  `synchronous = FULL`, so a value is on disk before `setItem` returns: a process killed at any point
+  reads back exactly what it was told was saved, never a half-written file. A test spawns a child
+  that writes and then aborts mid-run, and a second process reads the values back. SQLite is compiled
+  from its bundled C source, so no system library is required on any target; `rusqlite` has no wasm32
+  backend, so the web target keeps its in-memory areas. 5 MiB per app, counted as UTF-8 bytes over
+  keys and values, is enforced with a `QuotaExceededError`, and `rendrix.store.quota` /
+  `rendrix.store.usage()` report the limit and current usage on every target. A pre-existing `localStorage.json` is
+  imported once and renamed `localStorage.json.imported`; a corrupt database or a refused write leaves
+  the app running and tells script instead of pretending it saved. New
+  [docs/STORAGE.md](docs/STORAGE.md) documents the file, the quota and the crash model.
+- **`XMLHttpRequest` (XHR 2.0).** `open`/`send`/`setRequestHeader`/`getResponseHeader`/
+  `getAllResponseHeaders`/`overrideMimeType`/`abort`, `readyState` 0 to 1 to 2 to 3 to 4 with
+  `readystatechange` and the `loadstart`/`progress`/`load`/`error`/`abort`/`timeout`/`loadend`
+  sequence (plus `xhr.upload` events when a body is sent), `responseType` `""`/`text`/`json`/
+  `arraybuffer`/`blob`, `status`/`statusText`/`responseURL`/`responseXML` and a configurable
+  `timeout`. It rides the same host request as `fetch`, so `permissions.network`, `data:` URLs and
+  bundled asset paths behave identically, and forbidden request headers are dropped as a browser
+  drops them. Gaps, all in the compatibility matrix: synchronous requests throw `NotSupportedError`
+  (they would stall the frame loop), the transport buffers so states 2 and 3 arrive with the body,
+  `responseType = "document"` is ignored, and workers still do not define XHR.
+
+- **3D: shadows, instancing and metallic/roughness PBR (R6.2).** The wgpu forward pass stops being
+  a Blinn-Phong demo:
+  - **Shadow maps.** `"shadows": true` (or `{enabled, mapSize, bias, point}`) renders the first
+    directional light into a single-cascade orthographic depth map fitted to the scene (2048² by
+    default, 3×3 PCF, one-texel normal offset) and the first point light into a cube map of
+    `mapSize/2` per face. The accuracy story is written down: a 2048 map over a 10-unit scene
+    resolves ~1 cm and softness is about one texel; there is no cascade split and no PCSS.
+  - **Instancing.** `meshes[].instances` draws N copies of one geometry from a single instance
+    buffer: 1000 boxes is one draw call where 1000 meshes are a thousand. The new
+    `benches/scene3d.rs` measures both and prints the draw counts (`last_3d_draws`).
+  - **PBR.** GGX metallic/roughness shading with Smith-Schlick visibility and Schlick Fresnel
+    replaces the flat Lambert+Blinn term, and the summed ambient light feeds an analytic
+    split-sum environment term so metal no longer reads black. Approximations are documented in
+    the shader and the matrix: no IBL probe or BRDF LUT, no area lights, no tonemapping/sRGB
+    encode.
+- **glTF 2.0 import.** `RendrixScene.loadGltf(host, file, {camera, lights, shadows})` loads a
+  `.glb` or a `.gltf` with embedded buffers into a GPU scene: static triangle meshes, the node
+  hierarchy as world matrices, `pbrMetallicRoughness` factors, base-colour textures (PNG/JPEG from a
+  `data:` URI or a bufferView), `emissiveFactor`, `alphaMode: BLEND` and `doubleSided`. Skinning,
+  morph targets, animation, glTF cameras/lights, sparse accessors, Draco/meshopt/KTX2 and external
+  `.bin` files are out of scope and are rejected or ignored with a named error.
+- **`mask-image` masks per pixel (R3.3).** The compositing layer now samples the mask image's
+  alpha across the box instead of folding the mask into one average opacity, so a gradient, a
+  shaped PNG or a mask that fades one edge masks exactly: a solid box under a half transparent
+  / half opaque mask paints two different colours instead of one. The mask covers the border box
+  (no `mask-size`/`mask-position`/`mask-repeat`/`mask-mode` yet), and an unresolved image
+  paints no mask.
+- **Accessibility: ARIA reflected to the AccessKit tree, incremental pushes (R2.1).** The tree now
+  reads the state authors actually write: `aria-expanded`, `aria-checked` (including `mixed`),
+  `aria-pressed`, `aria-selected`, `aria-disabled`, `aria-required`, `aria-invalid`, `aria-live`
+  (plus the implicit politeness of `status`/`alert`), `aria-level`, `aria-setsize`/`aria-posinset`,
+  `aria-current` and `aria-haspopup`, with `aria-labelledby`/`aria-describedby`/`aria-controls`/
+  `aria-activedescendant` exposed as node relations and `aria-describedby` carried as a description
+  instead of being flattened into the name. `<img alt="">` is decorative and no longer announced.
+  Repaints push a diff of the tree rather than the whole thing: a repaint that changes nothing sends
+  nothing, and flipping one `aria-expanded` sends that one node.
+- **Accessibility: focus management (R2.1).** `tabindex="-1"` elements take programmatic focus but
+  are no longer tab stops; `aria-modal="true"` traps Tab/Shift+Tab and pulls focus inside when it
+  opens; removing the focused element — or the dialog holding it — returns focus to the control that
+  held it before. `role="button"`-style elements respond to Enter and Space like the native controls
+  they imitate. `Document::focused()` reads a maintained field instead of scanning the tree.
+- **Accessibility: the engine-painted pickers are keyboard operable (R2.1).** The select popup is a
+  `listbox` of `option`s driven by arrows/Home/End with `aria-activedescendant`, Enter/Space
+  commits, Escape closes without committing, Tab closes and moves on, and the control reports
+  `aria-expanded`/`aria-controls` while it is open. The date picker is a modal `dialog` with a live
+  month label: it focuses the selected day, moves with the arrow keys, announces each day by its full
+  date, picks with Enter, and closes with Escape — both ways returning focus to the field. Escape
+  also dismisses the constraint-validation bubble.
+- **Web target: WebSockets.** The browser's own `WebSocket` now backs the host's socket surface,
+  because the native transport needs one OS thread per connection and wasm has none. The event
+  sequence is the native one — `open` (with the negotiated subprotocol), then `message`s, then one
+  `close` with the peer's code and reason (or a single `error` and a synthetic close when the
+  handshake fails) — and messages still enter script through the same 16-per-frame budget, so the
+  spill to the next tick behaves identically. Text and binary payloads both work (`binaryType`
+  controls the shape script sees), and `send`/`close` from script go straight to the browser
+  socket. The browser owns `Origin` for its own sockets, so the engine's synthetic origin is
+  ignored on this target.
+- **Web target: dedicated Workers.** `new Worker(...)` now runs the bundle module in a real browser
+  worker instead of answering `error` + `close`. Module resolution, liveness, `terminate()` and the
+  per-frame delivery cap are still the registry's, and `postMessage` keeps its
+  `structuredClone` semantics across the boundary, so a worker behaves the same as on desktop
+  apart from running on the browser's engine. Module workers get their bundle-relative imports
+  rewritten to blob URLs, since a worker created from a blob has no bundle directory to resolve
+  against. A worker's `console` output is not forwarded to the engine's console.
+- **Web target: `prefers-reduced-motion` and `prefers-contrast` follow the browser.** `matchMedia`
+  answers from the page's own media queries instead of an environment variable, updates when the
+  browser reports a change (a `change` event, no `resize`), and the same preference now re-filters
+  stylesheets, so `@media (prefers-reduced-motion: reduce)` matches. `prefers-contrast` is tracked
+  as `more`/`less`/`no-preference` rather than the previous single boolean.
+- **`Intl` over bundled CLDR data:** ECMA-402 formatting without ICU. `Intl.NumberFormat` covers
+  decimal, percent, currency (symbol/code/name, accounting negatives), compact notation, fraction and
+  significant digits, grouping and sign display; `DateTimeFormat` covers date/time styles and
+  component options with `formatToParts`; `PluralRules` (cardinal and ordinal), `RelativeTimeFormat`
+  and `Collator` (numeric, sensitivity, caseFirst, ignorePunctuation) complete the set, and
+  `String.prototype.localeCompare` plus `Number`/`BigInt`/`Date.prototype.toLocale*` route through
+  them in the window and in workers. Six locales ship — en-US, en-GB, de-DE, fr-FR, es-ES and ja-JP —
+  as a generated CLDR 48 subset costing 5.7 KB for en-US and 36 KB for all six, against 379 KB of
+  CLDR data for the formatjs polyfill alone. Deliberate gaps, reported rather than approximated: no
+  IANA time-zone database (named zones throw; `UTC`, fixed offsets and the system zone work), no
+  scientific notation, no `unit` style, no range formatting, and collation is a
+  Unicode-decomposition ordering without per-locale tailorings. Details: `docs/LOCALES.md`.
+- **`<video>` decodes H.264 in MP4 (R6.3):** a new `h264` feature on `rendrix-media` compiles Cisco's
+  OpenH264 from its C source (BSD-2-Clause; the same `cc` toolchain that already builds QuickJS and
+  `ring`, so no new build requirement) and demuxes the container with `mp4parse` (MPL-2.0, the parser
+  Firefox ships). A real file now paints pictures: `videoWidth`/`videoHeight` and `duration` come from
+  the track, pictures arrive on the playback clock the audio already uses, and `currentTime = t` restarts
+  at the nearest keyframe and rolls forward to the picture playing at `t`. Scope is deliberately narrow:
+  progressive MP4 only (no fragmented MP4, HLS, VP9/AV1/WebM or subtitles), one H.264 video track, and
+  seeking through the sample tables (`stts`/`stsc`/`stsz`/`stco`/`stss`). The feature is on for
+  Windows, macOS and Linux — the targets whose C toolchain is proven — and off on Android, iOS and wasm,
+  where `<video>` still plays its audio track and names the missing decoder. A file with no audio track
+  now plays too: a silent stream gives the clock (the sink's frame count) something to count. Tests
+  encode their own clip at test time with OpenH264 and write the MP4 by hand, so no binary fixture is
+  committed, and a corrupt or non-H.264 file is a decode error rather than a panic or a hang.
+- **`<video>` picture path (R6.3):** a decoded frame becomes the element's GPU texture
+  (`Engine::set_video_frame` → `Renderer::upload_video`, one texture per element however many frames
+  play) and paints through the same quad as `<img>`, so intrinsic size, `object-fit`, border radii,
+  clips and opacity all apply. The first picture re-solves layout once; later pictures are paint-only
+  (~3 µs median at 1280×720). A decode-ahead worker paces frames to the playback clock and drops late
+  ones. The decoder itself is the separate H.264 entry above.
+- Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
+- **Release cutting is one command:** `npm run release -- <version|major|minor|patch>` rewrites every
+  place the version lives (root, `packages/cli` and `packages/types` manifests, `[workspace.package]`,
+  the nine `rendrix-*` entries in `engine/Cargo.lock`, `bun.lock` and `rendrix.version` in the JS
+  prelude — sixteen tokens, and it fails rather than shipping one stale), regenerates the website
+  docs, verifies them, and commits `chore(release): X.Y.Z`. `--dry-run` prints the whole plan and
+  writes nothing; `--check` verifies agreement without touching anything.
+- **Tag-triggered npm publish:** `.github/workflows/release.yml` runs on `push: tags: ['v*']`, refuses a tag that disagrees with `packages/cli`'s version or with any
+  other version token, runs the CLI suite and `npm publish --provenance --access public`. A manual
+  dispatch does the same checks plus a `--dry-run` publish. Publishing needs the `NPM_TOKEN`
+  repository secret; see `docs/RELEASING.md`.
+- **CI caches compilation and shards the long legs:** `sccache` (GitHub Actions cache backend) plus
+  `Swatinem/rust-cache` for the cargo registry and target directory on every cargo leg, so the legs
+  that build the same crate graph share one another’s work instead of each starting cold. The engine
+  suite is split into two shards per OS (the wgpu pair and everything else), the Windows release build,
+  the CLI suite and the size check moved into their own job instead of running on all three desktop
+  legs, and the `x86_64-pc-windows-msvc` cross-compile leg is gone because it duplicated the Windows
+  engine leg. Superseded pull-request runs cancel instead of queueing behind the previous push.
+  A `wasm-check` leg now runs `cargo check --target wasm32-unknown-unknown -p rendrix-web`, which is the
+  first CI evidence the browser build has ever had — nothing built `rendrix-web` for wasm32 before, so it
+  could stop compiling on `main` unnoticed.
+- **Adapter suites in CI:** a new `adapters` job runs every `packages/*-adapter` test suite and then
+  replays each example's own `e2e.json` (`node scripts/e2e.mjs --all`), against the runtime binary
+  built by the `runtime` job rather than building a second one. React, Solid and any adapter added
+  later are covered by the directory glob; the suites previously ran nowhere and skipped themselves
+  for want of a runtime. `app-3d` is skipped there (`E2E_SKIP`): its walkthrough probes a pixel the scene draws,
+  and a CI runner only offers the Microsoft Basic Render Driver, so that check asserts nothing on it.
+- **Linux cross-compile legs pinned to `ubuntu-24.04`** with a retried cross-toolchain install: a
+  runner-image roll left `gcc-riscv64-linux-gnu` (and, in the same image, `libudev-dev`) unresolvable,
+  so that leg died in twelve seconds at apt before compiling anything.
+- **Binary size budget:** `size-budgets.json` records a byte budget per packaging target and
+  `scripts/check-binary-size.mjs` enforces it in CI, failing with the overage and naming the budget to
+  raise. An unbudgeted target is reported with the number to record rather than failing the build.
+- **Overlay inspector (R5.2):** `--devtools` (or `rendrix dev --devtools`) installs a panel in the
+  running app, toggled with F12 or Ctrl+Shift+I, with an element picker, the picked element’s box
+  model and computed style, and live engine statistics. It is fed by the same `inspector::snapshot` as
+  `--inspect`, requested at most ten times a second and only while the panel is open; a build started
+  without the flag installs no script and does no extra work per frame. The panel is ordinary DOM drawn
+  by the engine itself — no renderer changes — and its computed-style list shows only the properties
+  this engine implements.
+
+### Added
+- **Shrink-to-fit tables and `table-layout` (R3.3).** `width` accepts the `fit-content` keyword and
+  layout resolves it: a box takes `max(min-content, min(available, max-content))` measured from its
+  own content, and the pass re-lays the tree out only when a width actually moves, so documents
+  without one pay nothing. An auto-width `display: table` / `inline-table` now uses it, so a table is
+  as wide as its columns instead of filling its container, and a column's declared width is a
+  minimum it may still grow past. `table-layout: fixed` is implemented: columns come from `<col>`
+  and declared cell widths with no content floor, and the undeclared ones share the remaining width
+  equally.
+
+### Added
+- **Floats pack side by side, and shrink to their content (R3.3).** A float now takes the highest
+  line where its side has room beside the floats already placed, so several floats fit one line
+  until the block's width runs out instead of each one starting a new line below the last; a
+  float's top is never above an earlier float's top. `clear` still drops a box below every
+  preceding float on its side. An auto-width float shrinks to fit its content instead of sizing
+  like a block. What remains is the containing-block boundary: floats still do not narrow the
+  lines of a sibling block.
+
+### Added
+- **`writing-mode` lays text out in vertical columns (R3.3).** In `vertical-rl`/`vertical-lr` the
+  inline axis is the physical height: a paragraph takes its column length from the box's own
+  `height` (max-content when there is none) and its width is its columns, with a declared `width`
+  still winning as the block size. `TextMeasurer::measure` takes the inline limit in the content's
+  writing mode and answers the physical `(width, height)`, `rendrix-gfx`'s measurer transposes the
+  runs to match, and `getComputedStyle().writing-mode` reports the value. Glyphs inside a column
+  are still drawn on the horizontal baseline, so a vertical column reads sideways rather than
+  rotated; `text-orientation` and rotated vertical runs are the remaining gap.
+
+### Changed
+- **Local storage format.** `localStorage` moved from `localStorage.json` to `storage.db` (SQLite), and
+  the old file is imported on first start. Storage writes now fail loudly (`QuotaExceededError`,
+  `UnknownError`) instead of being silently dropped.
+
+### Fixed
+- **React adapter integration test (R5.1).** `packages/react-adapter`'s headless matrix now runs green,
+  all 16 steps. The failure was in the test, not the adapter: its first step asserted the `Suspense`
+  fallback, but the fixture's `lazy()` resolved from a microtask and the runtime settles pending
+  microtasks and timers in the frame a headless step runs, so the fallback was always replaced before
+  step 1 read the tree (`#sf` was `null`, which is where the `textContent` error came from). The
+  fixture now holds the module behind an explicit `resolveLazy()` that the script calls, so the
+  fallback is observable and the resolve path runs in order. The README and ROADMAP claims that the
+  adapter's real-runtime test fails are gone.
+
+## 0.5.4 — Audio playback, web fonts, float text wrap and validation bubbles
+
+### Added
+- **Audio playback.** `<audio>` (and the media half of `<video>`) now load, decode and play WAV, FLAC,
+  Ogg Vorbis, MP3 and AAC-in-MP4 through a new `rendrix-media` crate: pure-Rust decoding via symphonia
+  0.5 (MPL-2.0) and cpal output (Apache-2.0/MIT). The playback clock is the output device's
+  consumed-frame count, not a timer, so `currentTime` is monotonic while playing and lands exactly on a
+  seek target. Output goes through WASAPI, CoreAudio and ALSA on Windows, macOS and Linux desktop;
+  headless runs and tests use an in-memory sink and never open a device, and Android, iOS and the web
+  target build and run the clock but make no sound (a `play()` there reports an actionable `error`).
+  The element takes a bundled asset path, a `data:` URL or an `http(s)` URL (the last under
+  `permissions.network`) and implements `src`/`currentSrc`, `play`/`pause`/`load`, `currentTime`
+  (read and seek), `duration`, `volume`/`muted`/`loop`, `paused`, `ended`, `readyState`, `networkState`,
+  `error`, `canPlayType` and the `loadstart`/`loadedmetadata`/`canplay`/`canplaythrough`/`play`/`pause`/
+  `timeupdate`/`seeking`/`seeked`/`ended`/`error` events. `<video>` decodes no pictures yet:
+  `videoWidth`/`videoHeight` stay `0` and nothing is composited, because inline video still needs a
+  decoder decision. Approximations: no native controls widget, `play()` settles on the request rather
+  than on the first rendered frame, `timeupdate` fires every 0.25 s of media time, a seek is
+  sample-accurate only for PCM/WAV (other containers trim to the decoded packet), and resampling to the
+  device rate is linear interpolation. Linux builds now need `libasound2-dev`.
+- **Failed validation is visible.** `reportValidity()` (and a blocked `form.requestSubmit()`) now paints
+  a bubble anchored to the offending control, with the browser wording for the failing constraint in
+  `validationMessage`. It is engine-drawn in the app's palette, sits below the control or above it when
+  there is no room and always stays inside the viewport, disappears on the next `input` or `blur`, and
+  appears in the accessibility tree as an `alert` so the message is not lost to a screen reader.
+- `@font-face` now loads WOFF2 and WOFF files as well as TTF/OTF/TTC. Both containers are unpacked
+  back to SFNT in the engine (WOFF2: one Brotli-compressed table stream plus the `glyf`/`loca`
+  transform; WOFF1: per-table zlib), so shaping, measurement and the paragraph cache are unchanged
+  and a font that is already SFNT costs one 4-byte signature check. New dependencies:
+  `brotli-decompressor` (BSD-3-Clause) and `miniz_oxide` (MIT/Zlib), both pure Rust, so every
+  packaging target still builds.
+- **Floats take text with them.** A `float: left | right` box is now out of flow: the siblings after
+  it flow back up beside it, and the text in that block wraps around the float the way a browser
+  does — line boxes shorten next to the float, lines below it use the full width again, stacked
+  floats narrow successive bands, and the block's auto height follows its in-flow content. `clear`
+  still pushes boxes below preceding floats. Gaps: an explicit width is still required (auto-width
+  floats size like blocks) and floats pack only in the block direction (no side-by-side packing), and
+  text with `text-transform` does not wrap because the shaping offsets no longer map onto the source runs.
+- **Docs for people and for agents.** `rendrix docs [page] [--search words] [--json]` reads the
+  documentation in the terminal, `rendrix mcp` serves the same pages to agents as a read-only MCP server
+  over stdio (list pages, read a page, search), and `rendrix setup` / `rendrix mcp install --client
+  claude|cursor` add that server to Claude Code or Cursor after asking. `install.sh` and `install.ps1`
+  offer the same step, and `website/documentation.html` embeds every page as Markdown, so one `curl`
+  returns the whole documentation.
+
+### Changed
+- The README and landing page are back in line with the compatibility matrix: video pictures rather than
+  "video/audio playback" sit in the not-yet list, WOFF2 is no longer listed as missing, and the remaining
+  table and float gaps are the ones the matrix names.
+- `docs/COMPATIBILITY.md` records `cqw`/`cqh` container units as supported, which 0.5.3 shipped with a
+  layout test behind them.
+- Engine/CLI/types packages now report version `0.5.4`.
+  still pushes boxes below preceding floats.
+- **Media playback, audio half (`<audio>`, R6.3):** a new `rendrix-media` crate decodes audio in pure
+  Rust (symphonia: WAV, FLAC, Ogg Vorbis, MP3, AAC-in-MP4) and plays it through an `AudioSink` with two
+  backends — a real OS device (cpal: WASAPI, CoreAudio, ALSA) and an in-memory sink used by headless
+  runs and every test, so CI never opens audio hardware. `HTMLMediaElement`, `HTMLAudioElement` and
+  `HTMLVideoElement` exist with the web platform surface: `src` (bundled asset, `data:` URL or
+  `http(s)`), `play()` with spec promise rejections, `pause()`, `load()`, `currentTime`
+  (seek-accurate), `duration`, `volume`/`muted`/`loop`, `paused`, `ended`, `readyState`,
+  `networkState`, `error`/`MediaError`, `canPlayType`, and the `loadstart`/`loadedmetadata`/
+  `canplay`/`canplaythrough`/`play`/`pause`/`timeupdate`/`seeking`/`seeked`/`ended`/`error` events.
+  Playback time is driven by the output device's consumed frames, not a timer.
+- **`<video>` picture path (R6.3):** a decoded frame becomes the element's GPU texture
+  (`Engine::set_video_frame` → `Renderer::upload_video`, one texture per element however many frames
+  play) and paints through the same quad as `<img>`, so intrinsic size, `object-fit`, border radii,
+  clips and opacity all apply. The first picture re-solves layout once; later pictures are paint-only
+  (~3 µs median at 1280×720). A decode-ahead worker paces frames to the playback clock and drops late
+  ones. The decoder itself is the separate H.264 entry above.
+- Linux engine builds now need ALSA headers (`libasound2-dev`); CI installs them.
+
 ## 0.5.3 — Desktop services, mobile support, range input, table spans and container units
 
 ### Added
+- **Web target: `localStorage`/`sessionStorage` persist.** The browser's own storage now backs both
+  areas. Script stays synchronous — the host keeps a mirror of each area in memory — while the page
+  reads the real `localStorage`/`sessionStorage` once at mount (the snapshot that seeds the mirror)
+  and applies every write the engine reports on the next frame message. A value set with
+  `localStorage.setItem` survives a reload; `sessionStorage` survives that tab's reloads and goes
+  with the tab. The Web Storage API does not exist inside a Worker, which is where the engine runs,
+  so this is the only route to it. A page that refuses storage (sandboxed iframe, blocked
+  third-party data) starts with empty areas and stays in memory, and writes another tab makes are
+  not merged (`storage` events from other tabs are not forwarded).
 - **Android and iOS (experimental):** the runtime now builds for both; `rendrix package --target
   android-arm64|android-x64|android-armv7` produces a signed APK and `--target
   ios-arm64|ios-sim-arm64|ios-sim-x64` an `.app` (plus `.ipa` for devices). See `docs/MOBILE.md`.

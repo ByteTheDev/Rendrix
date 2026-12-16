@@ -24,12 +24,28 @@ mod worker;
 #[cfg(target_arch = "wasm32")]
 #[path = "worker_stub.rs"]
 mod worker;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "worker_stub.rs"]
+pub mod worker_stub;
 pub use worker::{WorkerEvent, WorkerRegistry, WORKER_MAX_PER_TICK};
+#[cfg(target_arch = "wasm32")]
+pub use worker::WorkerBackend;
 
 const EVENTS_JS: &str = include_str!("prelude/events.js");
 const DOM_JS: &str = include_str!("prelude/dom.js");
 const WEB_JS: &str = include_str!("prelude/web.js");
 const JSX_RUNTIME_JS: &str = include_str!("prelude/jsx-runtime.js");
+/// CLDR subset behind `Intl` and the locale-aware `toLocale*`/`localeCompare` hooks. The web target
+/// runs this prelude inside a Web Worker, where the host already has a complete `Intl`, so the data
+/// and formatter are left out of wasm builds rather than shipping a dataset they would not use.
+#[cfg(not(target_arch = "wasm32"))]
+const LOCALE_DATA_JS: &str = include_str!("prelude/locale-data.js");
+#[cfg(target_arch = "wasm32")]
+const LOCALE_DATA_JS: &str = "";
+#[cfg(not(target_arch = "wasm32"))]
+const INTL_JS: &str = include_str!("prelude/intl.js");
+#[cfg(target_arch = "wasm32")]
+const INTL_JS: &str = "";
 
 /// What the platform layer should do next.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -65,7 +81,19 @@ impl JsRuntime {
     /// Native runtime on the bundled QuickJS engine.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> Result<JsRuntime, JsError> {
-        Self::new_with_engine(engine, app_name, permissions, |host| Ok(Box::new(QuickJsEngine::new(host)?) as Box<dyn JsEngine>))
+        Self::build(engine, app_name, permissions, true)
+    }
+
+    /// A runtime with no durable storage and no data-directory side effects (tests and benchmarks).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn in_memory(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> Result<JsRuntime, JsError> {
+        Self::build(engine, app_name, permissions, false)
+    }
+
+    /// QuickJS is native-only: the web target supplies its own engine through [`JsRuntime::new_with_engine`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions, durable: bool) -> Result<JsRuntime, JsError> {
+        Self::new_with_engine_durable(engine, app_name, permissions, durable, |host| Ok(Box::new(QuickJsEngine::new(host)?) as Box<dyn JsEngine>))
     }
 
     /// Runtime on any [`JsEngine`]: `make_engine` receives the host the engine must route
@@ -76,9 +104,19 @@ impl JsRuntime {
         permissions: Permissions,
         make_engine: impl FnOnce(Rc<RefCell<DomHost>>) -> Result<Box<dyn JsEngine>, JsError>,
     ) -> Result<JsRuntime, JsError> {
-        let host = Rc::new(RefCell::new(DomHost::new(engine.clone(), app_name, permissions)));
+        Self::new_with_engine_durable(engine, app_name, permissions, true, make_engine)
+    }
+
+    fn new_with_engine_durable(
+        engine: Rc<RefCell<Engine>>,
+        app_name: &str,
+        permissions: Permissions,
+        durable: bool,
+        make_engine: impl FnOnce(Rc<RefCell<DomHost>>) -> Result<Box<dyn JsEngine>, JsError>,
+    ) -> Result<JsRuntime, JsError> {
+        let host = Rc::new(RefCell::new(DomHost::build(engine.clone(), app_name, permissions, durable)));
         let mut js: Box<dyn JsEngine> = make_engine(host.clone())?;
-        let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n}})(globalThis);");
+        let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n{LOCALE_DATA_JS}\n{INTL_JS}\n}})(globalThis);");
         js.eval_script("rendrix:prelude", &prelude)?;
         js.add_module("rendrix", "export default globalThis.rendrix; export const { version, quit, window, fs, clipboard, dialog, shell, update, globalShortcut, tray } = globalThis.rendrix;".to_string());
         js.add_module("rendrix/jsx-runtime", JSX_RUNTIME_JS.to_string());
@@ -257,6 +295,12 @@ impl JsRuntime {
 
     pub fn viewport_changed(&mut self) {
         self.call("__rendrix_viewportChanged", vec![]);
+    }
+
+    /// Accessibility preferences changed: `MediaQueryList` objects fire `change`, without a
+    /// `resize` (the layout did not move, only what it matches).
+    pub fn media_prefs_changed(&mut self) {
+        self.call("__rendrix_mediaPrefsChanged", vec![]);
         self.finish_task();
     }
 
@@ -288,8 +332,12 @@ impl JsRuntime {
             );
             self.finish_task();
         }
-        let events = self.host.borrow_mut().take_desktop_events();
-        for event in events {
+        // Media elements: feed the sinks, then fire this frame's load/playback events.
+        let media_events = self.host.borrow_mut().media_pump();
+        for (node, event) in media_events {
+            self.dispatch(event, Some(node), &serde_json::json!({}));
+        }
+        let events = self.host.borrow_mut().take_desktop_events();        for event in events {
             let (kind, id, detail) = match event {
                 DesktopEvent::Notification { id, kind } => ("notification", id, kind.name().to_string()),
                 DesktopEvent::Shortcut(name) => ("shortcut", 0, name),
@@ -317,7 +365,7 @@ impl JsRuntime {
         TickInfo {
             wants_frame: h.raf_requested,
             next_timer_ms,
-            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || h.desktop_events_queued(),
+            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || h.desktop_events_queued() || h.media.is_active(),
         }
     }
 
@@ -336,6 +384,12 @@ impl JsRuntime {
     /// Whether workers may fetch `http(s)` URLs (mirrors the bundle `network` permission).
     pub fn set_worker_network(&mut self, allow: bool) {
         self.workers.set_network(allow);
+    }
+
+    /// Route worker lifecycle to the platform's own Workers (the web target passes the browser's).
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_worker_backend(&mut self, backend: std::rc::Rc<dyn WorkerBackend>) {
+        self.workers.set_backend(backend);
     }
 
     /// Pump worker threads once: drain the main→worker outbox, then deliver up to

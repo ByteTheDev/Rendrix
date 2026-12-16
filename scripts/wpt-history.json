@@ -80,5 +80,106 @@
         "detail": "2/2"
       }
     ]
+  },
+  {
+    "date": "2026-12-09",
+    "revision": "99f9b9d",
+    "dirty": false,
+    "runtime": "rendrix-runtime.exe",
+    "built": "2026-12-09 22:52Z",
+    "pass": 17,
+    "total": 18,
+    "cases": [
+      {
+        "name": "table-2x2-grid",
+        "pass": true,
+        "detail": "4/4"
+      },
+      {
+        "name": "table-sections-caption-col",
+        "pass": false,
+        "detail": "2/4: rendrix-runtime: step 3 (expect): `Math.round(document.getElementById('b').getBoundingClientRect().x)` was 96, expected 100 |  | [expect] ok: (()=>{const c=document.getElementById('cap').getBoundingClientRect(),h=document.getElementById('h').getBoundingClientRect();return Math.round(h.y)>=Math.round"
+      },
+      {
+        "name": "table-explicit-roles",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "table-ua-defaults",
+        "pass": true,
+        "detail": "3/3"
+      },
+      {
+        "name": "float-left-pin",
+        "pass": true,
+        "detail": "3/3"
+      },
+      {
+        "name": "float-right-pin",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "clear-below-float",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "float-clear-computed",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "multicol-count-2",
+        "pass": true,
+        "detail": "5/5"
+      },
+      {
+        "name": "multicol-span-all",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "multicol-columns-shorthand",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "guard-flex-row",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "guard-grid-columns",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "guard-block-percent-padding",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "guard-absolute-position",
+        "pass": true,
+        "detail": "2/2"
+      },
+      {
+        "name": "table-auto-shrinks-to-columns",
+        "pass": true,
+        "detail": "3/3"
+      },
+      {
+        "name": "table-layout-fixed",
+        "pass": true,
+        "detail": "3/3"
+      },
+      {
+        "name": "float-side-by-side",
+        "pass": true,
+        "detail": "3/3"
+      }
+    ]
   }
 ]

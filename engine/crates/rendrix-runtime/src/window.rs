@@ -12,7 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 /// Phone/tablet shell: one full-screen window, touch input, on-demand soft keyboard.
@@ -37,6 +37,8 @@ struct WindowState {
     /// Screen-reader bridge. `Some` once the adapter is attached; updates are pushed only when
     /// assistive technology is active (`update_if_active`) and only on repainted frames.
     a11y: Option<Adapter>,
+    /// The tree handed to the adapter last, so a repaint only sends what changed.
+    a11y_cache: Option<rendrix_js::host::a11y::TreeCache>,
     /// A file drag is hovering this window (for `dragenter` vs `dragover` synthesis).
     hovered_file: bool,
     /// Soft keyboard / IME currently requested (mobile toggles it with the focused control).
@@ -59,6 +61,9 @@ struct App {
     dump: Option<(std::path::PathBuf, Instant)>,
     /// `RENDRIX_TRACE_EVENTS=1` prints every window event (debugging input).
     trace: bool,
+    /// `--devtools`: the overlay inspector, or `None` when it was not asked for. Its absence is
+    /// the zero-cost path: no overlay script, no poll, no snapshot.
+    devtools: Option<crate::devtools::Devtools>,
     /// D2 hot reload: mtime of the CLI sidecar file last consumed.
     hot_mtime: Option<std::time::SystemTime>,
     /// Desktop gamepads (`gilrs`); `None` when the OS backend is unavailable.
@@ -71,11 +76,11 @@ struct App {
 /// The event loop's user event type (AccessKit requests).
 pub type UserEvent = accesskit_winit::Event;
 
-pub fn run(bundle: AppBundle) -> Result<(), String> {
+pub fn run(bundle: AppBundle, devtools: bool) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     prepare_ios_environment();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| format!("event loop: {e}"))?;
-    run_event_loop(bundle, event_loop)
+    run_event_loop(bundle, event_loop, devtools)
 }
 
 /// The container root is read-only on iOS, so the default `~/.local/share` cannot hold
@@ -88,9 +93,9 @@ fn prepare_ios_environment() {
 }
 
 /// Drive an already-built event loop (Android builds it around its `AndroidApp` handle).
-pub fn run_event_loop(bundle: AppBundle, event_loop: EventLoop<UserEvent>) -> Result<(), String> {
+pub fn run_event_loop(bundle: AppBundle, event_loop: EventLoop<UserEvent>, devtools: bool) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App { bundle, windows: HashMap::new(), mods: ModifiersState::empty(), error: None, start: Instant::now(), frames: 0, a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
+    let mut app = App { bundle, windows: HashMap::new(), mods: ModifiersState::empty(), error: None, start: Instant::now(), frames: 0, a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), devtools: devtools.then(crate::devtools::Devtools::new), dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
     app.a11y_proxy = Some(event_loop.create_proxy());
     event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
     match app.error.take() {
@@ -119,12 +124,58 @@ fn dom_key(key: &Key) -> String {
     }
 }
 
-fn translate_key(ev: &KeyEvent, mods: ModifiersState) -> KeyInput {
-    let code = match ev.physical_key {
+/// `KeyboardEvent.code`. winit names the specification's `MetaLeft`/`MetaRight` (the Windows key,
+/// Command on macOS) `SuperLeft`/`SuperRight`; every other `KeyCode` variant already matches.
+fn dom_code(key: PhysicalKey) -> String {
+    match key {
+        PhysicalKey::Code(KeyCode::SuperLeft) => "MetaLeft".into(),
+        PhysicalKey::Code(KeyCode::SuperRight) => "MetaRight".into(),
         PhysicalKey::Code(c) => format!("{c:?}"),
         PhysicalKey::Unidentified(_) => "Unidentified".into(),
-    };
+    }
+}
+
+fn translate_key(ev: &KeyEvent, mods: ModifiersState) -> KeyInput {
+    let code = dom_code(ev.physical_key);
     KeyInput { key: dom_key(&ev.logical_key), code, text: ev.text.as_ref().map(|t| t.to_string()), repeat: ev.repeat, mods: mods_of(mods) }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn command_and_windows_keys_use_the_dom_meta_names() {
+        assert_eq!(dom_code(PhysicalKey::Code(KeyCode::SuperLeft)), "MetaLeft");
+        assert_eq!(dom_code(PhysicalKey::Code(KeyCode::SuperRight)), "MetaRight");
+        assert_eq!(dom_code(PhysicalKey::Code(KeyCode::KeyA)), "KeyA");
+        assert_eq!(dom_code(PhysicalKey::Code(KeyCode::ControlLeft)), "ControlLeft");
+    }
+}
+
+/// The application identity a Linux window manager sees: Wayland's `app_id` and X11's `WM_CLASS`.
+/// Compositors match it to a `.desktop` file to pick the icon, name and taskbar grouping; winit
+/// sets no `app_id` at all unless asked, which leaves every Wayland window anonymous. Restricted to
+/// the characters a desktop-file id allows.
+#[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))), allow(dead_code))]
+fn desktop_app_id(name: &str) -> String {
+    let id: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect();
+    let id = id.trim_matches('-');
+    if id.is_empty() { "rendrix-app".into() } else { id.to_string() }
+}
+
+#[cfg(test)]
+mod app_id_tests {
+    use super::*;
+
+    #[test]
+    fn names_become_desktop_file_ids() {
+        assert_eq!(desktop_app_id("My App"), "My-App");
+        assert_eq!(desktop_app_id("  notes.v2  "), "notes.v2");
+        assert_eq!(desktop_app_id("café ☕"), "caf");
+        assert_eq!(desktop_app_id("☕☕"), "rendrix-app");
+        assert_eq!(desktop_app_id(""), "rendrix-app");
+    }
 }
 
 fn cursor_icon(c: Cursor) -> CursorIcon {
@@ -239,6 +290,12 @@ impl App {
     fn create_window_state(&mut self, event_loop: &ActiveEventLoop, width: u32, height: u32, title: &str, script_id: Option<u32>) -> Result<WindowId, String> {
         // AccessKit requires the adapter to exist before the window is shown for the first time.
         let attrs = WindowAttributes::default().with_visible(false).with_title(title).with_inner_size(LogicalSize::new(width as f64, height as f64));
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            let id = desktop_app_id(&self.bundle.name);
+            attrs.with_name(id.clone(), id)
+        };
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("create window: {e}"))?);
         let id = window.id();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: rendrix_gfx::context::default_backends(), ..Default::default() });
@@ -281,8 +338,11 @@ impl App {
         let a11y = self.a11y_proxy.clone().map(|proxy| Adapter::with_event_loop_proxy(event_loop, &window, proxy));
         window.set_visible(true);
         window.request_redraw();
-        self.windows.insert(id, WindowState { window, surface: Some(surface), instance, config, renderer, session, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: false, a11y });
+        self.windows.insert(id, WindowState { window, surface: Some(surface), instance, config, renderer, session, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: false, a11y, a11y_cache: None });
         let state = self.windows.get_mut(&id).expect("just inserted");
+        if let Some(d) = self.devtools.as_mut() {
+            d.install(&mut state.session)?;
+        }
         if MOBILE {
             state.session.set_max_touch_points(5);
         }
@@ -363,7 +423,13 @@ impl App {
         if MOBILE {
             refresh_safe_area(state);
         }
+        // The overlay ticks before the frame so its DOM changes are laid out and painted in
+        // this same frame. It only pulls a snapshot while the panel is open.
+        let repaint = self.devtools.as_mut().is_some_and(|d| d.tick(&mut state.session));
         let info = state.session.frame();
+        if repaint {
+            state.window.request_redraw();
+        }
         if info.quit {
             event_loop.exit();
             return;
@@ -400,7 +466,13 @@ impl App {
                     state.window.request_redraw();
                     return;
                 }
-                Err(wgpu::SurfaceError::Timeout) => return,
+                // No image was free in time (occluded or minimized on some compositors). The display
+                // list was already consumed, so ask for a forced present instead of losing the frame.
+                Err(wgpu::SurfaceError::Timeout) => {
+                    self.frames = 0;
+                    state.window.request_redraw();
+                    return;
+                }
                 Err(e) => {
                     self.error = Some(format!("surface: {e}"));
                     event_loop.exit();
@@ -412,6 +484,9 @@ impl App {
                 let engine = state.session.engine.borrow();
                 for img in engine.take_image_uploads() {
                     state.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
+                }
+                for frame in engine.take_video_uploads() {
+                    state.renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
                 }
                 // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
                 for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
@@ -442,11 +517,13 @@ impl App {
                 }
             }
         }
-        // Fresh display list → push the accessibility tree, but only while AT is listening.
+        // Fresh display list → push the accessibility tree, but only while AT is listening, and
+        // only the nodes whose semantics changed since the last push.
         if info.repainted {
             if let Some(adapter) = state.a11y.as_mut() {
-                let update = rendrix_js::host::a11y::build_tree(&state.session.js.host.borrow());
-                adapter.update_if_active(|| update);
+                if let Some(update) = rendrix_js::host::a11y::update(&state.session.js.host.borrow(), &mut state.a11y_cache) {
+                    adapter.update_if_active(|| update);
+                }
             }
         }
         if info.continuous {
@@ -712,11 +789,13 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
         match event.window_event {
             accesskit_winit::WindowEvent::ActionRequested(req) => self.a11y_action(event.window_id, req),
             accesskit_winit::WindowEvent::InitialTreeRequested => {
-                // A platform adapter wants the tree now instead of on the next repaint.
+                // A platform adapter wants the whole tree now instead of on the next repaint.
                 if let Some(state) = self.windows.get_mut(&event.window_id) {
+                    state.a11y_cache = None;
                     if let Some(a) = state.a11y.as_mut() {
-                        let update = rendrix_js::host::a11y::build_tree(&state.session.js.host.borrow());
-                        a.update_if_active(|| update);
+                        if let Some(update) = rendrix_js::host::a11y::update(&state.session.js.host.borrow(), &mut state.a11y_cache) {
+                            a.update_if_active(|| update);
+                        }
                     }
                 }
             }

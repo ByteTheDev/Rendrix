@@ -73,14 +73,15 @@ Cross-compiling the engine for the extra Linux architectures needs the matching 
 bindings for all three triples, so no libclang step is involved. On Debian/Ubuntu:
 
 ```sh
-sudo apt-get install gcc-arm-linux-gnueabihf libudev-dev  # or gcc-i686-linux-gnu / gcc-riscv64-linux-gnu
+sudo apt-get install gcc-arm-linux-gnueabihf libudev-dev libasound2-dev  # or gcc-i686-linux-gnu / gcc-riscv64-linux-gnu
 export CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
 export PKG_CONFIG_ALLOW_CROSS=1                          # gilrs' libudev-sys build script probes pkg-config
 cargo check --target armv7-unknown-linux-gnueabihf -p rendrix-runtime --manifest-path engine/Cargo.toml
 ```
 
-`cargo check` runs build scripts but never links, so the host's pkg-config metadata satisfies libudev.
+`cargo check` runs build scripts but never links, so the host's pkg-config metadata satisfies libudev and
+ALSA (`libasound2-dev`, needed by the audio backend of `rendrix-media`).
 On a Windows or macOS host there is no practical way to install the Linux cross C compilers, so those
 checks are owned by the `linux-cross-compile` CI job (`.github/workflows/ci.yml`).
 

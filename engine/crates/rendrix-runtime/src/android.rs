@@ -33,7 +33,7 @@ fn run(app: AndroidApp) -> Result<(), String> {
     }
     let bundle = load_bundle(&app)?;
     let event_loop = EventLoop::<UserEvent>::with_user_event().with_android_app(app).build().map_err(|e| format!("event loop: {e}"))?;
-    window::run_event_loop(bundle, event_loop)
+    window::run_event_loop(bundle, event_loop, false)
 }
 
 fn load_bundle(app: &AndroidApp) -> Result<AppBundle, String> {

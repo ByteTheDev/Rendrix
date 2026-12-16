@@ -17,9 +17,9 @@ const HELP = `rendrix ${VERSION}: build native apps with TypeScript, DOM and CSS
 
 Usage:
   rendrix init <dir> [--name N] [--template T]      create a new project (templates: ${templateNames().join(', ')})
-  rendrix dev [dir]                                 build, run, and rebuild on every change
+  rendrix dev [dir] [--devtools]                    build, run with the overlay inspector, and rebuild on change
   rendrix build [dir] [--out file] [--no-typecheck] [--check-js] compile to a .rdxapp bundle
-  rendrix run [dir]                                 build and run once
+  rendrix run [dir] [--devtools]                    build and run once
   rendrix check [dir] [--check-js]                  type-check only
   rendrix package [dir] [--out file] [--runtime P] [--target TRIPLE] [--icon FILE] [--installer none|nsis|zip|tarball] [--sign] [--manifest file] [--manifest-key key.pem] [--publish-url url] [--app-version x.y.z]
   build a standalone executable, .app bundle (macOS) or tarball (Linux)
@@ -75,6 +75,7 @@ function parse(argv) {
     else if (a === '--publish-url') opts.publishUrl = argv[++i];
     else if (a === '--app-version') opts.appVersion = argv[++i];
     else if (a === '--headless') opts.runtimeArgs.push(a);
+    else if (a === '--devtools') opts.runtimeArgs.push(a);
     else if (['--screenshot', '--script', '--size', '--scale'].includes(a)) {
       const v = argv[++i];
       opts.runtimeArgs.push(a, v);

@@ -15,10 +15,15 @@ machine only; macOS/Linux have not been measured.
 
 ## Executive summary
 
-- **Interactive scenarios fit a 60 FPS budget (16.7 ms).** Across the runs recorded below, hover is ~1.0–1.8 ms, scrolling ~1.2–4.5 ms, and DOM mutations ~4.4–8.4 ms; 120 FPS (8.3 ms) is met for hover and usually for scrolling, but not for mutations.
+- **Interactive scenarios fit a 60 FPS budget (16.7 ms).** Quiet-machine medians (2026-12-10): hover
+  1.74 ms, scroll 1.97 ms, a one-item text edit 4.01 ms, add/remove of ten items 3.17 ms, viewport resize
+  9.84 ms. 120 FPS (8.3 ms) is met for hover and scrolling; mutations are not under the 3 ms goal, and the
+  remaining cost is Taffy re-solving the changed item's siblings — see the 2026-12-10 section.
 - **The old whole-tree bottleneck is fixed.** Incremental box generation, stylesheet/`RuleSet` caching and viewport-dependency pruning landed; the remaining mutation cost is the Taffy re-solve plus `InlineContent::key` rehashing, not full box-tree rebuilds.
 - **Viewport resize is no longer the worst case** (7.8–10.1 ms in later runs, down from ~36–39 ms): CSS restyle is ~0.35–0.40 ms when no media-dependent rules changed; the residual is Taffy re-solving 9,009 nodes.
-- **Cold-start numbers in the early tables are stale.** A disk font-database cache and LRU glyph atlas landed after them; two re-measurement attempts on 2026-11-16 were contaminated by concurrent builds and discarded. A concurrent-load re-measurement plus cold-start cuts on 2026-11-22 reported an 81.0 ms first frame (goal `< 200 ms` met **in those runs**) — see "Cold start re-measured and cut" below. A quiet-machine absolute is still pending.
+- **Cold start, measured quietly, is 99.5 ms to first frame** (median of 5 runs on a machine with no
+  other compiler running, 2026-12-10; startup 454.3 ms). The earlier 81.0 ms figure was taken under
+  concurrent load and is superseded — see "Quiet-machine baseline" below. Goal `< 200 ms`: met.
 - **Idle applications do no work** (no timer/animation/pending change → no frame); an idle frame is GPU-only when one is produced.
 - **Executable size:** ~13.8 MB was a historical *packaged app* figure from an older thin-LTO profile. The current profile (fat LTO, one codegen unit, stripped symbols) produced a bare Windows `rendrix-runtime.exe` of 15,877,632 bytes (15.14 MB) on 2026-11-16; no like-for-like A/B of the two profiles exists. See [PERF_BINARY_SIZE.md](PERF_BINARY_SIZE.md). GPU instance buffer grows to the next power of two.
 
@@ -350,12 +355,92 @@ quietly before publishing absolutes.
 - Rust unit tests in crates include micro-level assertions but no timing benchmarks (`#[bench]` absent).
 - CLI tests measure build times incidentally (~20–600 ms) but are not performance benchmarks.
 
+## Quiet-machine baseline, mutation attribution and two whole-tree walks removed (2026-12-10, RENA-15)
+
+**Conditions.** Windows 11, RTX 3060, Vulkan, 1000x700 @1x, commit `eafa28a` plus this change, release
+build, `CARGO_BUILD_JOBS=2`, **no other compiler running** (`tasklist | findstr rustc.exe` empty for the
+whole sequence). The box had been under three concurrent builds for ~50 minutes before this window, so
+this is the first genuinely quiet run of the benchmark in this tree. Five baseline and five optimised
+runs were **interleaved** (baseline, optimised, baseline, …) so both sides share the same load and
+thermal state; medians of the five below. The two binaries are otherwise identical apart from this
+change.
+
+### Where a mutation actually spends its time
+
+The bench table now splits the `layout` column into `box` (box generation) and `taffy` (Taffy sync +
+solve), and `taffy` again into `sync` (box→Taffy conversion), `solve` (Taffy's own compute) and
+`collect` (geometry re-read). It also prints a `csv,` line per scenario so runs can be compared by
+parsing rather than by eye.
+
+Before this change, on a quiet machine, "change text of 1 item" at 1,000 items / 9,009 nodes cost
+**4.44 ms** total, split as: layout 1.91 (box 0.14 + Taffy 1.77, of which solve 1.31), paint 0.22,
+GPU 0.84, and ~1.3 ms of frame envelope that is not engine work at all.
+
+Two corrections to earlier sections of this document:
+
+- **`InlineContent::key` rehashing is not a cost.** The key is memoized per `InlineContent`
+  (`OnceLock`, `rendrix-layout/src/lib.rs`), so a frame hashes at most once per text item it rebuilds —
+  one item here. The earlier claim that it was part of the residual was never measured and is wrong.
+- **The residual is the Taffy solve, and it scales with the number of *siblings* of the change, not
+  with the number of changed nodes.** One text edit deep in a row re-solves the whole 1,000-item flex
+  column: measured solve time is 0.16 ms at 100 items, 1.03 ms at 1,000 and 4.32 ms at 3,000.
+
+### What changed
+
+Two post-passes ran on every layout and walked the entire box tree even when they provably could not
+change anything:
+
+1. The `float`/`clear` re-arrange pass (`apply_float_clear`), which now runs only when some live
+   computed style actually floats or clears.
+2. Taffy's mixed-`calc()` probe (`has_calc_in_tree`), which now runs only when some live computed style
+   carries a `calc()` dimension.
+
+Both conditions are counted as styles are written, replaced and retired (`Engine::style_floats` /
+`Engine::style_calcs`, incremented in `restyle_subtree` including `::before`/`::after`, decremented when
+a style is replaced, freed or detached). The counts are exact, not a heuristic: the passes still run
+whenever a float, a clear or a `calc()` exists anywhere, and a float added or removed several frames
+later re-arms or retires them. `float_and_calc_style_counters_gate_the_post_passes` and
+`float_added_later_still_re_arranges` pin that behaviour.
+
+### Before / after (medians of 5 interleaved runs each)
+
+| Scenario | before ms | after ms | Δ | after: layout (of which Taffy) | paint | GPU |
+|---|---:|---:|---:|---:|---:|---:|
+| Idle frame | 1.99 | **1.78** | −11% | 0.00 | 0.00 | 0.74 |
+| Toggle a class on 1 item | 2.68 | **2.36** | −12% | 0.25 (0.00) | 0.20 | 0.79 |
+| Change text of 1 item | 4.44 | **4.01** | −10% | 1.41 (1.08) | 0.22 | 0.84 |
+| Hover change | 2.04 | **1.74** | −15% | 0.00 | 0.00 | 0.75 |
+| Scroll one notch | 2.31 | **1.97** | −15% | 0.01 | 0.17 | 0.76 |
+| Add + remove 10 items | 3.98 | **3.17** | −20% | 0.82 (0.62) | 0.20 | 0.78 |
+| Viewport resize | 10.67 | **9.84** | −8% | 6.82 (6.82) | 0.22 | 0.86 |
+| JS `classList.toggle` | 2.31 | **2.15** | −7% | 0.16 (0.00) | 0.18 | 0.77 |
+
+Every scenario improved and none regressed, which is what removing work that scales with node count
+should look like. The display list is unchanged (119 items / 1 batch / 773 instances).
+
+### Honest status of the `< 3 ms` mutation goal
+
+**Not met.** A one-item text edit is 4.01 ms median after this change (3.17 ms for add/remove of ten
+items). Of those 4.01 ms, 1.08 ms is Taffy re-solving the 1,000-item flex column, 0.84 ms is GPU
+submission, and ~1.3 ms is `frame()` envelope (JS tick, `after_layout`, pointer bookkeeping) that no
+layout work touches. Removing the re-solve is not a local change: Taffy 0.9 clears the caches of every
+ancestor when any descendant is marked dirty, and re-runs a dirty flex container's algorithm over all of
+its children, so a deep edit re-solves the container no matter how small the change is. It needs either
+a set of `compute_child_layout`-level defensive caches upstream, or a vendored patch — a dependency
+decision, not an implementation detail.
+
+### Quiet cold start
+
+Same window, same binary: **first frame 99.5 ms median** (samples 91.5, 92.1, 99.5, 100.5, 118.0),
+**startup 454.3 ms median** (409.5–526.3). This replaces the 81.0 ms concurrent-load figure as the
+number to quote for this machine: the goal (`< 200 ms`) is met with margin, and the quiet number is
+*larger* than the loaded one because the loaded runs had a warmer font cache, not a faster frame.
+
 ## What has not been measured
 
 - macOS/Linux performance (untested platform).
-- A quiet-machine cold-start absolute. The startup breakdown instrumentation exists and was run under
-  concurrent load on 2026-11-22 (restyle 24.8 ms, first Taffy layout 14.5 ms, prewarm 37.2 ms, font DB
-  14.7 ms); no quiet-machine equivalent has been recorded.
+- A quiet-machine *phase* breakdown of cold start: the total and first frame are now quiet (99.5 ms /
+  454.3 ms, 2026-12-10) but the per-phase rows in `StartupBreakdown` were not captured in that window.
 - Large-interface scaling beyond 9009 nodes.
 - Text shaping cost isolated (paragraph hit/miss Criterion benches exist; no published machine medians here).
 - GPU memory / atlas pressure (`Renderer::atlas_evictions()` is public, but the harness does not report it).

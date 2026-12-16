@@ -71,13 +71,18 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   timers, `requestAnimationFrame`, TypeScript and TSX compiled at build time, source maps and a 5 s/task
   execution-budget interrupt for runaway scripts. Dedicated Workers run in their own threads.
 * **DOM and events.** Node/Element/Document APIs, selectors (including `:has()` and `:focus-visible`),
-  forms with undo, constraint validation and pickers, text editing, capture/bubble events driven by real OS
+  forms with undo, constraint validation that paints a message bubble on a failed submit, and pickers,
+  text editing, capture/bubble events driven by real OS
   input, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, Shadow DOM, custom elements,
   `Range`/`Selection`, `contenteditable` and native file drag-and-drop.
 * **CSS.** Cascade, specificity, inheritance, `var()`, media queries, `@supports`, `@layer`, `@container`,
   nesting, `@import`, transitions, keyframes, transforms, gradients, shadows, flexbox, grid, positioning,
-  overflow/scrolling, filters, `backdrop-filter`, `clip-path` and text effects. Tables, floats and
-  multi-column are grid-like approximations; see the matrix for exact gaps.
+  overflow/scrolling, filters, `backdrop-filter`, `clip-path` and text effects. Floats are out of flow
+  and text flows around them: line boxes shorten beside a `float: left | right`, lines below it use the
+  full width again, and stacked floats narrow successive bands (auto-width floats, side-by-side packing
+  and crosses between containing blocks are still missing). Tables and multi-column remain grid-like
+  approximations. `@font-face` takes bundled TTF, OTF and TTC as well as WOFF and WOFF2, which are
+  unpacked to SFNT inside the engine. See the matrix for exact gaps.
 * **Rendering.** SDF rounded-rect/border/shadow shader, persistent glyph atlas, display list with culling,
   clipping and 2D transforms, a shared atlas that batches small images into one draw, offscreen compositing
   layers (isolated group opacity, separable Gaussian blur, real backdrop-filter), high-DPI, Canvas 2D
@@ -87,22 +92,22 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   ([measurements](docs/PERFORMANCE_AUDIT.md), single-machine observations).
 * **Web APIs.** `fetch` (with a cookie jar and `FormData`), `WebSocket`, `URL`, `localStorage`,
   `AbortController`, `TextEncoder`/`Decoder`, `matchMedia`, `structuredClone`, `crypto.getRandomValues`
-  and `crypto.subtle.digest`, images, clipboard and native dialogs.
+  and `crypto.subtle.digest`, `<audio>` playback (WAV, FLAC, Ogg Vorbis, MP3 and AAC-in-MP4 through a
+  pure-Rust decoder, clocked by the output device's consumed frames rather than a timer), images,
+  clipboard and native dialogs.
 * **Application platform.** winit window, DPI, multi-window, OS file dialogs, IME, clipboard,
   drag-and-drop, an AccessKit accessibility bridge, update checks, signing helpers, headless scripted
   testing (`--headless --script`, `--inspect`, `--screenshot`, `--pdf`, `--frame-dir`) and a frame benchmark.
 * **Developer ecosystem.** `init/dev/build/run/check/package/render/doctor`, state-preserving hot reload,
-  a direct-DOM JSX runtime, a Solid adapter and an experimental WebAssembly target (`rendrix-web`) that runs
+  a direct-DOM JSX runtime, React/Solid/Vue adapters that run the real framework on this DOM
+  (each with a runnable example app) and an experimental WebAssembly target (`rendrix-web`) that runs
   the same engine in a browser Worker with the browser's own JS engine.
 
-Known gaps include full browser parity, manual screen-reader and macOS/Linux GPU-visible validation,
-browser verification of the WebGL2 fallback, browser-backed WebSocket/Workers/storage on the web target,
-Service Workers, XHR, IndexedDB, video/audio playback, canvas WebGPU, full table/float fidelity, vertical
-text layout, WOFF2 and complex masks. `writing-mode` is parsed and used for selected CSS behavior (including
-container units and range inputs), but it does not provide vertical text layout. The experimental React
-adapter's integration test has been reported as failing; see [the roadmap](docs/ROADMAP.md) for its current
-verification status. Rendrix is not a browser and makes no browser-compatibility claim. See the
-[compatibility matrix](docs/COMPATIBILITY.md) for feature-level status and test evidence.
+Known gaps include manual screen-reader and macOS/Linux GPU-visible validation, a WebGL2 fallback run
+in a browser without WebGPU, Service Workers, IndexedDB and a WebGPU canvas context. Remaining CSS gaps
+include percentage columns in auto-width tables, floats spanning containing blocks, rotated vertical
+glyph runs and mask sizing and positioning. See the [compatibility matrix](docs/COMPATIBILITY.md) for
+feature-level status and test evidence and the [roadmap](docs/ROADMAP.md) for verification priorities.
 
 ## Repository
 
@@ -111,13 +116,15 @@ verification status. Rendrix is not a browser and makes no browser-compatibility
 | `engine/` | Rust workspace: `rendrix-css`, `-dom`, `-layout`, `-gfx`, `-core`, `-js`, `-runtime`, `-web` |
 | `packages/cli/` | The `rendrix` command (Node): build pipeline, packaging, templates, tests |
 | `packages/types/` | TypeScript declarations and JSX types (`rendrix`, `rendrix/jsx-runtime`) |
+| `packages/react-adapter/` | `react-reconciler` host config for React 19 on the Rendrix DOM, with integration coverage documented in the [adapter guide](docs/ADAPTERS.md) |
 | `packages/solid-adapter/` | Solid reactivity adapter that renders on the Rendrix DOM |
-| `packages/react-adapter/` | Experimental `react-reconciler` adapter; integration status is tracked in the [roadmap](docs/ROADMAP.md) |
+| `packages/vue-adapter/` | Experimental `createRenderer` adapter: Vue 3 on the Rendrix DOM |
+| `examples/react-contacts/`, `examples/solid-contacts/`, `examples/vue-contacts/` | A list/detail/form app per adapter, each with a scripted headless walk-through |
 | `examples/app-counter/` | The milestone application and its scripted end-to-end test |
 | `examples/app-3d/` | 3D scene example |
 | `website/` | Marketing site, in-page documentation tabs (synced from `docs/`) and the full documentation page (`documentation.html`, built from `packages/cli/docs/` by `node website/build-docs.mjs`) |
 | `video/` | Optional Remotion project that renders launch videos from the Render/frame-sequence pipeline (not part of the engine) |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [mobile](docs/MOBILE.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [adapters](docs/ADAPTERS.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [mobile](docs/MOBILE.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
 
 Earlier versions of this project compiled a static HTML subset to a native view tree and shipped an Electron
 compatibility layer. That direction was replaced; the old code remains in git history

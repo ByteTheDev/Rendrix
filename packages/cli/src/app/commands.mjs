@@ -100,9 +100,11 @@ export async function run(dir, opts = {}) {
 
 export async function pack(dir, opts = {}) {
   const target = resolveTarget(opts.target);
+  const version = await appVersion(path.resolve(dir), opts);
+  // Linux packaging recursively clears a staging directory named with this version.
+  if (/[\\/]/.test(version)) throw new BuildError('Invalid app version: path separators are not allowed');
   const { bundle, project } = await build(dir, { ...opts, out: opts.bundleOut });
   const rt = opts.runtime || needRuntime(target);
-  const version = await appVersion(project.dir, opts);
   const icon = await resolveIcon(project.dir, opts.icon);
   const dist = path.join(project.dir, 'dist');
 

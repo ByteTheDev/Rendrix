@@ -17,9 +17,15 @@ function Child({ n }) {
   return h('span', { id: 'child', className: n % 2 === 1 ? 'odd' : 'even', style: { color: n % 2 === 1 ? 'red' : 'blue' } }, 'c=' + n);
 }
 
-// A lazily-loaded leaf: resolves on a microtask, so the first commit shows the
-// Suspense fallback and a later frame shows the content.
-const LazyHi = lazy(() => Promise.resolve({ default: function Hi() { return h('b', { id: 'lazy' }, 'lazy-hi'); } }));
+// A lazily-loaded leaf whose module is only produced when the test asks for it. The
+// runtime settles every pending microtask/timer in the frame a headless step runs, so
+// a self-resolving promise (microtask or short timer) is already replaced by the real
+// content before step 1 sees the tree — the scripted step must drive the resolve.
+let resolveLazy;
+const LazyHi = lazy(() => new Promise(resolve => {
+  resolveLazy = () => resolve({ default: function Hi() { return h('b', { id: 'lazy' }, 'lazy-hi'); } });
+}));
+globalThis.resolveLazy = () => resolveLazy();
 
 function App() {
   const [count, setCount] = useState(0);

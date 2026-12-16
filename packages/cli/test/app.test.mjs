@@ -5,7 +5,7 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { buildApp, BuildError } from '../src/app/build.mjs';
-import { init, clean, templateNames, findRuntime, packExecutable, MAGIC } from '../src/app/commands.mjs';
+import { init, clean, templateNames, findRuntime, packExecutable, MAGIC, pack } from '../src/app/commands.mjs';
 
 async function project(files) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-cli-test-'));
@@ -17,6 +17,17 @@ async function project(files) {
   return dir;
 }
 const cleanup = dir => rm(dir, { recursive: true, force: true });
+
+test('pack rejects path separators in versions before staging files', async () => {
+  const dir = await project({ 'src/main.ts': 'export const value = 1;' });
+  try {
+    for (const appVersion of ['release/../other', 'release\\..\\other']) {
+      await assert.rejects(pack(dir, {
+        target: 'linux-x64', runtime: path.join(dir, 'index.html'), typecheck: false, appVersion,
+      }), /invalid app version/i);
+    }
+  } finally { await cleanup(dir); }
+});
 
 test('compiles TypeScript to ES modules and rewrites imports to bundle paths', async () => {
   const dir = await project({
@@ -110,6 +121,33 @@ test('TSX compiles to the rendrix JSX runtime', async () => {
     const { bundle } = await buildApp(dir, { typecheck: false });
     assert.match(bundle.modules['src/view.js'], /from "rendrix\/jsx-runtime"/);
     assert.match(bundle.modules['src/view.js'], /_jsx\("div"/);
+  } finally { await cleanup(dir); }
+});
+
+test("a per-file @jsxImportSource pragma bundles that package's jsx-runtime", async () => {
+  // The JSX transform synthesizes an import the source never contains, so it is only visible
+  // in the emitted JavaScript. A file that names its own runtime must still bundle, and the
+  // runtime module must travel with it rather than survive as a bare specifier.
+  const dir = await project({
+    'src/main.ts': 'import "./view.tsx";\nexport {};',
+    'src/view.tsx': '/** @jsxImportSource my-runtime */\nexport const el = <div class="a">hi</div>;',
+    'node_modules/my-runtime/package.json': JSON.stringify({
+      name: 'my-runtime', version: '1.0.0', type: 'module',
+      exports: { '.': './index.js', './jsx-runtime': './jsx-runtime.js' },
+    }),
+    'node_modules/my-runtime/index.js': 'export const marker = 1;\n',
+    'node_modules/my-runtime/jsx-runtime.js': 'export const jsx = (type, props) => ({ type, props });\nexport const jsxs = jsx;\nexport const Fragment = Symbol("f");\n',
+  });
+  try {
+    const { bundle } = await buildApp(dir, { typecheck: false });
+    const view = bundle.modules['src/view.js'];
+    assert.match(view, /_jsx\("div"/, 'the pragma keeps the JSX transform');
+    assert.doesNotMatch(view, /from ["']my-runtime\/jsx-runtime["']/, 'no bare specifier survives into the bundle');
+    const runtimeKey = Object.keys(bundle.modules).find(k => k.includes('my-runtime') && k.endsWith('jsx-runtime.js'));
+    assert.ok(runtimeKey, `the runtime module is bundled, got: ${Object.keys(bundle.modules)}`);
+    const target = view.match(/from ["']([^"']*jsx-runtime\.js)["']/);
+    assert.ok(target, `the emitted import points at the bundled runtime, got: ${view}`);
+    assert.ok(target[1].startsWith('../'), 'the runtime import is rewritten to a bundle path');
   } finally { await cleanup(dir); }
 });
 

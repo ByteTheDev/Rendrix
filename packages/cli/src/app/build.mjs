@@ -208,25 +208,11 @@ export async function buildApp(projectDir, { typecheck = true, checkJs = false }
     const syntax = (sf.parseDiagnostics || []).map(d => formatDiagnostic(project, { ...d, file: sf }));
     if (syntax.length) throw new BuildError(`Syntax errors:\n${syntax.join('\n')}`, syntax);
 
-    // Resolve imports; rewrite each specifier to a path inside the bundle (back to front keeps offsets valid).
-    const edits = [];
-    for (const imp of collectSpecifiers(sf)) {
-      if (BUILTIN_MODULES.has(imp.spec)) continue;
-      let target;
-      if (/^(node:|https?:)/.test(imp.spec)) throw new BuildError(`${path.relative(project.dir, file)}: '${imp.spec}' is not available in Rendrix (no Node.js or remote module loading). Use the Web APIs or the 'rendrix' module.`);
-      if (imp.spec.startsWith('.') || path.isAbsolute(imp.spec)) {
-        const base = path.resolve(path.dirname(file), imp.spec);
-        target = (await resolveFile(base)) || ((await exists(base)) ? base : null);
-        if (!target) throw new BuildError(`${path.relative(project.dir, file)}: cannot resolve '${imp.spec}'`);
-      } else {
-        target = await resolveBare(imp.spec, file, project.dir);
-      }
-      const targetKey = await compile(target);
-      edits.push({ ...imp, replacement: relativeSpecifier(key, targetKey) });
-    }
-    edits.sort((a, b) => b.start - a.start);
-    for (const e of edits) source = source.slice(0, e.start) + e.replacement + source.slice(e.end);
-
+    // Resolve imports in the source, then again in the emitted JavaScript: the JSX transform
+    // synthesizes a bare import the source never contained (`@jsxImportSource` → `<pkg>/jsx-runtime`,
+    // or the pinned `rendrix/jsx-runtime`), and that specifier has to become a bundle path too.
+    source = await rewriteSpecifiers(source, file, key, kind);
+    const sourceKind = kind;
     const isTs = /\.(tsx?|mts)$/.test(file);
     const options = { ...compilerOptions };
     if (!/\.(tsx|jsx)$/.test(file)) { delete options.jsx; delete options.jsxImportSource; }
@@ -251,8 +237,36 @@ export async function buildApp(projectDir, { typecheck = true, checkJs = false }
         sourceMaps[key] = map;
       } catch { /* a missing map only disables remapping for this module */ }
     }
+    js = await rewriteSpecifiers(js, file, key, ts.ScriptKind.JS, { bareOnly: true });
     modules[key] = js;
     return key;
+  }
+
+  /** Rewrite every import/export/`import()` specifier in `text` to a bundle-relative path.
+   *
+   * `bareOnly` is for the pass over emitted JavaScript, which must not revisit the relative
+   * specifiers the source pass already turned into bundle paths. */
+  async function rewriteSpecifiers(text, file, key, kind, { bareOnly = false } = {}) {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, kind);
+    const edits = [];
+    for (const imp of collectSpecifiers(sf)) {
+      if (BUILTIN_MODULES.has(imp.spec)) continue;
+      if (bareOnly && (imp.spec.startsWith('.') || path.isAbsolute(imp.spec))) continue;
+      let target;
+      if (/^(node:|https?:)/.test(imp.spec)) throw new BuildError(`${path.relative(project.dir, file)}: '${imp.spec}' is not available in Rendrix (no Node.js or remote module loading). Use the Web APIs or the 'rendrix' module.`);
+      if (imp.spec.startsWith('.') || path.isAbsolute(imp.spec)) {
+        const base = path.resolve(path.dirname(file), imp.spec);
+        target = (await resolveFile(base)) || ((await exists(base)) ? base : null);
+        if (!target) throw new BuildError(`${path.relative(project.dir, file)}: cannot resolve '${imp.spec}'`);
+      } else {
+        target = await resolveBare(imp.spec, file, project.dir);
+      }
+      const targetKey = await compile(target);
+      edits.push({ ...imp, replacement: relativeSpecifier(key, targetKey) });
+    }
+    edits.sort((a, b) => b.start - a.start);
+    for (const e of edits) text = text.slice(0, e.start) + e.replacement + text.slice(e.end);
+    return text;
   }
 
   // Entry scripts from the HTML; rewrite their src to bundle keys.

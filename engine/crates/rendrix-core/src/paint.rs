@@ -5,9 +5,41 @@ use crate::Engine;
 use rendrix_css::animation::{mat_apply, mat_invert, mat_mul, transform_matrix, Matrix, IDENTITY};
 use rendrix_css::{BackgroundImage, BackgroundRepeat, BackgroundSize, BorderStyle, ClipPath, Color, ComputedStyle, Dim, FilterOp, ObjectFit, Overflow, PointerEvents, Position, Visibility, WhiteSpace};
 use rendrix_dom::NodeId;
-use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, ImageItem, Item, LayerInfo, RectItem, Scene3DItem, ShadowItem, TextItem};
+use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, ImageItem, Item, LayerInfo, MaskInfo, RectItem, Scene3DItem, ShadowItem, TextItem};
 use rendrix_layout::{BoxLayout, InlineContent, InlineRun, LayoutKind, LayoutNode, LayoutResult};
 use std::sync::Arc;
+
+/// Place a replaced element's picture inside its content box, honouring `object-fit`.
+/// `<img>` and `<video>` both paint through this, so they cannot drift apart.
+fn replaced_quad(image: u32, iw: f32, ih: f32, content: [f32; 4], radii: [f32; 4], style: &ComputedStyle) -> Option<Item> {
+    let [content_x, content_y, dw, dh] = content;
+    if iw <= 0.0 || ih <= 0.0 || dw <= 0.0 || dh <= 0.0 {
+        return None;
+    }
+    let (mut r, mut uv) = ([content_x, content_y, dw, dh], [0.0, 0.0, 1.0, 1.0]);
+    match style.object_fit {
+        ObjectFit::Fill => {}
+        ObjectFit::Contain | ObjectFit::ScaleDown => {
+            let mut k = (dw / iw).min(dh / ih);
+            if style.object_fit == ObjectFit::ScaleDown {
+                k = k.min(1.0);
+            }
+            let (w, h) = (iw * k, ih * k);
+            r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
+        }
+        ObjectFit::None => {
+            let (w, h) = (iw.min(dw), ih.min(dh));
+            r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
+            uv = [(iw - w) / 2.0 / iw, (ih - h) / 2.0 / ih, w / iw, h / ih];
+        }
+        ObjectFit::Cover => {
+            let k = (dw / iw).max(dh / ih);
+            let (vw, vh) = (dw / k, dh / k);
+            uv = [(iw - vw) / 2.0 / iw, (ih - vh) / 2.0 / ih, vw / iw, vh / ih];
+        }
+    }
+    Some(Item::Image(ImageItem { image, rect: r, radii, uv }))
+}
 
 #[derive(Debug, Clone)]
 pub struct HitEntry {
@@ -64,7 +96,9 @@ fn resolve_radii(s: &ComputedStyle, w: f32, h: f32) -> [f32; 4] {
         Dim::Px(v) => v,
         Dim::Percent(p) => p / 100.0 * basis,
         Dim::Calc(p, px) => p / 100.0 * basis + px,
-        Dim::Auto => 0.0,
+        // Paint has no resolved size for a content-based dimension; layout already turned it
+        // into the box's geometry.
+        Dim::Auto | Dim::FitContent => 0.0,
     };
     [r(s.border_radius[0]), r(s.border_radius[1]), r(s.border_radius[2]), r(s.border_radius[3])]
 }
@@ -210,6 +244,24 @@ impl<'a> Painter<'a> {
     pub fn new(engine: &'a Engine, res: &'a LayoutResult, list: DisplayList, root: NodeId) -> Self {
         let (list_w, list_h) = (list.width, list.height);
         Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root }
+    }
+
+    /// Paint the constraint-validation bubble: a soft-shadowed rounded surface in the app's own
+    /// palette, with the browser-ish message of the constraint that failed. It is drawn after the
+    /// document so no app content can cover it, and never as an OS dialog.
+    pub(crate) fn push_validation_bubble(&mut self, rect: [f32; 4], content: &rendrix_layout::InlineContent, colors: (Color, Color)) {
+        let (surface, ink) = colors;
+        let radii = [6.0; 4];
+        self.list.push(Item::Shadow(ShadowItem {
+            rect,
+            radii,
+            blur: 10.0,
+            color: Color { a: 0.30, ..Color::BLACK },
+            inset: false,
+            hole: rect,
+        }));
+        self.list.push(Item::Rect(RectItem { rect, radii, fill: Fill::Solid(surface), border: Some(Border::solid([1.0; 4], Color { a: 0.12, ..ink })) }));
+        self.list.push(Item::Text(TextItem { content: std::sync::Arc::new(content.clone()), x: rect[0] + 12.0, y: rect[1] + 9.0, width: rect[2] - 24.0 }));
     }
 
     pub fn set_skip_body_background(&mut self, body: Option<NodeId>) {
@@ -371,13 +423,23 @@ impl<'a> Painter<'a> {
             }
             _ => None,
         };
-        let needs_layer = style.opacity < 1.0
+        // `mask-image`: the layer samples the image's alpha per pixel, so a spatially varying
+        // mask stays exact instead of collapsing to one average alpha. An unresolved image
+        // paints no mask.
+        let mask = style.mask_image.as_deref().and_then(|url| self.engine.image_entry(url)).map(|img| MaskInfo {
+            image: u64::from(img.id),
+            // No `mask-size`/`mask-position` yet: the mask covers the border box.
+            rect: [0.0, 0.0, b.width, b.height],
+        });
+        let needs_layer = mask.is_some()
+            || style.opacity < 1.0
             || !style.backdrop_filter.is_empty()
             || style.filter.iter().any(|o| matches!(o, FilterOp::Blur(bl) if *bl > 0.0))
             || polygon.is_some();
         if needs_layer {
             self.list.push(Item::PushLayer(LayerInfo {
                 rect,
+                mask,
                 radius: resolve_radii(&style, b.width, b.height)[0],
                 opacity: style.opacity,
                 filter: style.filter.clone(),
@@ -394,23 +456,12 @@ impl<'a> Painter<'a> {
                 pops.push(Item::PopFilter);
             }
         }
-        // `mask-image`: average-alpha masking through the opacity stack (uniform masks
-        // exact; spatially-varying masks approximated — see COMPATIBILITY.md).
         // `clip-path` clips the whole box (background included), so it wraps everything
         // below and pops before the markers above (pushed last, popped first).
         let mut pushed_clip_path = false;
 
         let visible = style.visibility == Visibility::Visible;
         if visible {
-            if style.mask_image.is_some() {
-                let avg = style.mask_image.as_deref().and_then(|url| self.engine.image_entry(url)).map(|e| e.avg_alpha);
-                if let Some(a) = avg {
-                    if a < 1.0 {
-                        self.list.push(Item::PushOpacity(a));
-                        pops.push(Item::PopOpacity);
-                    }
-                }
-            }
             pushed_clip_path = self.push_clip_path(&style, rect);
         }
         if visible {
@@ -658,33 +709,20 @@ impl<'a> Painter<'a> {
                 let tag = node.id as NodeId;
                 if engine.doc.tag(tag) == Some("img") {
                     if let Some(img) = engine.doc.get_attr(tag, "src").and_then(|s| engine.image_entry(s)) {
-                        let (iw, ih) = (img.width as f32, img.height as f32);
-                        let (dw, dh) = (content_w, content_h);
-                        if iw > 0.0 && ih > 0.0 && dw > 0.0 && dh > 0.0 {
-                            let (mut r, mut uv) = ([content_x, content_y, dw, dh], [0.0, 0.0, 1.0, 1.0]);
-                            match style.object_fit {
-                                ObjectFit::Fill => {}
-                                ObjectFit::Contain | ObjectFit::ScaleDown => {
-                                    let mut k = (dw / iw).min(dh / ih);
-                                    if style.object_fit == ObjectFit::ScaleDown {
-                                        k = k.min(1.0);
-                                    }
-                                    let (w, h) = (iw * k, ih * k);
-                                    r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
-                                }
-                                ObjectFit::None => {
-                                    let (w, h) = (iw.min(dw), ih.min(dh));
-                                    r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
-                                    uv = [(iw - w) / 2.0 / iw, (ih - h) / 2.0 / ih, w / iw, h / ih];
-                                }
-                                ObjectFit::Cover => {
-                                    let k = (dw / iw).max(dh / ih);
-                                    let (vw, vh) = (dw / k, dh / k);
-                                    uv = [(iw - vw) / 2.0 / iw, (ih - vh) / 2.0 / ih, vw / iw, vh / ih];
-                                }
-                            }
-                            let radii = resolve_radii(style, b.width, b.height);
-                            self.list.push(Item::Image(ImageItem { image: img.id, rect: r, radii, uv }));
+                        let radii = resolve_radii(style, b.width, b.height);
+                        if let Some(item) = replaced_quad(img.id, img.width as f32, img.height as f32, [content_x, content_y, content_w, content_h], radii, style) {
+                            self.list.push(item);
+                        }
+                    }
+                }
+                // A playing <video>: its current picture is a GPU texture keyed by the node, so it
+                // paints exactly like <img> — intrinsic size from the frame (which layout already
+                // used) and the same `object-fit` geometry.
+                if engine.doc.tag(tag) == Some("video") {
+                    if let Some((vw, vh)) = engine.video_size(tag) {
+                        let radii = resolve_radii(style, b.width, b.height);
+                        if let Some(item) = replaced_quad(rendrix_gfx::video_image_id(tag), vw as f32, vh as f32, [content_x, content_y, content_w, content_h], radii, style) {
+                            self.list.push(item);
                         }
                     }
                 }

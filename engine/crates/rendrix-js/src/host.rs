@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use crate::desktop::{find_menu_item, Accelerator, DesktopBackend, DesktopEvent, HeadlessDesktop, NotificationEventKind, NotificationPermission, NotificationRequest, TrayMenuItem, TraySpec};
 use crate::engine_trait::{Host, Val};
+use crate::media::{MediaClock, MediaOutput, MediaRegistry};
 use rendrix_core::Engine;
 use rendrix_dom::{MutationKind, NodeId};
 use std::cell::RefCell;
@@ -196,11 +197,58 @@ pub struct HttpRequest {
 
 pub type HttpBackend = Rc<dyn Fn(HttpRequest)>;
 
+/// A platform's own WebSocket, for targets where the engine cannot open a socket itself (see
+/// [`DomHost::set_socket_backend`]).
+///
+/// The host keeps every piece of frame-loop bookkeeping — the `pending_fetches` slot the connect
+/// acquired, the per-frame delivery cap, and the event ordering script sees — and the backend only
+/// opens, writes, closes and reports. Each socket is identified by the id script's `WebSocket`
+/// object was created with, and every event the backend reports for it travels over `events` as a
+/// [`FetchResult`] tagged in `status_text` (`TAG_WS_OPEN`/`MESSAGE`/`CLOSE`/`ERROR`): exactly the
+/// sequence the native thread sends, so open → message… → close is preserved. A socket reports
+/// exactly one terminal event (`CLOSE` or `ERROR`) and nothing after it; that event must release
+/// the connect slot.
+pub trait SocketBackend {
+    /// Start connecting. Report later events on `events`; never block.
+    fn connect(&self, id: u32, url: &str, protocols: &[String], origin: Option<&str>, events: Sender<FetchResult>);
+    /// Write one message to an open socket. `Err` means the socket is gone (script sees
+    /// `InvalidStateError`).
+    fn send(&self, id: u32, data: &[u8], is_text: bool) -> Result<(), String>;
+    /// Start a close handshake. The backend reports the resulting `CLOSE` event on its own.
+    fn close(&self, id: u32, code: u16, reason: &str);
+}
+
+/// Where `localStorage`/`sessionStorage` really live on this platform (see
+/// [`DomHost::set_storage_backend`]).
+///
+/// The host keeps both areas in memory and treats that copy as authoritative, so script reads
+/// never wait on the platform. A backend is what makes the copy durable: it seeds the mirror at
+/// startup ([`StorageBackend::load`]) and hears about every change afterwards. Native builds have
+/// no backend — they commit to SQLite instead (see [`crate::store`]) — and the web target's backend
+/// forwards each change to the page, which owns the browser's `Storage` objects.
+pub trait StorageBackend {
+    /// Everything `area` ("local" or "session") already holds, to seed the host's mirror.
+    fn load(&self, area: &str) -> Vec<(String, String)>;
+    fn set(&self, area: &str, key: &str, value: &str);
+    fn remove(&self, area: &str, key: &str);
+    fn clear(&self, area: &str);
+}
+
+/// Size limit for one app's `localStorage`: 5 MiB of UTF-8 bytes counted over every key and value,
+/// the quota a browser gives one origin. Enforced on every write, on every target, in the host's
+/// mirror — so it holds for the page-backed web backend as well (see docs/STORAGE.md).
+pub const STORAGE_QUOTA: u64 = 5 * 1024 * 1024;
+
 #[derive(Default)]
 struct Storage {
     local: BTreeMap<String, String>,
     session: BTreeMap<String, String>,
-    path: Option<PathBuf>,
+    /// Native only: the SQLite database behind `localStorage`. `None` when persistence is disabled
+    /// (tests, `disable_storage_persistence`) or the file could not be opened — then storage still
+    /// works for the life of the process and the app is told nothing, as a browser with storage
+    /// blocked would.
+    #[cfg(not(target_arch = "wasm32"))]
+    db: Option<crate::store::Store>,
 }
 
 impl Storage {
@@ -211,23 +259,73 @@ impl Storage {
             &mut self.local
         }
     }
-    fn persist(&self) {
-        // The web target keeps storage in memory only (a browser-localStorage hook is follow-up
-        // work); the file write below is native-only.
+
+    /// Bytes the `local` area holds: every key plus value, UTF-8 (the quota's unit).
+    fn local_bytes(&self) -> u64 {
+        self.local.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum()
+    }
+
+    /// Store one pair. Fails (and leaves memory and disk untouched) on quota or I/O, so script sees
+    /// a `QuotaExceededError`/`UnknownError` instead of a value that silently never persisted.
+    fn put(&mut self, area: &str, key: String, value: String) -> Result<(), String> {
+        // The in-memory mirror can be stale after another instance frees space.
+        // Let SQLite check the shared quota under its write lock.
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(p) = &self.path {
-                if let Some(dir) = p.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = std::fs::write(p, serde_json::to_string(&self.local).unwrap_or_default());
+        if area != "session" {
+            if let Some(db) = &mut self.db {
+                db.put(&key, &value).map_err(|e| e.message(&key))?;
+                self.local.insert(key, value);
+                return Ok(());
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = &self.path;
+        if area != "session" {
+            let replaced = self.local.get(&key).map(|v| (key.len() + v.len()) as u64).unwrap_or(0);
+            let total = self.local_bytes().saturating_sub(replaced) + (key.len() + value.len()) as u64;
+            if total > STORAGE_QUOTA {
+                return Err(format!(
+                    "QuotaExceededError: localStorage holds {} of {STORAGE_QUOTA} bytes; '{key}' needs {} more",
+                    total - (key.len() + value.len()) as u64,
+                    (key.len() + value.len()) as u64
+                ));
+            }
         }
+        self.area(area).insert(key, value);
+        Ok(())
     }
+
+    fn remove(&mut self, area: &str, key: &str) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if area != "session" {
+            if let Some(db) = &mut self.db {
+                db.remove(key).map_err(|e| e.message(key))?;
+            }
+        }
+        self.area(area).remove(key);
+        Ok(())
+    }
+
+    fn clear(&mut self, area: &str) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if area != "session" {
+            if let Some(db) = &mut self.db {
+                db.clear().map_err(|e| e.message(""))?;
+            }
+        }
+        self.area(area).clear();
+        Ok(())
+    }
+}
+
+/// `<base>/Rendrix/<app>`: the per-app data directory. `RENDRIX_STORAGE_DIR` overrides the base so
+/// tests and portable installs can keep an app's state next to it.
+#[cfg(not(target_arch = "wasm32"))]
+fn storage_dir(app_name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("RENDRIX_STORAGE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    let safe: String = app_name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    Some(base.join("Rendrix").join(safe))
 }
 
 pub struct DomHost {
@@ -238,6 +336,8 @@ pub struct DomHost {
     pub console: Vec<(String, String)>,
     pub echo_console: bool,
     storage: Storage,
+    /// The platform's real storage, when it is not a file (see [`StorageBackend`]).
+    storage_backend: Option<Rc<dyn StorageBackend>>,
     fetch_tx: Sender<FetchResult>,
     fetch_rx: Receiver<FetchResult>,
     cookie_tx: Sender<(String, Vec<String>)>,
@@ -257,6 +357,8 @@ pub struct DomHost {
     pub gamepads_json: String,
     /// `navigator.maxTouchPoints` (0 on devices without a touch screen).
     pub max_touch_points: u32,
+    /// The platform's own WebSocket implementation, when it has one (see [`SocketBackend`]).
+    socket_backend: Option<Rc<dyn SocketBackend>>,
     /// Browser/platform HTTP implementation (wasm has no threads or sockets); native builds use `ureq`.
     pub http_backend: Option<HttpBackend>,
     /// Randomness source for `crypto.getRandomValues` where the OS RNG is not reachable from Rust (wasm).
@@ -282,10 +384,15 @@ pub struct DomHost {
     /// Session cookie jar: host → name → entry with value and optional expiry. No persistence,
     /// but `Max-Age`/`Expires` are honoured and expired cookies are dropped on access.
     cookie_jar: HashMap<String, HashMap<String, CookieEntry>>,
-    /// OS accessibility preferences (see `detect_reduced_motion`; override with
-    /// `RENDRIX_REDUCED_MOTION=1` / `RENDRIX_CONTRAST_MORE=1`).
+    /// Accessibility preferences: what `matchMedia` answers for `prefers-reduced-motion` and
+    /// `prefers-contrast`. A platform that can ask the real system (the browser can) calls
+    /// [`DomHost::set_media_prefs`]; otherwise these come from `RENDRIX_REDUCED_MOTION=1` /
+    /// `RENDRIX_CONTRAST_MORE=1` at startup.
     pub prefs_reduced_motion: bool,
     pub prefs_contrast_more: bool,
+    pub prefs_contrast_less: bool,
+    /// `<audio>`/`<video>` loading, decoding and playback (see [`crate::media`]).
+    pub media: MediaRegistry,
 }
 
 /// A secondary-window request from script (`window.open`).
@@ -297,6 +404,7 @@ pub struct WindowOpenRequest {
     pub features: String,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone)]
 enum WsCommand {
     Send(Vec<u8>, bool),
@@ -377,25 +485,34 @@ fn rect_val(r: Option<[f32; 4]>) -> Val {
 
 impl DomHost {
     pub fn new(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> DomHost {
+        DomHost::build(engine, app_name, permissions, true)
+    }
+
+    /// A host with no durable storage and no data-directory side effects (tests and benchmarks).
+    pub fn in_memory(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> DomHost {
+        DomHost::build(engine, app_name, permissions, false)
+    }
+
+    // `durable` only drives the native SQLite open; the web target keeps its areas in memory.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    pub(crate) fn build(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions, durable: bool) -> DomHost {
         let (fetch_tx, fetch_rx) = channel();
         let (cookie_tx, cookie_rx) = channel();
-        // `mut` is needed only where the file-backed store is wired up (native).
+        // `mut` is needed only where a durable store is wired up (native, or the web hook).
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut storage = Storage::default();
-        // Native-only: localStorage lives in the per-user data directory, keyed by app name. The
-        // web target keeps storage in memory (browser-localStorage hook is follow-up work).
+        // Native: localStorage is a SQLite database in the per-user data directory, keyed by app
+        // name (see `crate::store` and docs/STORAGE.md). The web target keeps its areas in memory
+        // and backs them with the page's own Web Storage through a [`StorageBackend`].
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_DATA_HOME")).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-            if let Some(base) = base {
-                let safe: String = app_name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-                let p = base.join("Rendrix").join(safe).join("localStorage.json");
-                if let Ok(text) = std::fs::read_to_string(&p) {
-                    if let Ok(m) = serde_json::from_str(&text) {
-                        storage.local = m;
-                    }
+        if let Some(dir) = durable.then(|| storage_dir(app_name)).flatten() {
+            match crate::store::Store::open(&dir.join("storage.db")) {
+                Ok(mut db) => {
+                    db.import_legacy(&dir);
+                    storage.local = db.load().unwrap_or_default();
+                    storage.db = Some(db);
                 }
-                storage.path = Some(p);
+                Err(e) => eprintln!("rendrix: localStorage will not survive this run: {e}"),
             }
         }
         DomHost {
@@ -406,6 +523,7 @@ impl DomHost {
             console: Vec::new(),
             echo_console: true,
             storage,
+            storage_backend: None,
             fetch_tx,
             fetch_rx,
             cookie_tx,
@@ -419,6 +537,7 @@ impl DomHost {
             clipboard: String::new(),
             gamepads_json: "[]".to_string(),
             max_touch_points: 0,
+            socket_backend: None,
             http_backend: None,
             rng: None,
             external_urls: Vec::new(),
@@ -436,6 +555,8 @@ impl DomHost {
             cookie_jar: HashMap::new(),
             prefs_reduced_motion: detect_reduced_motion(),
             prefs_contrast_more: detect_contrast_more(),
+            prefs_contrast_less: false,
+            media: MediaRegistry::new(),
         }
     }
 
@@ -642,13 +763,114 @@ impl DomHost {
         }
     }
 
-    /// Disable persistence of localStorage (tests).
+    /// Route WebSockets to the platform's own implementation instead of a thread per socket.
+    pub fn set_socket_backend(&mut self, backend: Rc<dyn SocketBackend>) {
+        self.socket_backend = Some(backend);
+    }
+
+    /// The user's accessibility preferences, as the platform sees them. Also drives the style
+    /// engine, so `@media (prefers-reduced-motion: reduce)` in a stylesheet follows it.
+    pub fn set_media_prefs(&mut self, reduced_motion: bool, contrast_more: bool, contrast_less: bool) {
+        self.prefs_reduced_motion = reduced_motion;
+        self.prefs_contrast_more = contrast_more;
+        self.prefs_contrast_less = contrast_less;
+        self.engine.borrow_mut().set_reduced_motion(reduced_motion);
+    }
+
+    /// Disable persistence of localStorage (tests): values live in memory only.
     pub fn disable_storage_persistence(&mut self) {
-        self.storage.path = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.storage.db = None;
+        }
+    }
+
+    /// Hand storage to the platform: seed both areas from what it already holds and mirror every
+    /// later change out to it. Replaces the native SQLite store, so nothing writes both.
+    pub fn set_storage_backend(&mut self, backend: Rc<dyn StorageBackend>) {
+        for area in ["local", "session"] {
+            let loaded = backend.load(area);
+            self.storage.area(area).extend(loaded);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.storage.db = None;
+        }
+        self.storage_backend = Some(backend);
+    }
+
+    /// A change the platform saw in the real storage (the boot snapshot, or a `storage` event
+    /// from another tab): make script reads see it. Never echoed back to the platform.
+    pub fn storage_apply(&mut self, area: &str, key: Option<&str>, value: Option<&str>) {
+        let map = self.storage.area(area);
+        match (key, value) {
+            (Some(k), Some(v)) => {
+                map.insert(k.to_string(), v.to_string());
+            }
+            (Some(k), None) => {
+                map.remove(k);
+            }
+            (None, _) => map.clear(),
+        }
+    }
+
+    /// Mirror one change out to the platform, when one is installed. Native builds have already
+    /// committed it in [`Storage::put`] and have no backend.
+    fn storage_changed(&mut self, area: &str, key: Option<&str>, value: Option<&str>) {
+        if let Some(backend) = &self.storage_backend {
+            match (key, value) {
+                (Some(k), Some(v)) => backend.set(area, k, v),
+                (Some(k), None) => backend.remove(area, k),
+                (None, _) => backend.clear(area),
+            }
+        }
     }
 
     pub fn now_ms(&self) -> f64 {
         self.start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Where played `<audio>`/`<video>` sends sound. Silently in memory unless a windowed shell
+    /// asks for the OS output device; no test or headless run ever opens one.
+    pub fn set_media_output(&mut self, output: MediaOutput) {
+        self.media.set_output(output);
+    }
+
+    /// Use a clock that only [`DomHost::media_advance`] moves (tests).
+    pub fn set_media_clock(&mut self, clock: MediaClock) {
+        self.media.set_clock(clock);
+    }
+
+    /// Advance every hardware-free sink by `ms` of media time, as a device would.
+    pub fn media_advance(&mut self, ms: f64) {
+        self.media.advance(ms);
+    }
+
+    /// Pump media once per frame and hand back the events to dispatch, in order.
+    pub fn media_pump(&mut self) -> Vec<(NodeId, &'static str)> {
+        let engine = self.engine.clone();
+        self.media.pump(&engine);
+        self.media.take_events()
+    }
+
+    /// A media element that just got a `src` (or entered the document) starts loading, as on the
+    /// web — except that the load starts on insertion or on the `src` attribute rather than on
+    /// the markup scan, which for a bundled document is the same moment.
+    fn autoload_media(&mut self, node: NodeId) {
+        let engine = self.engine.clone();
+        let (tag, src, connected) = {
+            let e = engine.borrow();
+            (e.doc.tag(node).unwrap_or("").to_string(), e.doc.get_attr(node, "src").map(str::to_string), e.doc.is_connected(node))
+        };
+        if !connected || (tag != "audio" && tag != "video") {
+            return;
+        }
+        let Some(src) = src else { return };
+        if self.media.src_of(node) == Some(src.as_str()) {
+            return;
+        }
+        let network = self.permissions.network;
+        self.media.set_src(node, &src, &engine, network);
     }
 
     pub fn take_console(&mut self) -> Vec<(String, String)> {
@@ -997,28 +1219,38 @@ impl DomHost {
     }
 
     // ------------------------------------------------------------------------------------
-    // WebSocket client (A5). One OS thread per socket; the frame loop only sees tagged
-    // completion events (capped at WS_MAX_PER_TICK messages per tick in `poll_fetches`).
+    // WebSocket client (A5). Either the platform's own socket ([`SocketBackend`]) or one OS
+    // thread per socket; either way the frame loop only sees tagged completion events (capped at
+    // WS_MAX_PER_TICK messages per tick in `poll_fetches`).
     // ------------------------------------------------------------------------------------
 
-    #[cfg(target_arch = "wasm32")]
-    fn start_ws(&mut self, id: u32, _url: String, _protocols: Vec<String>, _origin: Option<String>) {
-        self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: b"WebSocket is not available on the web target yet".to_vec(), error: None, releases_slot: false });
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Connect a socket: validate, take a `pending_fetches` slot, then either hand it to the
+    /// platform's backend (which reports events on the host's own channel) or — where the engine
+    /// can open sockets itself — spawn the thread below.
     fn start_ws(&mut self, id: u32, url: String, protocols: Vec<String>, origin: Option<String>) {
-        // Local echo servers and tests use plain ws://; anything else needs permission.
-        let is_local = url_host(&url).is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1");
-        if !self.permissions.network && !is_local {
-            self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: b"network access is not permitted for this app".to_vec(), error: None, releases_slot: false });
-            return;
-        }
-        if !(url.starts_with("ws://") || url.starts_with("wss://")) {
-            self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: b"WebSocket URL must start with ws:// or wss://".to_vec(), error: None, releases_slot: false });
+        if let Some(reason) = ws_refusal(&self.permissions, &url) {
+            self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: reason.into_bytes(), error: None, releases_slot: false });
             return;
         }
         self.pending_fetches += 1;
+        if let Some(backend) = self.socket_backend.clone() {
+            backend.connect(id, &url, &protocols, origin.as_deref(), self.fetch_tx.clone());
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.start_ws_thread(id, url, protocols, origin);
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No threads here: a target without a [`SocketBackend`] cannot open sockets at all.
+            self.pending_fetches = self.pending_fetches.saturating_sub(1);
+            self.immediate_fetches.push(FetchResult { id, status: 1006, status_text: TAG_WS_ERROR.into(), headers: vec![], body: b"WebSocket is not available on this target".to_vec(), error: None, releases_slot: false });
+        }
+    }
+
+    /// The native transport: one OS thread per socket, the only implementation on targets with
+    /// threads. Unreachable there when a [`SocketBackend`] is installed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_ws_thread(&mut self, id: u32, url: String, protocols: Vec<String>, origin: Option<String>) {
         let tx = self.fetch_tx.clone();
         let (cmd_tx, cmd_rx) = channel::<WsCommand>();
         self.ws_cmds.insert(id, cmd_tx);
@@ -1109,6 +1341,9 @@ impl DomHost {
     }
 
     fn ws_send_to(&mut self, id: u32, data: Vec<u8>, is_text: bool) -> Result<(), String> {
+        if let Some(backend) = &self.socket_backend {
+            return backend.send(id, &data, is_text);
+        }
         match self.ws_cmds.get(&id) {
             Some(tx) => tx.send(WsCommand::Send(data, is_text)).map_err(|_| "WebSocket is closed".to_string()),
             None => Err("WebSocket is closed".to_string()),
@@ -1116,8 +1351,12 @@ impl DomHost {
     }
 
     fn ws_close_socket(&mut self, id: u32, code: u16, reason: String) {
-        // The worker always answers with a close event that releases the connect slot, so no
-        // counter fix-up is needed here (a panicked worker would only cost a 16 ms wake cadence).
+        // Whichever transport owns the socket answers with a close event that releases the
+        // connect slot, so no counter fix-up is needed here.
+        if let Some(backend) = &self.socket_backend {
+            backend.close(id, code, &reason);
+            return;
+        }
         if let Some(tx) = self.ws_cmds.remove(&id) {
             let _ = tx.send(WsCommand::Close(code, reason));
         }
@@ -1243,12 +1482,7 @@ impl DomHost {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            std::fs::rename(&staged, &current).map_err(|e| format!("cannot install update: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o755));
-            }
+            replace_executable(&staged, &current).map_err(|e| format!("cannot install update: {e}"))?;
         }
         // Relaunch, then quit this instance (`quitAndInstall` semantics).
         std::process::Command::new(&current).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("installed, but relaunch failed: {e}"))?;
@@ -1256,6 +1490,31 @@ impl DomHost {
         self.window_commands.push(WindowCommand::Quit);
         Ok(())
     }
+}
+
+/// Put `staged` in place of the running executable `current` (non-Windows).
+///
+/// The download is staged in the temp directory, which is often a different filesystem from the
+/// install location (`/tmp` is tmpfs on many Linux distributions), where `rename` fails with
+/// `EXDEV`. So the file is copied next to `current`, given the executable bits before it becomes
+/// visible, and then renamed over it, which is atomic within one directory.
+#[cfg_attr(windows, allow(dead_code))]
+fn replace_executable(staged: &std::path::Path, current: &std::path::Path) -> std::io::Result<()> {
+    let name = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let sibling = current.with_file_name(format!(".{name}.rendrix-new"));
+    std::fs::copy(staged, &sibling)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(current).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o755) | 0o111;
+        std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(mode))?;
+    }
+    if let Err(e) = std::fs::rename(&sibling, current) {
+        let _ = std::fs::remove_file(&sibling);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(staged);
+    Ok(())
 }
 
 /// Lower-cased `host` (no port) of an `http(s)` URL, for the session cookie jar.
@@ -1268,6 +1527,20 @@ fn url_host(url: &str) -> Option<String> {
         None => host.split(':').next().unwrap_or("").to_string(),
     };
     if host.is_empty() { None } else { Some(host.to_ascii_lowercase()) }
+}
+
+/// Why a WebSocket connect is refused before it starts, if it is: the app may not use the network
+/// (loopback echo servers are always allowed) or the URL is not a WebSocket URL. Shared by the
+/// native thread transport and the platform backends so both answer identically.
+fn ws_refusal(permissions: &Permissions, url: &str) -> Option<String> {
+    let is_local = url_host(url).is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1");
+    if !permissions.network && !is_local {
+        return Some("network access is not permitted for this app".to_string());
+    }
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        return Some("WebSocket URL must start with ws:// or wss://".to_string());
+    }
+    None
 }
 
 /// OS "reduce motion" preference. No new system dependency is approved for this phase, so this
@@ -1473,11 +1746,15 @@ impl Host for DomHost {
             "clone_node" => Val::Num(doc!().doc.clone_node(id(a, 0)?, a.get(1).is_some_and(|v| v.as_bool())) as f64),
             // ---- tree ----
             "append_child" => {
-                doc!().doc.append_child(id(a, 0)?, id(a, 1)?).map_err(|e| e.to_string())?;
+                let (parent, child) = (id(a, 0)?, id(a, 1)?);
+                doc!().doc.append_child(parent, child).map_err(|e| e.to_string())?;
+                self.autoload_media(child);
                 Val::Undefined
             }
             "insert_before" => {
-                doc!().doc.insert_before(id(a, 0)?, id(a, 1)?, opt_id(a, 2)).map_err(|e| e.to_string())?;
+                let (parent, child) = (id(a, 0)?, id(a, 1)?);
+                doc!().doc.insert_before(parent, child, opt_id(a, 2)).map_err(|e| e.to_string())?;
+                self.autoload_media(child);
                 Val::Undefined
             }
             "remove_child" => {
@@ -1528,6 +1805,11 @@ impl Host for DomHost {
             "get_attr" => doc!().doc.get_attr(id(a, 0)?, &s(a, 1)).map(Val::from).unwrap_or(Val::Null),
             "set_attr" => {
                 doc!().doc.set_attr(id(a, 0)?, &s(a, 1), &s(a, 2));
+                // A media element's `src` attribute starts a load, whether it came from markup or
+                // from `setAttribute`.
+                if s(a, 1) == "src" {
+                    self.autoload_media(id(a, 0)?);
+                }
                 Val::Undefined
             }
             "remove_attr" => {
@@ -1595,6 +1877,23 @@ impl Host for DomHost {
                 let (x, y) = (to_byte(num(a, 1) as usize), to_byte(num(a, 2) as usize));
                 e.doc.set_selection(id(a, 0)?, x, y);
                 e.reset_caret();
+                Val::Undefined
+            }
+            // ---- constraint-validation bubble ----
+            "show_validation" => {
+                let mut e = doc!();
+                let n = id(a, 0)?;
+                let message = match a.get(1) {
+                    Some(Val::Str(s)) => s.to_string(),
+                    _ => return Err("show_validation: message must be a string".into()),
+                };
+                e.show_validation_bubble(n, message);
+                Val::Undefined
+            }
+            "dismiss_validation" => {
+                let mut e = doc!();
+                let n = id(a, 0)?;
+                e.dismiss_validation_bubble(Some(n));
                 Val::Undefined
             }
             // ---- focus ----
@@ -1712,8 +2011,10 @@ impl Host for DomHost {
                 if ql.contains("prefers-contrast") {
                     matched = if ql.contains("more") {
                         self.prefs_contrast_more
-                    } else if ql.contains("no-preference") || ql.contains("less") {
-                        !self.prefs_contrast_more
+                    } else if ql.contains("less") {
+                        self.prefs_contrast_less
+                    } else if ql.contains("no-preference") {
+                        !self.prefs_contrast_more && !self.prefs_contrast_less
                     } else {
                         matched
                     };
@@ -1742,6 +2043,10 @@ impl Host for DomHost {
                 };
                 // 3D scenes die with their host element (stops future renders + frees memory).
                 crate::scene3d::remove_many(crate::canvas_ops::doc_key(self), &all);
+                // Media elements stop playing and release their output device with the element.
+                for node in &all {
+                    self.media.release(*node);
+                }
                 ids(all)
             }
             "retain" => {
@@ -1851,30 +2156,25 @@ impl Host for DomHost {
             // ---- storage ----
             "storage_get" => self.storage.area(&s(a, 0)).get(&s(a, 1)).cloned().map(Val::Str).unwrap_or(Val::Null),
             "storage_set" => {
-                let area = s(a, 0);
-                self.storage.area(&area).insert(s(a, 1), s(a, 2));
-                if area != "session" {
-                    self.storage.persist();
-                }
+                let (area, key, value) = (s(a, 0), s(a, 1), s(a, 2));
+                self.storage.put(&area, key.clone(), value.clone())?;
+                self.storage_changed(&area, Some(&key), Some(&value));
                 Val::Undefined
             }
             "storage_remove" => {
-                let area = s(a, 0);
-                self.storage.area(&area).remove(&s(a, 1));
-                if area != "session" {
-                    self.storage.persist();
-                }
+                let (area, key) = (s(a, 0), s(a, 1));
+                self.storage.remove(&area, &key)?;
+                self.storage_changed(&area, Some(&key), None);
                 Val::Undefined
             }
             "storage_clear" => {
                 let area = s(a, 0);
-                self.storage.area(&area).clear();
-                if area != "session" {
-                    self.storage.persist();
-                }
+                self.storage.clear(&area)?;
+                self.storage_changed(&area, None, None);
                 Val::Undefined
             }
             "storage_keys" => Val::List(self.storage.area(&s(a, 0)).keys().cloned().map(Val::Str).collect()),
+            "storage_quota" => Val::Num(STORAGE_QUOTA as f64),
             // ---- network ----
             "fetch_start" => {
                 let headers: Vec<(String, String)> = match a.get(3) {
@@ -1886,6 +2186,40 @@ impl Host for DomHost {
                 Val::Undefined
             }
             "base64_encode_str" => Val::Str(base64_encode(s(a, 0).as_bytes())),
+            // ---- media elements (`<audio>`, `<video>`) ----
+            "media_load" => {
+                let engine = self.engine.clone();
+                let network = self.permissions.network;
+                let (node, src) = (id(a, 0)?, s(a, 1));
+                self.media.set_src(node, &src, &engine, network);
+                Val::Undefined
+            }
+            "media_play" => match self.media.play(id(a, 0)?) {
+                Ok(()) => Val::Null,
+                Err((name, message)) => return Err(format!("{name}: {message}")),
+            },
+            "media_pause" => {
+                self.media.pause(id(a, 0)?);
+                Val::Undefined
+            }
+            "media_seek" => {
+                self.media.seek(id(a, 0)?, num(a, 1));
+                Val::Undefined
+            }
+            "media_set" => {
+                self.media.set_property(id(a, 0)?, &s(a, 1), num(a, 2));
+                Val::Undefined
+            }
+            "media_state" => {
+                let node = id(a, 0)?;
+                let state = self.media.state(node);
+                Val::List(state.iter().map(|v| Val::Num(*v)).collect())
+            }
+            "media_error_message" => self.media.error_message(id(a, 0)?).map(Val::Str).unwrap_or(Val::Null),
+            "media_release" => {
+                self.media.release(id(a, 0)?);
+                Val::Undefined
+            }
             // ---- clipboard ----
             "clipboard_read" => Val::Str(self.clipboard.clone()),
             "clipboard_write" => {
@@ -2178,6 +2512,34 @@ pub mod a11y {
         s[..end].to_string()
     }
 
+    /// An `aria-*` boolean: `"true"`, `"false"`, or (for a bare attribute) true.
+    fn aria_bool(doc: &rendrix_dom::Document, id: NodeId, name: &str) -> Option<bool> {
+        match doc.get_attr(id, name)?.trim().to_ascii_lowercase().as_str() {
+            "true" | "" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// An `aria-*` toggle with the ARIA tri-state (`checked`/`pressed` are true|false|mixed).
+    fn aria_toggled(doc: &rendrix_dom::Document, id: NodeId, name: &str) -> Option<accesskit::Toggled> {
+        match doc.get_attr(id, name)?.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(accesskit::Toggled::True),
+            "false" => Some(accesskit::Toggled::False),
+            "mixed" => Some(accesskit::Toggled::Mixed),
+            _ => None,
+        }
+    }
+
+    /// An `aria-*` relation that has to be resolved to node ids after the walk.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Rel {
+        LabelledBy,
+        DescribedBy,
+        Controls,
+        ActiveDescendant,
+    }
+
     /// Accessible name: `aria-label` → `aria-labelledby` → `<label>`/`alt`/`title` → text content.
     fn name_for(doc: &rendrix_dom::Document, id: NodeId, tag: &str) -> Option<String> {
         if let Some(label) = doc.get_attr(id, "aria-label").filter(|s| !s.trim().is_empty()) {
@@ -2241,7 +2603,7 @@ pub mod a11y {
 
     /// Build a full AccessKit tree update for the current document.
     pub fn build_tree(host: &DomHost) -> accesskit::TreeUpdate {
-        use accesskit::{Action, Node, NodeId as AId, Rect, Role, Toggled, TreeInfo, TreeUpdate};
+        use accesskit::{Action, AriaCurrent, HasPopup, Invalid, Live, Node, NodeId as AId, Rect, Role, Toggled, TreeInfo, TreeUpdate};
         let engine = host.engine.borrow();
         let doc = &engine.doc;
         let scale = engine.scale.max(0.001);
@@ -2249,6 +2611,8 @@ pub mod a11y {
         let mut kids: std::collections::HashMap<u64, Vec<AId>> = std::collections::HashMap::new();
         // Accesskit ids present in this update; children of anything else hang off the window root.
         let mut included: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        // `aria-*` relations, applied once every node id in this update is known.
+        let mut relations: Vec<(AId, Rel, Vec<AId>)> = Vec::new();
         // Window root.
         let root_aid = AId(0);
         included.insert(root_aid.0);
@@ -2318,6 +2682,10 @@ pub mod a11y {
             if tag == "a" && doc.get_attr(n, "href").is_none() && role == Role::Link {
                 role = Role::GenericContainer;
             }
+            // An image with an empty `alt` is decorative and must not be announced.
+            if tag == "img" && doc.get_attr(n, "alt").is_some_and(|a| a.trim().is_empty()) {
+                role = Role::GenericContainer;
+            }
             let aid = node_id(n);
             let mut node = Node::new(role);
             node.set_html_tag(&tag);
@@ -2328,10 +2696,43 @@ pub mod a11y {
             if let Some(name) = name_for(doc, n, &tag) {
                 node.set_label(name);
             }
-            if tag.starts_with('h') && tag.len() == 2 {
-                if let Some(level) = tag[1..].parse::<usize>().ok().filter(|l| (1..=6).contains(l)) {
-                    node.set_level(level - 1);
+            let level = doc
+                .get_attr(n, "aria-level")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .or_else(|| tag.strip_prefix('h').filter(|l| l.len() == 1).and_then(|l| l.parse::<usize>().ok()))
+                .filter(|l| (1..=6).contains(l));
+            if let Some(level) = level {
+                node.set_level(level - 1);
+            }
+            // Relations reference other nodes: collect the targets now, resolve them to ids that
+            // are actually in this update after the walk (a reference to a hidden node must drop).
+            for (attr, kind) in [
+                ("aria-labelledby", Rel::LabelledBy),
+                ("aria-describedby", Rel::DescribedBy),
+                ("aria-controls", Rel::Controls),
+                ("aria-activedescendant", Rel::ActiveDescendant),
+            ] {
+                if let Some(ids) = doc.get_attr(n, attr) {
+                    let targets: Vec<AId> = ids.split_whitespace().filter_map(|t| doc.get_element_by_id(t)).map(node_id).collect();
+                    if !targets.is_empty() {
+                        relations.push((aid, kind, targets));
+                    }
                 }
+            }
+            let described = doc
+                .get_attr(n, "aria-describedby")
+                .map(|ids| {
+                    ids.split_whitespace()
+                        .filter_map(|t| doc.get_element_by_id(t))
+                        .map(|t| doc.text_content(t).trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| doc.get_attr(n, "aria-description").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+            if let Some(d) = described {
+                node.set_description(truncate(&d, 500));
             }
             if matches!(role, Role::TextInput | Role::MultilineTextInput | Role::PasswordInput | Role::EmailInput | Role::NumberInput | Role::UrlInput | Role::SearchInput) {
                 node.set_value(truncate(&doc.value(n), 2000));
@@ -2369,22 +2770,95 @@ pub mod a11y {
                     node.set_url(href);
                 }
             }
-            if matches!(role, Role::CheckBox | Role::RadioButton) {
+            // State the author declared with ARIA wins over what the element's own markup implies.
+            if let Some(t) = aria_toggled(doc, n, "aria-checked").or_else(|| aria_toggled(doc, n, "aria-pressed")) {
+                node.set_toggled(t);
+            } else if matches!(role, Role::CheckBox | Role::RadioButton | Role::Switch | Role::MenuItemCheckBox | Role::MenuItemRadio) {
                 node.set_toggled(Toggled::from(doc.is_checked(n)));
             }
-            if tag == "option" {
+            if let Some(sel) = aria_bool(doc, n, "aria-selected") {
+                node.set_selected(sel);
+            } else if tag == "option" {
                 node.set_selected(doc.has_attr(n, "selected"));
             }
-            if doc.get_attr(n, "disabled").is_some() {
+            if let Some(expanded) = aria_bool(doc, n, "aria-expanded") {
+                node.set_expanded(expanded);
+            }
+            let disabled = doc.get_attr(n, "disabled").is_some() || aria_bool(doc, n, "aria-disabled") == Some(true);
+            if disabled {
                 node.set_disabled();
             }
-            if doc.get_attr(n, "required").is_some() || doc.get_attr(n, "aria-required") == Some("true") {
+            if doc.get_attr(n, "required").is_some() || aria_bool(doc, n, "aria-required") == Some(true) {
                 node.set_required();
+            }
+            match doc.get_attr(n, "aria-invalid").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Some("grammar") => node.set_invalid(Invalid::Grammar),
+                Some("spelling") => node.set_invalid(Invalid::Spelling),
+                Some("false") | None => {}
+                Some(_) => node.set_invalid(Invalid::True),
+            }
+            // Live regions: `aria-live`, with the implicit values of the live roles.
+            let live = match doc.get_attr(n, "aria-live").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Some("polite") => Some(Live::Polite),
+                Some("assertive") => Some(Live::Assertive),
+                Some("off") => None,
+                _ => match role {
+                    Role::Alert | Role::AlertDialog => Some(Live::Assertive),
+                    Role::Status | Role::ProgressIndicator => Some(Live::Polite),
+                    _ => None,
+                },
+            };
+            if let Some(live) = live {
+                node.set_live(live);
+            }
+            if let Some(v) = doc.get_attr(n, "aria-setsize").and_then(|v| v.trim().parse::<usize>().ok()) {
+                node.set_size_of_set(v);
+            }
+            if let Some(v) = doc.get_attr(n, "aria-posinset").and_then(|v| v.trim().parse::<usize>().ok()) {
+                node.set_position_in_set(v);
+            }
+            let current = match doc.get_attr(n, "aria-current").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Some("page") => Some(AriaCurrent::Page),
+                Some("step") => Some(AriaCurrent::Step),
+                Some("location") => Some(AriaCurrent::Location),
+                Some("date") => Some(AriaCurrent::Date),
+                Some("time") => Some(AriaCurrent::Time),
+                Some("true") | Some("") => Some(AriaCurrent::True),
+                _ => None,
+            };
+            if let Some(current) = current {
+                node.set_aria_current(current);
+            }
+            let popup = match doc.get_attr(n, "aria-haspopup").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Some("listbox") => Some(HasPopup::Listbox),
+                Some("tree") => Some(HasPopup::Tree),
+                Some("grid") => Some(HasPopup::Grid),
+                Some("dialog") => Some(HasPopup::Dialog),
+                Some("true") | Some("menu") | Some("") => Some(HasPopup::Menu),
+                _ => None,
+            };
+            if let Some(popup) = popup {
+                node.set_has_popup(popup);
             }
             if doc.is_focusable(n) {
                 node.add_action(Action::Focus);
             }
-            if matches!(role, Role::Button | Role::Link | Role::CheckBox | Role::RadioButton | Role::MenuListOption) {
+            if !disabled
+                && matches!(
+                    role,
+                    Role::Button
+                        | Role::Link
+                        | Role::CheckBox
+                        | Role::RadioButton
+                        | Role::Switch
+                        | Role::Tab
+                        | Role::MenuItem
+                        | Role::MenuItemCheckBox
+                        | Role::MenuItemRadio
+                        | Role::MenuListOption
+                        | Role::ListBoxOption
+                )
+            {
                 node.add_action(Action::Click);
             }
             if let Some(r) = engine.element_rect(n) {
@@ -2421,11 +2895,89 @@ pub mod a11y {
                 node.set_children(k);
             }
         }
+        // Relations reference ids that must exist in this update; drop the ones that do not
+        // (the target is hidden, removed, or outside the window).
+        if !relations.is_empty() {
+            let index: std::collections::HashMap<u64, usize> = nodes.iter().enumerate().map(|(i, (id, _))| (id.0, i)).collect();
+            for (aid, kind, targets) in relations {
+                let targets: Vec<AId> = targets.into_iter().filter(|t| included.contains(&t.0)).collect();
+                if targets.is_empty() {
+                    continue;
+                }
+                let Some(i) = index.get(&aid.0).copied() else { continue };
+                let node = &mut nodes[i].1;
+                match kind {
+                    Rel::LabelledBy => node.set_labelled_by(targets),
+                    Rel::DescribedBy => node.set_described_by(targets),
+                    Rel::Controls => node.set_controls(targets),
+                    Rel::ActiveDescendant => node.set_active_descendant(targets[0]),
+                }
+            }
+        }
+        // A live validation bubble is part of the tree: an `alert` carrying the message the
+        // bubble shows, parented to the control it is anchored to. Without this the message would
+        // exist only as pixels. The control it belongs to is marked invalid as well.
+        if let Some((control, message)) = host.engine.borrow().validation_bubble() {
+            let mut alert = Node::new(Role::Alert);
+            alert.set_label(message.to_string());
+            alert.set_live(Live::Assertive);
+            if let Some((id, node)) = nodes.iter_mut().find(|(id, _)| id.0 == node_id(control).0) {
+                let _ = id;
+                node.set_invalid(Invalid::True);
+            }
+            let aid = AId(u64::MAX - 1);
+            let parent = AId(node_id(control).0);
+            let attached = match nodes.iter_mut().find(|(id, _)| *id == parent) {
+                Some((_, node)) => {
+                    let mut k = node.children().to_vec();
+                    k.push(aid);
+                    node.set_children(k);
+                    true
+                }
+                None => false,
+            };
+            if !attached {
+                if let Some((_, root)) = nodes.iter_mut().find(|(id, _)| *id == root_aid) {
+                    let mut k = root.children().to_vec();
+                    k.push(aid);
+                    root.set_children(k);
+                }
+            }
+            nodes.push((aid, alert));
+        }
         let focus = doc.focused().map(node_id).unwrap_or(root_aid);
         let mut tree = TreeInfo::new(root_aid);
         tree.toolkit_name = Some("Rendrix".to_string());
         tree.toolkit_version = Some(env!("CARGO_PKG_VERSION").to_string());
         TreeUpdate { nodes, tree: Some(tree), tree_id: accesskit::TreeId::ROOT, focus }
+    }
+
+    /// The tree from the last push, kept by the window so the next push can be a diff.
+    pub struct TreeCache {
+        nodes: Vec<(accesskit::NodeId, accesskit::Node)>,
+        focus: accesskit::NodeId,
+    }
+
+    /// Rebuild the tree and return only what changed since the previous push: nodes whose
+    /// properties differ, and the focus. `None` when nothing changed, so a repaint that does not
+    /// touch semantics sends nothing to the platform. Node removals need no entry of their own:
+    /// the parent whose child list changed is emitted, and the platform drops what it no longer
+    /// reaches.
+    pub fn update(host: &DomHost, cache: &mut Option<TreeCache>) -> Option<accesskit::TreeUpdate> {
+        use accesskit::{NodeId as AId, Node};
+        let full = build_tree(host);
+        let Some(previous) = cache.as_ref() else {
+            *cache = Some(TreeCache { nodes: full.nodes.clone(), focus: full.focus });
+            return Some(full);
+        };
+        let before: std::collections::HashMap<u64, &Node> = previous.nodes.iter().map(|(id, node)| (id.0, node)).collect();
+        let changed: Vec<(AId, Node)> = full.nodes.iter().filter(|(id, node)| before.get(&id.0).is_none_or(|old| *old != node)).cloned().collect();
+        let focus_changed = previous.focus != full.focus;
+        *cache = Some(TreeCache { nodes: full.nodes.clone(), focus: full.focus });
+        if changed.is_empty() && !focus_changed {
+            return None;
+        }
+        Some(accesskit::TreeUpdate { nodes: changed, tree: None, tree_id: accesskit::TreeId::ROOT, focus: full.focus })
     }
 
     /// Compact JSON snapshot of the tree (`[{id, role, name}]`) for headless tests and the
@@ -2468,10 +3020,162 @@ mod host_tests {
     fn host() -> DomHost {
         let doc = rendrix_dom::Document::parse("<html><body><p>x</p></body></html>");
         let engine = Engine::with_document(doc, Box::new(rendrix_core::MapAssets::default()));
-        let mut h = DomHost::new(std::rc::Rc::new(RefCell::new(engine)), "test-app", Permissions::allow_all());
+        let mut h = DomHost::in_memory(std::rc::Rc::new(RefCell::new(engine)), "test-app", Permissions::allow_all());
         h.echo_console = false;
-        h.disable_storage_persistence();
         h
+    }
+
+    /// A `StorageBackend` that records what the host forwards, like a page owning the real
+    /// `localStorage`: it answers reads from the seeded copy until the host changes something.
+    #[derive(Default)]
+    struct RecordingStorage {
+        seeded: RefCell<Vec<(String, String)>>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl StorageBackend for RecordingStorage {
+        fn load(&self, area: &str) -> Vec<(String, String)> {
+            self.seeded.borrow().iter().filter(|(a, _)| a == area).map(|(_, kv)| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap()).collect()
+        }
+        fn set(&self, area: &str, key: &str, value: &str) {
+            self.log.borrow_mut().push(format!("set {area} {key} {value}"));
+        }
+        fn remove(&self, area: &str, key: &str) {
+            self.log.borrow_mut().push(format!("remove {area} {key}"));
+        }
+        fn clear(&self, area: &str) {
+            self.log.borrow_mut().push(format!("clear {area}"));
+        }
+    }
+
+    fn str_val(s: &str) -> Val {
+        Val::Str(s.to_string())
+    }
+
+    #[test]
+    fn storage_backend_seeds_the_mirror_and_forwards_every_change() {
+        let mut h = host();
+        let backend = Rc::new(RecordingStorage::default());
+        backend.seeded.borrow_mut().push(("local".to_string(), "theme=dark".to_string()));
+        backend.seeded.borrow_mut().push(("session".to_string(), "tab=7".to_string()));
+        h.set_storage_backend(backend.clone());
+        // Seeded values are readable straight away, without asking the backend again.
+        assert_eq!(h.call("storage_get", &[str_val("local"), str_val("theme")]), Ok(str_val("dark")));
+        assert_eq!(h.call("storage_get", &[str_val("session"), str_val("tab")]), Ok(str_val("7")));
+        assert_eq!(h.call("storage_keys", &[str_val("local")]), Ok(Val::List(vec![str_val("theme")])));
+        h.call("storage_set", &[str_val("local"), str_val("user"), str_val("ada")]).unwrap();
+        h.call("storage_set", &[str_val("session"), str_val("step"), str_val("2")]).unwrap();
+        h.call("storage_remove", &[str_val("local"), str_val("theme")]).unwrap();
+        h.call("storage_clear", &[str_val("session")]).unwrap();
+        assert_eq!(backend.log.borrow().as_slice(), ["set local user ada", "set session step 2", "remove local theme", "clear session"]);
+        // A change made in another tab lands in the mirror and is not sent back out.
+        h.storage_apply("local", Some("theme"), Some("light"));
+        h.storage_apply("local", Some("user"), None);
+        assert_eq!(h.call("storage_get", &[str_val("local"), str_val("theme")]), Ok(str_val("light")));
+        assert_eq!(h.call("storage_get", &[str_val("local"), str_val("user")]), Ok(Val::Null));
+        assert_eq!(backend.log.borrow().len(), 4);
+    }
+
+    /// A `SocketBackend` standing in for a platform socket: it records what the host asks for
+    /// and lets the test decide which lifecycle events arrive and when.
+    #[derive(Default)]
+    struct FakeSockets {
+        connects: RefCell<Vec<(u32, String, Vec<String>)>>,
+        sent: RefCell<Vec<(u32, Vec<u8>, bool)>>,
+        closed: RefCell<Vec<(u32, u16, String)>>,
+        events: RefCell<Option<Sender<FetchResult>>>,
+    }
+
+    impl FakeSockets {
+        fn emit(&self, tag: &str, status: u16, body: &[u8], releases_slot: bool) {
+            let events = self.events.borrow();
+            events.as_ref().unwrap().send(FetchResult { id: 1, status, status_text: tag.into(), headers: vec![], body: body.to_vec(), error: None, releases_slot }).unwrap();
+        }
+    }
+
+    impl SocketBackend for FakeSockets {
+        fn connect(&self, id: u32, url: &str, protocols: &[String], _origin: Option<&str>, events: Sender<FetchResult>) {
+            self.connects.borrow_mut().push((id, url.to_string(), protocols.to_vec()));
+            *self.events.borrow_mut() = Some(events);
+        }
+        fn send(&self, id: u32, data: &[u8], is_text: bool) -> Result<(), String> {
+            self.sent.borrow_mut().push((id, data.to_vec(), is_text));
+            Ok(())
+        }
+        fn close(&self, id: u32, code: u16, reason: &str) {
+            self.closed.borrow_mut().push((id, code, reason.to_string()));
+        }
+    }
+
+    #[test]
+    fn socket_backend_serves_the_native_event_sequence() {
+        let mut h = host();
+        let sockets = Rc::new(FakeSockets::default());
+        h.set_socket_backend(sockets.clone());
+        h.call("ws_connect", &[Val::Num(1.0), str_val("ws://localhost:9/chat"), Val::List(vec![str_val("chat")]), str_val("https://app.test")]).unwrap();
+        assert_eq!(sockets.connects.borrow().as_slice(), [(1, "ws://localhost:9/chat".to_string(), vec!["chat".to_string()])]);
+        // The connect took the frame-loop slot the terminal event will release.
+        assert_eq!(h.pending_fetches, 1);
+
+        sockets.emit(TAG_WS_OPEN, 0, b"chat", false);
+        for i in 0..20 {
+            sockets.emit(TAG_WS_MESSAGE, 1, format!("m{i}").as_bytes(), false);
+        }
+        sockets.emit(TAG_WS_CLOSE, 1000, b"bye", true);
+        // Open, this frame's 16 messages and the close; the rest spilling to the next frame.
+        let first = h.poll_fetches();
+        let tags: Vec<(u16, String)> = first.iter().map(|r| (r.status, String::from_utf8_lossy(&r.body).to_string())).collect();
+        assert_eq!(tags.first(), Some(&(0, "chat".to_string())));
+        assert_eq!(tags.iter().filter(|(status, _)| *status == 1).count(), WS_MAX_PER_TICK);
+        assert_eq!(tags.last(), Some(&(1000, "bye".to_string())));
+        assert_eq!(h.pending_fetches, 0);
+        let rest = h.poll_fetches();
+        assert_eq!(rest.len(), 20 - WS_MAX_PER_TICK);
+
+        h.call("ws_send", &[Val::Num(1.0), str_val(&base64_encode(b"hello")), Val::Bool(true)]).unwrap();
+        assert_eq!(sockets.sent.borrow().as_slice(), [(1, b"hello".to_vec(), true)]);
+        h.call("ws_close", &[Val::Num(1.0), Val::Num(1000.0), str_val("done")]).unwrap();
+        assert_eq!(sockets.closed.borrow().as_slice(), [(1, 1000, "done".to_string())]);
+    }
+
+    #[test]
+    fn socket_backend_is_not_asked_to_connect_what_the_host_refuses() {
+        let mut h = host();
+        h.permissions.network = false;
+        let sockets = Rc::new(FakeSockets::default());
+        h.set_socket_backend(sockets.clone());
+        h.call("ws_connect", &[Val::Num(1.0), str_val("wss://example.com/socket"), Val::List(vec![]), Val::Null]).unwrap();
+        let refused = h.poll_fetches();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].status_text, TAG_WS_ERROR);
+        assert_eq!(String::from_utf8_lossy(&refused[0].body), "network access is not permitted for this app");
+        assert!(sockets.connects.borrow().is_empty());
+        assert_eq!(h.pending_fetches, 0);
+        // A non-WebSocket URL is refused the same way, and a loopback socket needs no permission.
+        h.call("ws_connect", &[Val::Num(2.0), str_val("http://localhost:9/"), Val::List(vec![]), Val::Null]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&h.poll_fetches()[0].body), "WebSocket URL must start with ws:// or wss://");
+        h.call("ws_connect", &[Val::Num(3.0), str_val("ws://127.0.0.1:9/"), Val::List(vec![]), Val::Null]).unwrap();
+        assert_eq!(sockets.connects.borrow().len(), 1);
+    }
+
+    #[test]
+    fn replace_executable_installs_next_to_the_target_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("rendrix-replace-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (staged, current) = (dir.join("staged.bin"), dir.join("app"));
+        std::fs::write(&staged, b"new").unwrap();
+        std::fs::write(&current, b"old").unwrap();
+        replace_executable(&staged, &current).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new");
+        assert!(!staged.exists(), "the staged download is consumed");
+        assert!(!dir.join(".app.rendrix-new").exists(), "no temporary sibling is left behind");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(std::fs::metadata(&current).unwrap().permissions().mode() & 0o111, 0, "the installed file must be executable");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

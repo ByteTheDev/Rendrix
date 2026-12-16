@@ -10,6 +10,9 @@ pub enum Dim {
     /// Mixed `calc()` result: `percent%` of the containing block plus an absolute `px` offset.
     /// `px` is already resolved (em/rem/vw/... baked via [`LengthContext`]).
     Calc(f32, f32),
+    /// `fit-content`: shrink to fit — `max(min-content, min(available, max-content))`.
+    /// Layout resolves it; [`Dim::resolve`] has no value for it.
+    FitContent,
 }
 
 impl Dim {
@@ -21,10 +24,22 @@ impl Dim {
     }
     pub fn resolve(self, basis: f32) -> Option<f32> {
         match self {
-            Dim::Auto => None,
+            Dim::Auto | Dim::FitContent => None,
             Dim::Px(v) => Some(v),
             Dim::Percent(p) => Some(basis * p / 100.0),
             Dim::Calc(p, px) => Some(basis * p / 100.0 + px),
+        }
+    }
+    /// True when layout can resolve a size without measuring content.
+    pub fn is_definite(self) -> bool {
+        !matches!(self, Dim::Auto | Dim::FitContent)
+    }
+    /// The size keyword part of a `width`/`height`/`min-*`/`max-*` value, if one.
+    pub fn keyword(self) -> Option<&'static str> {
+        match self {
+            Dim::Auto => Some("auto"),
+            Dim::FitContent => Some("fit-content"),
+            _ => None,
         }
     }
     /// True when this value came from a mixed `calc()` and needs a containing-block basis.
@@ -134,6 +149,15 @@ pub fn parse_length(s: &str, cx: &LengthContext) -> Option<Dim> {
         };
     }
     None
+}
+
+/// Parse a `width`/`height`/`min-*`/`max-*` value: a length, `auto`, or the `fit-content`
+/// keyword (the `fit-content(<length>)` function form is not supported).
+pub fn parse_size(s: &str, cx: &LengthContext) -> Option<Dim> {
+    if s.trim().eq_ignore_ascii_case("fit-content") {
+        return Some(Dim::FitContent);
+    }
+    parse_length(s, cx)
 }
 
 fn abs_unit(n: f32, unit: &str, cx: &LengthContext) -> Option<f32> {
@@ -265,7 +289,7 @@ fn calc(expr: &str, cx: &LengthContext) -> Option<Dim> {
                 Dim::Px(v) => Some(V::Abs(v)),
                 Dim::Percent(p) => Some(V::Pct(p)),
                 Dim::Calc(p, a) => Some(V::Mixed { pct: p, abs: a }),
-                Dim::Auto => None,
+                Dim::Auto | Dim::FitContent => None,
             };
         }
         let (n, unit) = split_number(t)?;

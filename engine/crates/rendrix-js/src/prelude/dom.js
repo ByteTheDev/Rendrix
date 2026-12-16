@@ -704,6 +704,51 @@ function validityStateFor(el) {
   }
   return { valid: true, valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false, rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false, customError: false };
 }
+// The message a browser shows for the first failing constraint, in its own wording.
+function validationMessageFor(el) {
+  const custom = customValidityMsg.get(el);
+  if (custom) return custom;
+  const v = validityStateFor(el);
+  if (v.valid) return '';
+  const len = [...(el.value || '')].length;
+  const attr = n => el.getAttribute(n);
+  if (v.valueMissing) return el.localName === 'select' ? 'Please select an item in the list.' : 'Please fill out this field.';
+  if (v.typeMismatch) {
+    const t = (el.type || '').toLowerCase();
+    if (t === 'email') return 'Please enter an email address.';
+    if (t === 'url') return 'Please enter a URL.';
+    return 'Please enter a valid value.';
+  }
+  if (v.badInput) return 'Please enter a number.';
+  if (v.patternMismatch) return `Please match the requested format${attr('pattern') ? `: ${attr('pattern')}` : ''}.`;
+  if (v.tooLong) {
+    const max = attr('maxlength');
+    return `Please shorten this text to ${max} characters or less (you are currently using ${len} characters).`;
+  }
+  if (v.tooShort) {
+    const min = attr('minlength');
+    return `Please lengthen this text to ${min} characters or more (you are currently using ${len} characters).`;
+  }
+  if (v.rangeUnderflow) return `Value must be greater than or equal to ${attr('min')}.`;
+  if (v.rangeOverflow) return `Value must be less than or equal to ${attr('max')}.`;
+  if (v.stepMismatch) return 'Please enter a valid value.';
+  return 'Please enter a valid value.';
+}
+
+// Show the engine-painted bubble and hide it again on the first `input` or `blur`, as browsers do.
+function showValidationBubble(el) {
+  const message = validationMessageFor(el);
+  if (!message) return;
+  try { N('show_validation', el[ID], message); } catch (_) { return; }
+  const hide = () => {
+    try { N('dismiss_validation', el[ID]); } catch (_) {}
+    el.removeEventListener('input', hide);
+    el.removeEventListener('blur', hide);
+  };
+  el.addEventListener('input', hide);
+  el.addEventListener('blur', hide);
+}
+
 function checkValidityOf(el) {
   const v = validityStateFor(el);
   if (v.valid) return true;
@@ -712,19 +757,24 @@ function checkValidityOf(el) {
 }
 function reportValidityOf(el) {
   const ok = checkValidityOf(el);
-  if (!ok) { try { if (el.focus) el.focus(); } catch (_) {} }
+  if (!ok) {
+    try { if (el.focus) el.focus(); } catch (_) {}
+    showValidationBubble(el);
+  }
   return ok;
 }
 
 // Picker UIs. File inputs use the real OS dialog; select/date render an in-engine popup
 // (there is no OS-level list/calendar widget in the native runtime).
 function fileNameOf(p) { return String(p).replace(/\\/g, '/').split('/').pop() || 'file'; }
-function dismissOnOutside(popup) {
+let pickerSeq = 0;
+function dismissOnOutside(popup, onClose) {
   setTimeout(() => {
     const close = e => {
       if (!popup.contains(e.target)) {
         popup.remove();
         document.removeEventListener('pointerdown', close, true);
+        if (onClose) onClose();
       }
     };
     document.addEventListener('pointerdown', close, true);
@@ -744,6 +794,7 @@ function openFilePicker(input) {
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }).catch(() => {});
 }
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 function openDatePicker(input) {
   const r = input.getBoundingClientRect();
   let year, month;
@@ -751,60 +802,152 @@ function openDatePicker(input) {
     const d = new Date(input.value + 'T00:00:00'); year = d.getFullYear(); month = d.getMonth();
   } else { const d = new Date(); year = d.getFullYear(); month = d.getMonth(); }
   const popup = document.createElement('div');
+  popup.setAttribute('role', 'dialog');
+  popup.setAttribute('aria-modal', 'true');
+  popup.setAttribute('aria-label', 'Choose a date');
   Object.assign(popup.style, { position: 'fixed', left: r.left + 'px', top: r.bottom + 'px', zIndex: '10000',
     background: '#fff', border: '1px solid #888', padding: '6px', boxShadow: '0 2px 8px #0004', font: '12px sans-serif', color: '#000' });
   const title = document.createElement('div');
+  title.setAttribute('aria-live', 'polite');
+  title.setAttribute('aria-atomic', 'true');
   const grid = document.createElement('div');
+  grid.setAttribute('role', 'group');
   Object.assign(grid.style, { display: 'grid', gridTemplateColumns: 'repeat(7, 24px)', gap: '2px' });
+  let days = [];
+  let focusedDay = null;
+  const close = (refocus) => {
+    popup.remove();
+    document.removeEventListener('keydown', onKey, true);
+    if (refocus) { try { input.focus(); } catch (_) {} }
+  };
   const render = () => {
-    title.textContent = year + '-' + String(month + 1).padStart(2, '0');
+    title.textContent = MONTHS[month] + ' ' + year;
+    const keep = focusedDay;
     grid.textContent = '';
-    for (const [label, step] of [['<', -1], ['>', 1]]) {
-      const b = document.createElement('button'); b.textContent = label;
+    days = [];
+    const nav = (label, text, step) => {
+      const b = document.createElement('button'); b.textContent = text;
+      b.setAttribute('aria-label', label);
       b.onclick = () => { month += step; if (month < 0) { month = 11; year--; } if (month > 11) { month = 0; year++; } render(); };
       grid.appendChild(b);
-    }
+    };
+    nav('Previous month', '<', -1);
+    nav('Next month', '>', 1);
     grid.appendChild(document.createElement('span'));
     const first = new Date(year, month, 1).getDay();
     for (let i = 0; i < first; i++) grid.appendChild(document.createElement('span'));
-    const days = new Date(year, month + 1, 0).getDate();
-    for (let d = 1; d <= days; d++) {
+    const count = new Date(year, month + 1, 0).getDate();
+    const want = /^\d{4}-\d{2}-\d{2}$/.test(input.value) ? input.value : null;
+    for (let d = 1; d <= count; d++) {
       const b = document.createElement('button'); b.textContent = String(d);
+      const iso = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      b.setAttribute('aria-label', `${d} ${MONTHS[month]} ${year}`);
+      if (iso === want) b.setAttribute('aria-current', 'date');
       b.onclick = () => {
-        input.value = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        input.value = iso;
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
-        popup.remove();
+        close(true);
       };
       grid.appendChild(b);
+      days.push(b);
     }
+    const idx = keep !== null && keep < days.length ? keep : (want ? Number(want.slice(8)) - 1 : 0);
+    focusedDay = Math.max(0, Math.min(idx, days.length - 1));
+    if (days[focusedDay]) { try { days[focusedDay].focus(); } catch (_) {} }
   };
-  popup.appendChild(title); popup.appendChild(grid); render();
+  const moveTo = (i) => {
+    if (!days.length) return;
+    focusedDay = Math.max(0, Math.min(i, days.length - 1));
+    try { days[focusedDay].focus(); } catch (_) {}
+  };
+  const onKey = (e) => {
+    const k = e.key;
+    if (k === 'Escape') { e.preventDefault(); close(true); return; }
+    let step = 0;
+    if (k === 'ArrowRight') step = 1;
+    else if (k === 'ArrowLeft') step = -1;
+    else if (k === 'ArrowDown') step = 7;
+    else if (k === 'ArrowUp') step = -7;
+    else if (k === 'Home') step = -(focusedDay || 0);
+    else if (k === 'End') step = days.length - 1 - (focusedDay || 0);
+    if (step) { e.preventDefault(); moveTo(focusedDay + step); }
+  };
+  popup.appendChild(title); popup.appendChild(grid);
+  // In the document before the first render: the render focuses a day, and focus needs a
+  // connected element.
   document.body.appendChild(popup);
-  dismissOnOutside(popup);
+  render();
+  popup.addEventListener('keydown', onKey, true);
+  dismissOnOutside(popup, () => close(false));
 }
 function openSelectPicker(select) {
   const r = select.getBoundingClientRect();
   const opts = [...select.options];
   if (!opts.length) return;
+  const popupId = 'rendrix-listbox-' + (++pickerSeq);
   const popup = document.createElement('div');
+  popup.id = popupId;
+  popup.setAttribute('role', 'listbox');
+  const label = select.getAttribute('aria-label') || select.getAttribute('name');
+  if (label) popup.setAttribute('aria-label', label);
   Object.assign(popup.style, { position: 'fixed', left: r.left + 'px', top: r.bottom + 'px', minWidth: Math.max(r.width, 60) + 'px',
     zIndex: '10000', background: '#fff', border: '1px solid #888', boxShadow: '0 2px 8px #0004', font: '13px sans-serif', color: '#000' });
-  const current = select.selectedIndex;
-  opts.forEach((o, i) => {
+  let active = Math.max(select.selectedIndex, 0);
+  const items = opts.map((o, i) => {
     const item = document.createElement('div');
+    item.id = popupId + '-' + i;
+    item.setAttribute('role', 'option');
     item.textContent = o.textContent;
-    Object.assign(item.style, { padding: '3px 8px', cursor: 'pointer', background: i === current ? '#06f' : 'transparent', color: i === current ? '#fff' : '#000' });
-    item.onclick = () => {
-      select.selectedIndex = i;
-      select.dispatchEvent(new Event('input', { bubbles: true }));
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      popup.remove();
-    };
+    item.onclick = () => commit(i);
     popup.appendChild(item);
+    return item;
   });
+  const paint = () => {
+    items.forEach((item, i) => {
+      const on = i === active;
+      item.setAttribute('aria-selected', i === select.selectedIndex ? 'true' : 'false');
+      Object.assign(item.style, { padding: '3px 8px', cursor: 'pointer', background: on ? '#06f' : 'transparent', color: on ? '#fff' : '#000' });
+    });
+    const current = items[active];
+    if (current) select.setAttribute('aria-activedescendant', current.id);
+  };
+  const close = () => {
+    popup.remove();
+    select.setAttribute('aria-expanded', 'false');
+    select.removeAttribute('aria-activedescendant');
+    select.removeAttribute('aria-controls');
+    select.removeEventListener('keydown', onKey, true);
+  };
+  const commit = (i) => {
+    select.selectedIndex = i;
+    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    close();
+    try { select.focus(); } catch (_) {}
+  };
+  const onKey = (e) => {
+    const k = e.key;
+    if (k === 'Escape') { e.preventDefault(); close(); return; }
+    if (k === 'Tab') { close(); return; }
+    let next = active;
+    if (k === 'ArrowDown') next = Math.min(active + 1, items.length - 1);
+    else if (k === 'ArrowUp') next = Math.max(active - 1, 0);
+    else if (k === 'Home') next = 0;
+    else if (k === 'End') next = items.length - 1;
+    else if (k === 'Enter' || k === ' ') { e.preventDefault(); commit(active); return; }
+    else return;
+    e.preventDefault();
+    active = next;
+    paint();
+  };
   document.body.appendChild(popup);
-  dismissOnOutside(popup);
+  select.setAttribute('aria-expanded', 'true');
+  select.setAttribute('aria-controls', popupId);
+  select.addEventListener('keydown', onKey, true);
+  paint();
+  try { select.focus(); } catch (_) {}
+  dismissOnOutside(popup, close);
 }
 
 class HTMLInputElement extends HTMLElement {
@@ -878,7 +1021,7 @@ class HTMLInputElement extends HTMLElement {
   set files(v) { this._files = v; }
   get labels() { return NodeList.from([]); }
   get validity() { return validityStateFor(this); }
-  get validationMessage() { return customValidityMsg.get(this) || ''; }
+  get validationMessage() { return validationMessageFor(this); }
   get willValidate() { const t = (this.type || '').toLowerCase(); return !this.disabled && !['hidden', 'button', 'reset', 'submit', 'image'].includes(t); }
   checkValidity() { return checkValidityOf(this); }
   reportValidity() { return reportValidityOf(this); }
@@ -936,8 +1079,10 @@ class HTMLSelectElement extends HTMLElement {
   get form() { return formOf(this); }
   add(o, before) { this.insertBefore(o, before || null); }
   showPicker() {
-    // Render an in-engine popup list anchored to the select. Keyboard arrows/Home/End
-    // still work directly on the focused control (see the runtime input driver).
+    // Render an in-engine popup list anchored to the select. Arrows/Home/End move the active
+    // option, Enter/Space commits, Escape closes; the keys are handled by the popup's listener
+    // on the focused control (the default select handling is cancelled while it is open).
+    try { this.focus(); } catch (_) {}
     openSelectPicker(this);
   }
   get validity() { return validityStateFor(this); }
@@ -970,7 +1115,7 @@ class HTMLFormElement extends HTMLElement {
   get length() { return this.elements.length; }
   submit() { /* no navigation in Rendrix */ }
   requestSubmit(submitter) {
-    if (!this.hasAttribute('novalidate') && !this.checkValidity()) return;
+    if (!this.hasAttribute('novalidate') && !this.reportValidity()) return;
     const ev = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null });
     this.dispatchEvent(ev);
   }
@@ -994,7 +1139,11 @@ class HTMLFormElement extends HTMLElement {
     const ok = this.checkValidity();
     if (!ok) {
       for (const c of this.elements) {
-        if (c.validity && !c.validity.valid) { try { c.focus(); } catch (_) {} break; }
+        if (c.validity && !c.validity.valid) {
+          try { c.focus(); } catch (_) {}
+          showValidationBubble(c);
+          break;
+        }
       }
     }
     return ok;
@@ -1359,7 +1508,7 @@ function normalizeMesh(m, i) {
   if (typeof geo.kind !== 'string' || !geo.kind) throw new DOMException(`RendrixScene: mesh ${i} needs geo.kind`, 'NotSupportedError');
   const mat = m.material && typeof m.material === 'object' ? m.material : {};
   const xf = m.transform && typeof m.transform === 'object' ? m.transform : {};
-  return {
+  const mesh = {
     geo,
     material: {
       color: mat.color === undefined ? [1, 1, 1, 1] : mat.color,
@@ -1374,13 +1523,27 @@ function normalizeMesh(m, i) {
       scale: scale3(xf.scale),
     },
   };
+  // A staged material texture (RendrixScene.setTexture) and instanced copies are optional and
+  // must survive normalisation, or the GPU path would never see them.
+  if (Number.isFinite(+mat.textureId) && +mat.textureId > 0) mesh.material.textureId = +mat.textureId;
+  if (Array.isArray(m.instances) && m.instances.length) {
+    mesh.instances = m.instances.map((it, j) => {
+      if (!it || typeof it !== 'object') throw new TypeError(`RendrixScene: mesh ${i} instance ${j} must be an object`);
+      return {
+        pos: num3(it.pos, [0, 0, 0]),
+        rotEulerDeg: num3(it.rotEulerDeg !== undefined ? it.rotEulerDeg : it.rot, [0, 0, 0]),
+        scale: scale3(it.scale),
+      };
+    });
+  }
+  return mesh;
 }
 function defaultSceneCamera() { return { fovY: 45, near: 0.1, far: 100, position: [0, 0, 5], lookAt: [0, 0, 0] }; }
 function normalizeDesc(desc) {
   if (!desc || typeof desc !== 'object') throw new TypeError('RendrixScene: scene description must be an object');
   const cam = desc.camera && typeof desc.camera === 'object' ? desc.camera : {};
   const d = defaultSceneCamera();
-  return {
+  const out = {
     camera: {
       fovY: Number.isFinite(+cam.fovY) ? +cam.fovY : d.fovY,
       near: Number.isFinite(+cam.near) && +cam.near > 0 ? +cam.near : d.near,
@@ -1392,6 +1555,9 @@ function normalizeDesc(desc) {
     lights: Array.isArray(desc.lights) && desc.lights.length ? desc.lights : [{ dir: [0.4, 0.8, 0.6] }],
     background: desc.background !== undefined ? desc.background : (desc.clearColor !== undefined ? desc.clearColor : [0, 0, 0, 0]),
   };
+  // `shadows: true` or a settings object; absent means off (keep existing scenes unchanged).
+  if (desc.shadows !== undefined) out.shadows = desc.shadows;
+  return out;
 }
 class RendrixSceneHandle {
   constructor(el, desc) { Object.defineProperty(this, '_el', { value: el }); this._desc = desc; }
@@ -1405,10 +1571,16 @@ class RendrixSceneHandle {
     return this;
   }
   _add(geo, opts = {}) {
+    const material = { color: opts.color !== undefined ? opts.color : [1, 1, 1, 1], emissive: opts.emissive || 0 };
+    if (opts.metal !== undefined) material.metal = opts.metal;
+    if (opts.rough !== undefined) material.rough = opts.rough;
+    if (opts.cull !== undefined) material.cull = opts.cull;
+    if (opts.textureId !== undefined) material.textureId = opts.textureId;
     const mesh = normalizeMesh({
       geo,
-      material: { color: opts.color !== undefined ? opts.color : [1, 1, 1, 1], emissive: opts.emissive || 0 },
+      material,
       transform: { pos: opts.pos || opts.position || [0, 0, 0], rotEulerDeg: opts.rot || opts.rotEulerDeg || [0, 0, 0], scale: opts.scale === undefined ? 1 : opts.scale },
+      instances: opts.instances,
     }, this._desc.meshes.length);
     this._desc.meshes.push(mesh);
     mut('scene3d_upsert', this._el[ID], JSON.stringify(this._desc));
@@ -1416,6 +1588,7 @@ class RendrixSceneHandle {
   }
   addBox(opts) { return this._add({ kind: 'box', size: (opts && opts.size !== undefined) ? opts.size : 1 }, opts); }
   addPlane(opts) { return this._add({ kind: 'plane', size: (opts && opts.size !== undefined) ? opts.size : 1 }, opts); }
+  addSphere(opts) { return this._add({ kind: 'sphere', size: (opts && opts.size !== undefined) ? opts.size : 0.5 }, opts); }
   remove() { N('scene3d_remove', this._el[ID]); }
 }
 function rgbaToB64(data) {
@@ -1446,6 +1619,18 @@ const RendrixScene = {
     if (!el || !(el instanceof Element) || !SCENE_HOST_TAGS.includes(el.localName)) return null;
     const raw = N('scene3d_get', el[ID]);
     return raw === null ? null : JSON.parse(raw);
+  },
+  /**
+   * Load a static glTF 2.0 scene (`.gltf` with embedded data: buffers, or `.glb`) onto a GPU
+   * scene host (`<canvas data-3d>` or `<rendrix-scene>`). `desc` may set `camera`, `lights`,
+   * `shadows` and `background`; meshes, their hierarchy and materials come from the file.
+   * Returns the handle, whose `desc` is the merged scene. Skinning, morph targets and
+   * animation are not imported.
+   */
+  loadGltf(target, src, desc = {}) {
+    const el = resolveSceneHost(target);
+    const merged = N('scene3d_gltf', el[ID], String(src), JSON.stringify(desc || {}));
+    return new RendrixSceneHandle(el, JSON.parse(merged));
   },
 };
 const Rendrix3D = {
@@ -1665,3 +1850,125 @@ class Document extends Node {
 parentNodeMixin(Document.prototype);
 
 const document = wrap(N('document_root'));
+
+// ----- media elements (`<audio>`, `<video>`) -------------------------------------------------
+// State, decoding and playback live in Rust (see `rendrix-js`'s media module); this class is the
+// web platform's surface over it: the same properties, the same events, the same rejections.
+// N('media_state', id) returns
+// [currentTime, duration, readyState, paused, ended, volume, muted, loop, errorCode, networkState,
+//  videoWidth, videoHeight].
+
+const MEDIA_ERR_ABORTED = 1, MEDIA_ERR_NETWORK = 2, MEDIA_ERR_DECODE = 3, MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+const HAVE_NOTHING = 0, HAVE_METADATA = 1, HAVE_CURRENT_DATA = 2, HAVE_FUTURE_DATA = 3, HAVE_ENOUGH_DATA = 4;
+const NETWORK_EMPTY = 0, NETWORK_IDLE = 1, NETWORK_LOADING = 2, NETWORK_NO_SOURCE = 3;
+// Containers/codecs the decoder crate is compiled with (MP3, AAC-in-MP4, FLAC, Ogg Vorbis, WAV).
+const CAN_PLAY_TYPES = { 'audio/wav': 'probably', 'audio/wave': 'probably', 'audio/x-wav': 'probably', 'audio/mpeg': 'probably', 'audio/mp3': 'probably', 'audio/flac': 'probably', 'audio/x-flac': 'probably', 'audio/ogg': 'maybe', 'audio/vorbis': 'maybe', 'audio/mp4': 'maybe', 'audio/aac': 'maybe', 'audio/x-m4a': 'maybe' };
+
+const idOfMedia = el => el[ID];
+function mediaState(el) { return N('media_state', idOfMedia(el)); }
+
+function mediaException(err) {
+  const m = /^(\w*Error): ?([\s\S]*)$/.exec((err && err.message) || '');
+  return m ? new DOMException(m[2], m[1]) : err;
+}
+
+class TimeRanges {
+  constructor(ranges) { this._r = ranges || []; }
+  get length() { return this._r.length; }
+  start(i) { const r = this._r[i]; if (!r) throw new DOMException('The index is out of range.', 'IndexSizeError'); return r[0]; }
+  end(i) { const r = this._r[i]; if (!r) throw new DOMException('The index is out of range.', 'IndexSizeError'); return r[1]; }
+}
+
+class MediaError {
+  constructor(code, message) { this.code = code; this.message = message; }
+}
+MediaError.MEDIA_ERR_ABORTED = MEDIA_ERR_ABORTED;
+MediaError.MEDIA_ERR_NETWORK = MEDIA_ERR_NETWORK;
+MediaError.MEDIA_ERR_DECODE = MEDIA_ERR_DECODE;
+MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED = MEDIA_ERR_SRC_NOT_SUPPORTED;
+
+class HTMLMediaElement extends HTMLElement {
+  get src() { const s = this.getAttribute('src'); if (s === null) return ''; try { return new URL(s, location.href).href; } catch (_) { return s; } }
+  set src(v) { this.setAttribute('src', String(v)); }
+  get currentSrc() { return this.src; }
+  get currentTime() { return mediaState(this)[0]; }
+  set currentTime(v) {
+    const t = Number(v);
+    if (!Number.isFinite(t)) throw new TypeError("Failed to set the 'currentTime' property: the provided double value is non-finite.");
+    N('media_seek', this[ID], t < 0 ? 0 : t);
+  }
+  get duration() { return mediaState(this)[1]; }
+  get readyState() { return mediaState(this)[2]; }
+  get paused() { return mediaState(this)[3] === 1; }
+  get ended() { return mediaState(this)[4] === 1; }
+  get volume() { return mediaState(this)[5]; }
+  set volume(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0 || n > 1) throw new DOMException("Failed to set the 'volume' property: the volume provided is outside the range [0, 1].", 'IndexSizeError');
+    N('media_set', this[ID], 'volume', n);
+  }
+  get muted() { return mediaState(this)[6] === 1; }
+  set muted(v) { N('media_set', this[ID], 'muted', v ? 1 : 0); }
+  get defaultMuted() { return this.hasAttribute('muted'); }
+  set defaultMuted(v) { this.toggleAttribute('muted', !!v); }
+  get loop() { return mediaState(this)[7] === 1; }
+  set loop(v) { N('media_set', this[ID], 'loop', v ? 1 : 0); }
+  get networkState() { return mediaState(this)[9]; }
+  get error() {
+    const s = mediaState(this);
+    if (!s[8]) return null;
+    return new MediaError(s[8], N('media_error_message', this[ID]) || '');
+  }
+  get videoWidth() { return mediaState(this)[10]; }
+  get videoHeight() { return mediaState(this)[11]; }
+  get preload() { return this.getAttribute('preload') || 'auto'; }
+  set preload(v) { this.setAttribute('preload', String(v)); }
+  get autoplay() { return this.hasAttribute('autoplay'); }
+  set autoplay(v) { this.toggleAttribute('autoplay', !!v); }
+  get controls() { return this.hasAttribute('controls'); }
+  set controls(v) { this.toggleAttribute('controls', !!v); }
+  get seeking() { return false; }
+  getBuffered() { return new TimeRanges([]); }
+  getSeekable() { const d = this.duration; return new TimeRanges(Number.isFinite(d) && d > 0 ? [[0, d]] : []); }
+  getPlayed() { return new TimeRanges([]); }
+  // A native app has no user-gesture rule, so play() never rejects with NotAllowedError. A
+  // resource that cannot play rejects with NotSupportedError, as the spec says.
+  play() {
+    if (!this.getAttribute('src')) return Promise.reject(new DOMException("Failed to execute 'play' on 'HTMLMediaElement': the element has no supported sources.", 'NotSupportedError'));
+    try { N('media_play', this[ID]); return Promise.resolve(); }
+    catch (e) { return Promise.reject(mediaException(e)); }
+  }
+  pause() { try { N('media_pause', this[ID]); } catch (_) { /* pause never throws */ } }
+  load() { N('media_load', this[ID], this.getAttribute('src') || ''); }
+  canPlayType(type) {
+    if (typeof type !== 'string' || !type) return '';
+    return CAN_PLAY_TYPES[type.split(';')[0].trim().toLowerCase()] || '';
+  }
+  fastSeek(t) { this.currentTime = t; }
+  addTextTrack() { throw new DOMException('Text tracks are not supported', 'NotSupportedError'); }
+}
+HTMLMediaElement.HAVE_NOTHING = HAVE_NOTHING; HTMLMediaElement.HAVE_METADATA = HAVE_METADATA;
+HTMLMediaElement.HAVE_CURRENT_DATA = HAVE_CURRENT_DATA; HTMLMediaElement.HAVE_FUTURE_DATA = HAVE_FUTURE_DATA;
+HTMLMediaElement.HAVE_ENOUGH_DATA = HAVE_ENOUGH_DATA;
+HTMLMediaElement.NETWORK_EMPTY = NETWORK_EMPTY; HTMLMediaElement.NETWORK_IDLE = NETWORK_IDLE;
+HTMLMediaElement.NETWORK_LOADING = NETWORK_LOADING; HTMLMediaElement.NETWORK_NO_SOURCE = NETWORK_NO_SOURCE;
+
+class HTMLAudioElement extends HTMLMediaElement {}
+class HTMLVideoElement extends HTMLMediaElement {
+  get poster() { return this.getAttribute('poster') || ''; }
+  set poster(v) { this.setAttribute('poster', String(v)); }
+  get width() { return this.hasAttribute('width') ? parseFloat(this.getAttribute('width')) : this.offsetWidth; }
+  set width(v) { this.setAttribute('width', String(v)); }
+  get height() { return this.hasAttribute('height') ? parseFloat(this.getAttribute('height')) : this.offsetHeight; }
+  set height(v) { this.setAttribute('height', String(v)); }
+}
+
+global.HTMLMediaElement = HTMLMediaElement;
+global.HTMLAudioElement = HTMLAudioElement;
+global.HTMLVideoElement = HTMLVideoElement;
+global.MediaError = MediaError;
+global.TimeRanges = TimeRanges;
+SPECIAL.audio = HTMLAudioElement;
+SPECIAL.video = HTMLVideoElement;
+tagClasses.set('audio', HTMLAudioElement);
+tagClasses.set('video', HTMLVideoElement);

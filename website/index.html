@@ -399,12 +399,12 @@ rendrix help</code></pre>
               <h3>Works today</h3>
               <ul>
               <li>TypeScript/TSX and CSS in QuickJS, building a real DOM with a real event loop and capture/bubble events</li>
-              <li>Forms, text editing with undo and validation, pickers, observers, Shadow DOM, custom elements, Range/Selection and contenteditable</li>
+              <li>Forms, text editing with undo, validation that paints a message bubble on a failed submit, pickers, observers, Shadow DOM, custom elements, Range/Selection and contenteditable</li>
               <li>CSS cascade, specificity, inheritance, custom properties and <code>var()</code>, media queries, <code>@supports</code>, <code>@layer</code>, <code>@container</code>, nesting, keyframes and transitions</li>
-              <li>Flexbox, grid, block, flexible table, float and multicol approximations</li>
+              <li>Flexbox, grid, block and flexible tables, multicol approximations, floats that text wraps around, and <code>@font-face</code> in TTF/OTF/TTC/WOFF/WOFF2</li>
               <li>GPU drawing with wgpu: one-draw-call SDF shapes, glyph atlas, compositing layers, images (PNG/JPEG/GIF/WebP/SVG), Canvas 2D and SVG painting</li>
               <li>Experimental 3D scenes (<code>RendrixScene</code>, a small WebGL subset)</li>
-              <li>Web APIs: fetch/cookies, WebSocket, Workers, localStorage, URL, AbortController, crypto and clipboard</li>
+              <li>Web APIs: fetch/cookies, WebSocket, Workers, localStorage, URL, AbortController, crypto, clipboard and <code>&lt;audio&gt;</code> playback clocked by the output device's consumed frames</li>
               <li>Native window: DPI, multi-window, OS file dialogs, drag-and-drop and an AccessKit accessibility bridge</li>
               <li>Hot reload, source maps, <code>--inspect</code> snapshots, headless testing, a Solid adapter and an experimental <code>rendrix-web</code> target</li>
               <li><code>rendrix init</code>, <code>dev</code>, <code>build</code>, <code>run</code>, <code>check</code>, <code>package</code>, <code>render</code> and <code>doctor</code></li>
@@ -418,8 +418,8 @@ rendrix help</code></pre>
               <li>A manual screen-reader pass (the AccessKit bridge exists, but Narrator/NVDA/VoiceOver/Orca have not been run)</li>
               <li>macOS and Linux hardware validation — CI builds and tests them, but no manual pass is recorded</li>
               <li>Browser verification of the WebGL2 fallback; browser-backed WebSocket, Worker and localStorage on the web target</li>
-              <li>Service Workers, XHR/IndexedDB, video/audio playback and canvas WebGPU</li>
-              <li>A working React adapter (an experimental one exists but its integration test fails), full table/float fidelity, writing-mode, WOFF2 and complex masks</li>
+              <li>Service Workers, XHR/IndexedDB, video pictures (<code>&lt;video&gt;</code> plays audio but decodes no frame) and canvas WebGPU</li>
+              <li>A working React adapter (an experimental one exists but its integration test fails), the rest of table and float fidelity (auto-width floats, side-by-side packing), writing-mode and complex masks</li>
               <li>A security sandbox for hostile code — capability checks and the 5 s/task interrupt are not a boundary</li>
               <li>A quiet-machine cold-start measurement (a 2026-11-22 concurrent-load run reported an 81 ms first frame)</li>
               </ul>

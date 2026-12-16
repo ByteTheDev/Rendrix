@@ -69,6 +69,11 @@ pub struct EngineStats {
     /// combined box-build + Taffy time; these split it without changing that public value.
     pub last_box_build_micros: u64,
     pub last_taffy_layout_micros: u64,
+    /// The Taffy layout column split three ways: box→Taffy sync, Taffy's own solve, and the
+    /// geometry collect. They sum to `last_taffy_layout_micros` (minus bookkeeping).
+    pub last_taffy_sync_micros: u64,
+    pub last_taffy_solve_micros: u64,
+    pub last_taffy_collect_micros: u64,
     /// Nanoseconds (converted to micros) spent shaping text during the most recent update,
     /// snapshotted from `TextSystem::shape_nanos`. Includes layout measurement and display-list
     /// painting (both call `TextSystem::paragraph`); excludes renderer glyph rasterisation / GPU.
@@ -92,15 +97,40 @@ pub struct EngineStats {
     pub cache_len: usize,
 }
 
+/// A constraint-validation message bubble, anchored to the control that failed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidationBubble {
+    pub node: NodeId,
+    pub message: String,
+}
+
+/// One decoded picture on its way to the GPU, tagged with the element that shows it.
+pub struct VideoFrameUpload {
+    pub node: NodeId,
+    pub width: u32,
+    pub height: u32,
+    /// Interleaved RGBA8, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
 pub struct Engine {
     pub doc: Document,
     pub(crate) text: RefCell<TextSystem>,
+    /// The constraint-validation bubble shown for a failed `reportValidity()` / submit, if any.
+    validation_bubble: Option<ValidationBubble>,
     layout: TaffyEngine,
     pub(crate) assets: Box<dyn AssetProvider>,
     pub(crate) images: RefCell<Images>,
+    /// Current picture size per `<video>` node (what layout treats as its intrinsic size).
+    pub(crate) video_frames: RefCell<HashMap<NodeId, (u32, u32)>>,
+    /// Pictures waiting for the renderer to upload them under `video_image_id(node)`.
+    video_uploads: RefCell<Vec<VideoFrameUpload>>,
     pub viewport: (f32, f32),
     pub scale: f32,
     pub dark: bool,
+    /// The user's "reduce motion" preference, what `@media (prefers-reduced-motion: reduce)`
+    /// matches against. The platform owns the real value (an OS setting, or the browser's).
+    pub reduced_motion: bool,
     /// Safe-area insets (top, right, bottom, left) in CSS px, exposed as `env(safe-area-inset-*)`.
     pub safe_area: [f32; 4],
     /// On-screen keyboard height in CSS px, exposed as `env(keyboard-inset-height)`.
@@ -108,7 +138,7 @@ pub struct Engine {
 
     pub(crate) rules: RuleSet,
     pub(crate) rules_dirty: bool,
-    pub(crate) rules_media_sig: Option<(u32, u32, u32, bool)>,
+    pub(crate) rules_media_sig: Option<(u32, u32, u32, bool, bool)>,
     pub(crate) adopted_sheets: Vec<String>,
     pub(crate) loaded_fonts: HashSet<String>,
     pub(crate) styles: Vec<Option<Arc<ComputedStyle>>>,
@@ -136,6 +166,13 @@ pub struct Engine {
     /// True when the last `restyle` changed a layout-affecting property (or added
     /// a box). Paint-only restyles leave this false so `update` can skip Taffy.
     pub(crate) style_layout_changed: bool,
+    /// Live computed styles that carry a `float`/`clear` or a `calc()` dimension, counted as
+    /// styles are written (`restyle`) and retired (`take_freed`). Both post-passes below are
+    /// whole-tree walks that cannot change anything when the count is zero — the common case
+    /// for an app with no floats and no `calc()` — so they are skipped instead of walking
+    /// every box on every layout.
+    pub(crate) style_floats: usize,
+    pub(crate) style_calcs: usize,
     last_gc: f64,
     freed_log: Vec<NodeId>,
     pub stats: EngineStats,
@@ -146,6 +183,39 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Book-keeping for [`Engine::style_floats`] / [`Engine::style_calcs`]: add a live style.
+    pub(crate) fn count_style_features(&mut self, s: &Arc<ComputedStyle>) {
+        if s.float != rendrix_css::Float::None || s.clear != rendrix_css::Clear::None {
+            self.style_floats += 1;
+        }
+        if rendrix_layout::has_calc_in_style(s) {
+            self.style_calcs += 1;
+        }
+    }
+
+    /// Retire a style that is being replaced or dropped (its counters were added on write).
+    pub(crate) fn retire_style_features(&mut self, s: Option<&ComputedStyle>) {
+        let Some(s) = s else { return };
+        if s.float != rendrix_css::Float::None || s.clear != rendrix_css::Clear::None {
+            self.style_floats = self.style_floats.saturating_sub(1);
+        }
+        if rendrix_layout::has_calc_in_style(s) {
+            self.style_calcs = self.style_calcs.saturating_sub(1);
+        }
+    }
+
+    /// The float/clear post-pass only re-arranges containers whose children float or clear;
+    /// with no floating or clearing style anywhere it provably changes nothing.
+    pub(crate) fn has_float_or_clear(&self) -> bool {
+        self.style_floats > 0
+    }
+
+    /// True when some computed style still carries a `calc()` dimension, which is the only
+    /// thing a second exact layout pass is needed for.
+    pub(crate) fn has_calc_styles(&self) -> bool {
+        self.style_calcs > 0
+    }
+
     pub fn new(assets: Box<dyn AssetProvider>) -> Engine {
         Engine::with_document(Document::new(), assets)
     }
@@ -154,12 +224,16 @@ impl Engine {
         Engine {
             doc,
             text: RefCell::new(TextSystem::new()),
+            validation_bubble: None,
             layout: TaffyEngine::new(),
             assets,
             images: RefCell::new(Images::default()),
+            video_frames: RefCell::new(HashMap::new()),
+            video_uploads: RefCell::new(Vec::new()),
             viewport: (800.0, 600.0),
             scale: 1.0,
             dark: false,
+            reduced_motion: false,
             safe_area: [0.0; 4],
             keyboard_h: 0.0,
             rules: RuleSet::new(),
@@ -186,6 +260,8 @@ impl Engine {
             force_repaint: true,
             style_changed: false,
             style_layout_changed: false,
+            style_floats: 0,
+            style_calcs: 0,
             last_gc: 0.0,
             freed_log: Vec::new(),
             stats: EngineStats::default(),
@@ -225,6 +301,15 @@ impl Engine {
         }
     }
 
+    /// The user's reduced-motion preference: re-filters rules so `@media (prefers-reduced-motion)`
+    /// blocks follow it.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        if self.reduced_motion != reduced {
+            self.reduced_motion = reduced;
+            self.rules_dirty = true;
+        }
+    }
+
     /// Add a constructed stylesheet (from `adoptedStyleSheets`/framework injection).
     pub fn add_stylesheet(&mut self, css: &str) {
         self.adopted_sheets.push(css.to_string());
@@ -260,6 +345,44 @@ impl Engine {
     /// Images decoded since the last call; the renderer must upload them under their ids.
     pub fn take_image_uploads(&self) -> Vec<ImageEntry> {
         std::mem::take(&mut self.images.borrow_mut().pending_upload)
+    }
+
+    /// Show a decoded video picture for `node`. The picture is queued for upload under
+    /// `rendrix_gfx::video_image_id(node)`, so a stream overwrites one texture instead of
+    /// allocating one per frame. The first picture of a node also marks layout dirty (its
+    /// intrinsic size just became known); later ones are paint-only, so a playing video never
+    /// re-solves layout.
+    pub fn set_video_frame(&mut self, node: NodeId, width: u32, height: u32, rgba: Vec<u8>) {
+        if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+            return;
+        }
+        let first = self.video_frames.borrow_mut().insert(node, (width, height)).is_none();
+        self.video_uploads.borrow_mut().push(VideoFrameUpload { node, width, height, rgba });
+        if first {
+            // The intrinsic size lives outside ComputedStyle (like a replaced element's
+            // width/height attribute), so the box has to be rebuilt once and layout re-solved.
+            // Later frames keep that size unchanged and are paint-only.
+            self.doc.dirty.content = true;
+            self.doc.mark_style_dirty(node);
+        }
+        self.doc.dirty.paint = true;
+    }
+
+    /// The picture size a `<video>` node currently shows, once it has one.
+    pub fn video_size(&self, node: NodeId) -> Option<(u32, u32)> {
+        self.video_frames.borrow().get(&node).copied()
+    }
+
+    /// Pictures queued since the last call; the renderer uploads each under its node's id.
+    pub fn take_video_uploads(&self) -> Vec<VideoFrameUpload> {
+        std::mem::take(&mut self.video_uploads.borrow_mut())
+    }
+
+    /// Stop showing pictures for a node (its element was released or unloaded).
+    pub fn clear_video_frame(&mut self, node: NodeId) {
+        if self.video_frames.borrow_mut().remove(&node).is_some() {
+            self.doc.dirty.paint = true;
+        }
     }
 
     pub fn read_asset(&self, path: &str) -> Option<Vec<u8>> {
@@ -366,6 +489,9 @@ impl Engine {
         self.stats.last_paint_micros = 0;
         self.stats.last_box_build_micros = 0;
         self.stats.last_taffy_layout_micros = 0;
+        self.stats.last_taffy_sync_micros = 0;
+        self.stats.last_taffy_solve_micros = 0;
+        self.stats.last_taffy_collect_micros = 0;
         self.stats.last_text_shape_micros = 0;
         self.stats.last_prewarm_micros = 0;
         // Latch the first repainted update. A second `update` inside the same `Session::frame`
@@ -386,24 +512,36 @@ impl Engine {
         // Nodes freed by the DOM must not leave stale caches behind.
         for id in self.doc.take_freed() {
             self.freed_log.push(id);
-            if let Some(s) = self.styles.get_mut(id as usize) {
-                *s = None;
+            if let Some(slot) = self.styles.get_mut(id as usize) {
+                if let Some(prev) = slot.take() {
+                    self.retire_style_features(Some(&prev));
+                }
             }
             self.anim.remove(&id);
-            self.pseudo.remove(&(id, true));
-            self.pseudo.remove(&(id, false));
+            if let Some(prev) = self.pseudo.remove(&(id, true)) {
+                self.retire_style_features(Some(&prev));
+            }
+            if let Some(prev) = self.pseudo.remove(&(id, false)) {
+                self.retire_style_features(Some(&prev));
+            }
             self.scroll.borrow_mut().remove(&id);
         }
         let dirty = self.doc.take_dirty();
         // Subtrees that were detached lose their cached styles: re-attaching restyles them in context.
         for root in &dirty.detached {
             for n in self.doc.depth_first(*root) {
-                if let Some(s) = self.styles.get_mut(n as usize) {
-                    *s = None;
+                if let Some(slot) = self.styles.get_mut(n as usize) {
+                    if let Some(prev) = slot.take() {
+                        self.retire_style_features(Some(&prev));
+                    }
                 }
                 self.anim.remove(&n);
-                self.pseudo.remove(&(n, true));
-                self.pseudo.remove(&(n, false));
+                if let Some(prev) = self.pseudo.remove(&(n, true)) {
+                    self.retire_style_features(Some(&prev));
+                }
+                if let Some(prev) = self.pseudo.remove(&(n, false)) {
+                    self.retire_style_features(Some(&prev));
+                }
             }
         }
         // P3 phase-1: a rebuild caused only by the media-context change (resize, DPR, dark
@@ -562,6 +700,7 @@ impl Engine {
                         let box_elapsed = t1.elapsed();
                         self.stats.last_box_build_micros += box_elapsed.as_micros() as u64;
                         let hint = if dirty_boxes.is_empty() { None } else { Some(&dirty_boxes) };
+                        self.layout.calc_hint = Some(self.has_calc_styles());
                         self.layout.layout_incremental_in_place(
                             &tree,
                             self.viewport,
@@ -571,8 +710,13 @@ impl Engine {
                         );
                         self.stats.last_taffy_layout_micros +=
                             t1.elapsed().saturating_sub(box_elapsed).as_micros() as u64;
+                        self.stats.last_taffy_sync_micros += self.layout.last_sync_micros;
+                        self.stats.last_taffy_solve_micros += self.layout.last_solve_micros;
+                        self.stats.last_taffy_collect_micros += self.layout.last_collect_micros;
                         self.layout_tree = Some(tree);
-                        self.apply_float_clear();
+                        if self.has_float_or_clear() && self.apply_float_clear() {
+                            self.relayout_after_float_wrap();
+                        }
                     }
                     // else: `tree` may have been partially drained into the reuse pool, so it
                     // is dropped here and the full rebuild below replaces it.
@@ -602,10 +746,16 @@ impl Engine {
                         }
                     }
                     let t_taffy = web_time::Instant::now();
+                    self.layout.calc_hint = Some(self.has_calc_styles());
                     self.layout_result = self.layout.layout(&tree, self.viewport, &mut Measurer(&self.text));
                     self.stats.last_taffy_layout_micros += t_taffy.elapsed().as_micros() as u64;
+                    self.stats.last_taffy_sync_micros += self.layout.last_sync_micros;
+                    self.stats.last_taffy_solve_micros += self.layout.last_solve_micros;
+                    self.stats.last_taffy_collect_micros += self.layout.last_collect_micros;
                     self.layout_tree = Some(tree);
-                    self.apply_float_clear();
+                    if self.has_float_or_clear() && self.apply_float_clear() {
+                        self.relayout_after_float_wrap();
+                    }
                 } else {
                     self.layout_tree = None;
                     self.layout_result = LayoutResult::default();
@@ -690,6 +840,10 @@ impl Engine {
         let mut painter = paint::Painter::new(self, &self.layout_result, list, html);
         painter.set_skip_body_background(skip_body);
         painter.paint_root(&tree);
+        if let (Some(rect), Some((_, message))) = (self.validation_bubble_rect(), self.validation_bubble()) {
+            let content = self.bubble_content(message);
+            painter.push_validation_bubble(rect, &content, self.bubble_colors());
+        }
         let paint::Painter { list, hits, scrolls, .. } = painter;
         let mut rects = HashMap::new();
         for h in &hits {
@@ -777,9 +931,102 @@ impl Engine {
     /// width (auto-width floats size like blocks), containers do not auto-expand around
     /// floats, floats never interact across containing blocks, and inline content does not
     /// wrap around a float.
-    pub(crate) fn apply_float_clear(&mut self) {
-        if let Some(tree) = self.layout_tree.as_ref() {
-            apply_float_clear(tree, &mut self.layout_result);
+    pub(crate) fn apply_float_clear(&mut self) -> bool {
+        match self.layout_tree.as_mut() {
+            Some(tree) => apply_float_clear(tree, &mut self.layout_result),
+            None => false,
+        }
+    }
+
+    /// Show the constraint-validation bubble anchored to `node`, with the browser-ish message the
+    /// failing constraint produced. One bubble is live at a time, like a browser.
+    pub fn show_validation_bubble(&mut self, node: NodeId, message: impl Into<String>) {
+        let message = message.into();
+        if self.validation_bubble.as_ref().is_some_and(|b| b.node == node && b.message == message) {
+            return;
+        }
+        self.validation_bubble = Some(ValidationBubble { node, message });
+        self.force_repaint = true;
+    }
+
+    /// Hide the bubble, either for one control (`Some(node)`) or unconditionally (`None`).
+    /// Returns whether a bubble was showing.
+    pub fn dismiss_validation_bubble(&mut self, node: Option<NodeId>) -> bool {
+        let matches = match (&self.validation_bubble, node) {
+            (Some(b), Some(n)) => b.node == n,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if matches {
+            self.validation_bubble = None;
+            self.force_repaint = true;
+        }
+        matches
+    }
+
+    /// The live bubble `(control, message)`, for the accessibility tree and for tests.
+    pub fn validation_bubble(&self) -> Option<(NodeId, &str)> {
+        self.validation_bubble.as_ref().map(|b| (b.node, b.message.as_str()))
+    }
+
+    /// Where the bubble is painted, in viewport coordinates: below the control when it fits, above
+    /// it otherwise, and always inside the viewport.
+    pub fn validation_bubble_rect(&self) -> Option<[f32; 4]> {
+        let bubble = self.validation_bubble.as_ref()?;
+        let control = *self.rects.get(&bubble.node)?;
+        let (w, h) = self.bubble_size(&bubble.message, control[2]);
+        let gap = 6.0;
+        let below = control[1] + control[3] + gap;
+        let y = if below + h <= self.viewport.1 - 4.0 { below } else { (control[1] - gap - h).max(4.0) };
+        let x = (control[0] + control[2] / 2.0 - w / 2.0).clamp(4.0, (self.viewport.0 - w - 4.0).max(4.0));
+        Some([x, y, w, h])
+    }
+
+    /// Bubble width and height for a message, measured with the app's text system at `min_w`
+    /// (the anchor width) and never wider than the viewport.
+    fn bubble_size(&self, message: &str, min_w: f32) -> (f32, f32) {
+        let content = self.bubble_content(message);
+        let width = min_w.clamp(160.0, (self.viewport.0 - 16.0).max(160.0));
+        let (_, text_h) = self.text.borrow_mut().measure(&content, Some(width - 24.0));
+        (width, text_h + 18.0)
+    }
+
+    /// The bubble's text as inline content in the app's own body font, so the message reads like the
+    /// rest of the page rather than a system dialog.
+    fn bubble_content(&self, message: &str) -> rendrix_layout::InlineContent {
+        let mut style = self
+            .doc
+            .body()
+            .and_then(|b| self.style_of(b))
+            .map(|s| (*s).clone())
+            .unwrap_or_default();
+        style.font_size = 13.0;
+        style.line_height = rendrix_css::LineHeight::Px(18.0);
+        style.color = self.bubble_colors().1;
+        style.text_align = rendrix_css::TextAlign::Left;
+        let style = std::sync::Arc::new(style);
+        rendrix_layout::InlineContent::new(
+            vec![rendrix_layout::InlineRun { text: message.to_string(), style: style.clone(), node: 0, is_break: false }],
+            style,
+        )
+    }
+
+    /// `(background, text)` for the bubble: the app's own text colour as the bubble surface and its
+    /// page background as the label, so the bubble follows the app's palette either way round.
+    fn bubble_colors(&self) -> (Color, Color) {
+        let body = self.doc.body().and_then(|b| self.style_of(b));
+        let ink = body.as_ref().map(|s| s.color).unwrap_or(Color::BLACK);
+        let paper = body.as_ref().map(|s| s.background_color).filter(|c| c.a > 0.0).unwrap_or(Color::WHITE);
+        let surface = Color { a: 0.96, ..ink };
+        (surface, paper)
+    }
+
+    /// Re-run layout once after floats changed a text block's wrap: line widths moved, so the
+    /// heights Taffy computed are stale. Only reached when a float actually overlaps text.
+    fn relayout_after_float_wrap(&mut self) {
+        if let Some(tree) = self.layout_tree.as_mut() {
+            self.layout_result = self.layout.layout(tree, self.viewport, &mut Measurer(&self.text));
+            self.apply_float_clear();
         }
     }
 
@@ -903,6 +1150,7 @@ impl Engine {
             rendrix_css::Dim::Px(v) => px(v),
             rendrix_css::Dim::Percent(p) => format!("{p}%"),
             rendrix_css::Dim::Calc(p, v) => format!("calc({p}% + {}px)", (v * 1000.0).round() / 1000.0),
+            rendrix_css::Dim::FitContent => "fit-content".to_string(),
         };
         let color = |c: Color| {
             let (r, g, b) = ((c.r * 255.0).round(), (c.g * 255.0).round(), (c.b * 255.0).round());
@@ -1097,6 +1345,17 @@ impl Engine {
                 rendrix_css::Clear::Left => "left",
                 rendrix_css::Clear::Right => "right",
                 rendrix_css::Clear::Both => "both",
+            }
+            .into(),
+            "writing-mode" => match s.writing_mode {
+                rendrix_css::WritingMode::HorizontalTb => "horizontal-tb",
+                rendrix_css::WritingMode::VerticalRl => "vertical-rl",
+                rendrix_css::WritingMode::VerticalLr => "vertical-lr",
+            }
+            .into(),
+            "table-layout" => match s.table_layout {
+                rendrix_css::TableLayout::Auto => "auto",
+                rendrix_css::TableLayout::Fixed => "fixed",
             }
             .into(),
             "column-count" => s.column_count.map(|n| n.to_string()).unwrap_or_else(|| "auto".into()),
@@ -1367,10 +1626,13 @@ impl Engine {
 
 /// One containing block of the float/clear post-pass; see
 /// [`Engine::apply_float_clear`].
-fn apply_float_clear(tree: &LayoutNode, out: &mut LayoutResult) {
+///
+/// Returns whether a text block's float wrap changed, in which case the caller has to lay the
+/// tree out once more (the wrap changes line widths, so heights and positions depend on it).
+fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
     use rendrix_css::{Clear, Float};
 
-    fn adjust(parent: &LayoutNode, out: &mut LayoutResult) {
+    fn adjust(parent: &mut LayoutNode, out: &mut LayoutResult) -> bool {
         // Floats and clears only re-arrange a container's own children. When none of this
         // parent's children float or clear, the pass is a no-op for it: skip the child
         // collect + sort entirely (the per-parent sort was a whole-tree cost on every
@@ -1379,10 +1641,7 @@ fn apply_float_clear(tree: &LayoutNode, out: &mut LayoutResult) {
             c.style.float != Float::None || c.style.clear != Clear::None
         });
         if !relevant {
-            for c in &parent.children {
-                adjust(c, out);
-            }
-            return;
+            return parent.children.iter_mut().fold(false, |changed, c| adjust(c, out) || changed);
         }
         if let Some(pbox) = out.boxes.get(&parent.id).copied() {
             let cx = pbox.border[3] + pbox.padding[3];
@@ -1398,11 +1657,17 @@ fn apply_float_clear(tree: &LayoutNode, out: &mut LayoutResult) {
                 .collect();
             kids.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.2.partial_cmp(&b.2).unwrap()));
             let mut push = 0.0f32;
+            // Floats are out of flow: their space is handed back to the siblings after them, which
+            // is what lets text start at the top of the block and flow *beside* the float.
+            let mut pull = 0.0f32;
             let (mut left_bottom, mut right_bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            // Floats placed in this block so far: floats pack side by side on a line.
+            let mut placed: Vec<FloatRect> = Vec::new();
             for (id, _, _) in kids {
                 let Some(st) = parent.children.iter().find(|c| c.id == id).map(|c| c.style.clone()) else { continue };
+                let floating = st.float != Float::None;
                 let Some(b) = out.boxes.get_mut(&id) else { continue };
-                b.y += push;
+                b.y += push - if floating { 0.0 } else { pull };
                 let req = match st.clear {
                     Clear::Left => left_bottom,
                     Clear::Right => right_bottom,
@@ -1415,24 +1680,191 @@ fn apply_float_clear(tree: &LayoutNode, out: &mut LayoutResult) {
                     push += dy;
                 }
                 match st.float {
-                    Float::Left => {
-                        b.x = cx;
-                        left_bottom = left_bottom.max(b.y + b.height);
-                    }
-                    Float::Right => {
-                        b.x = cx + cw - b.width;
-                        right_bottom = right_bottom.max(b.y + b.height);
+                    Float::Left | Float::Right => {
+                        // The in-flow y the float would have without the siblings above it: a
+                        // float starts from the top of the block, not below the previous float.
+                        let (x, y) = place_float(b.width, b.height, b.y - push - pull, st.float, &placed, cx, cw);
+                        b.x = x;
+                        b.y = y;
+                        placed.push(FloatRect { x, y, w: b.width, h: b.height });
+                        match st.float {
+                            Float::Left => left_bottom = left_bottom.max(y + b.height),
+                            _ => right_bottom = right_bottom.max(y + b.height),
+                        }
+                        pull += b.height;
                     }
                     Float::None => {}
                 }
             }
         }
-        for c in &parent.children {
-            adjust(c, out);
+        let mut changed = wrap_text_around_floats(parent, out);
+        // A block that only wrapped floats keeps the content height its in-flow children need,
+        // even though the floats now sit beside them (browsers exclude floats from auto height).
+        {
+            if let Some(pb) = out.boxes.get(&parent.id).copied() {
+                if matches!(parent.style.height, rendrix_css::Dim::Auto) {
+                    let mut bottom = 0.0f32;
+                    for c in &parent.children {
+                        if c.style.float != Float::None {
+                            continue;
+                        }
+                        if let Some(b) = out.boxes.get(&c.id) {
+                            bottom = bottom.max(b.y + b.height);
+                        }
+                    }
+                    if bottom > 0.0 {
+                        let height = bottom + pb.padding[2] + pb.border[2];
+                        if let Some(b) = out.boxes.get_mut(&parent.id) {
+                            b.height = height;
+                        }
+                    }
+                }
+            }
         }
+        for c in &mut parent.children {
+            changed |= adjust(c, out);
+        }
+        changed
     }
 
-    adjust(tree, out);
+    adjust(tree, out)
+}
+
+/// A placed float, in containing-block coordinates.
+#[derive(Debug, Clone, Copy)]
+struct FloatRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Where a float of `w` x `h` goes: the highest line at or below `top` with room for it on its
+/// side, beside the floats already placed (CSS 2.1 float placement — a float's top is never
+/// above an earlier float's top, and it takes the first gap on that line that fits).
+fn place_float(w: f32, h: f32, top: f32, side: rendrix_css::Float, placed: &[FloatRect], cx: f32, cw: f32) -> (f32, f32) {
+    use rendrix_css::Float;
+    let left = side == Float::Left;
+    // Candidate lines: the float's own in-flow top, and the bottom edge of every float that
+    // could still be in the way.
+    let mut lines: Vec<f32> = vec![top];
+    lines.extend(placed.iter().filter(|p| p.y + p.h > top).map(|p| p.y + p.h));
+    lines.sort_by(f32::total_cmp);
+    lines.dedup();
+    for y in lines {
+        let mut x = if left { cx } else { cx + cw - w };
+        // Slide along the line past every float that overlaps it vertically.
+        for _ in 0..64 {
+            let mut blocked = false;
+            for p in placed {
+                if p.y < y + h && p.y + p.h > y {
+                    let overlaps = p.x < x + w && x < p.x + p.w;
+                    if overlaps {
+                        x = if left { p.x + p.w } else { p.x - w };
+                        blocked = true;
+                    }
+                }
+            }
+            if !blocked {
+                break;
+            }
+        }
+        let fits = if left { x + w <= cx + cw + 0.01 } else { x >= cx - 0.01 };
+        if fits {
+            return (x, y);
+        }
+    }
+    // No line has room: under the last float on this side.
+    let (x, y) = (if left { cx } else { cx + cw - w }, top);
+    let bottom = placed.iter().map(|p| p.y + p.h).fold(top, f32::max);
+    (x, bottom)
+}
+
+/// Give the text inside a block that sits next to floats the exclusion bands its lines flow
+/// around, in paragraph coordinates. Only the `float: left | right` boxes of this block are
+/// considered (floats never reach across containing blocks), which is the common case: text after
+/// a floated image or callout in the same block.
+fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult) -> bool {
+    use rendrix_css::Float;
+
+    let floats: Vec<([f32; 2], f32, f32, Float)> = parent
+        .children
+        .iter()
+        .filter(|c| c.style.float != Float::None)
+        .filter_map(|c| out.boxes.get(&c.id).map(|b| ([b.x, b.y], b.width, b.height, c.style.float)))
+        .collect();
+    if floats.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for child in &mut parent.children {
+        changed |= wrap_subtree(child, &floats, out);
+    }
+    changed
+}
+
+/// Apply the bands to every text node under `node`, accumulating offsets so the bands land in the
+/// text node's own paragraph coordinates.
+fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_css::Float)], out: &LayoutResult) -> bool {
+    use rendrix_css::Float;
+    use rendrix_layout::{FloatBand, FloatWrap};
+
+    let Some(b) = out.boxes.get(&node.id).copied() else { return false };
+    let content_x = b.x + b.border[3] + b.padding[3];
+    let content_y = b.y + b.border[0] + b.padding[0];
+    let mut changed = false;
+    match &mut node.kind {
+        rendrix_layout::LayoutKind::Text(content) => {
+            let mut bands: Vec<FloatBand> = Vec::new();
+            for &([fx, fy], fw, fh, side) in floats {
+                let top = fy - content_y;
+                let bottom = top + fh;
+                if bottom <= 0.0 {
+                    continue;
+                }
+                let left = if side == Float::Left { (fx + fw - content_x).max(0.0) } else { 0.0 };
+                let right = if side == Float::Right { (content_x + b.width - fx).max(0.0) } else { 0.0 };
+                if left > 0.0 || right > 0.0 {
+                    bands.push(FloatBand { top: top.max(0.0), bottom, left, right });
+                }
+            }
+            if bands.is_empty() {
+                return false;
+            }
+            bands.sort_by(|a, b| a.top.total_cmp(&b.top));
+            // Merge overlapping floats into non-overlapping bands: a line beside two floats gets the
+            // wider of the two insets on each side.
+            let mut merged: Vec<FloatBand> = Vec::with_capacity(bands.len());
+            for band in bands {
+                match merged.last_mut() {
+                    Some(last) if band.top < last.bottom => {
+                        let old_bottom = last.bottom;
+                        last.bottom = last.bottom.max(band.bottom);
+                        last.left = last.left.max(band.left);
+                        last.right = last.right.max(band.right);
+                        if band.bottom > old_bottom {
+                            last.bottom = band.bottom;
+                        }
+                    }
+                    _ => merged.push(band),
+                }
+            }
+            let previous = content.float_wrap.as_deref().cloned().unwrap_or_default();
+            if previous.bands != merged {
+                let wrap = std::sync::Arc::new(FloatWrap { bands: merged });
+                if let rendrix_layout::LayoutKind::Text(slot) = &mut node.kind {
+                    *slot = std::sync::Arc::new((**slot).clone().with_float_wrap(wrap));
+                }
+                changed = true;
+            }
+        }
+        _ => {
+            for child in &mut node.children {
+                changed |= wrap_subtree(child, floats, out);
+            }
+        }
+    }
+    changed
 }
 
 fn serialize_filter(ops: &[rendrix_css::FilterOp]) -> String {

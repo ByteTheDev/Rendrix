@@ -19,6 +19,8 @@ glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sys-locale.workspace = true
+brotli-decompressor.workspace = true
+miniz_oxide.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
@@ -29,6 +31,10 @@ read-fonts = "=0.41.0"
 
 [[bench]]
 name = "text"
+harness = false
+
+[[bench]]
+name = "scene3d"
 harness = false
 
 # Web: WebGPU first, WebGL2 as the fallback for browsers (older iOS/Android WebViews) without it.

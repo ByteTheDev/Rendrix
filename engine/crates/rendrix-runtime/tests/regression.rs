@@ -17,22 +17,29 @@ use rendrix_js::{DomHost, Host, Permissions, Val};
 use rendrix_runtime::bundle::AppBundle;
 use rendrix_runtime::session::{MemoryClipboard, Session};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ------------------------------------------------------------------------------------
 // Dev-only counting allocator (mirrors benches/pipeline.rs; per-test-binary statics).
 // ------------------------------------------------------------------------------------
 
 struct CountingAlloc;
-static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Bytes allocated by *this* thread. Tests in one binary run on parallel threads, so a
+    /// process-wide counter attributes other tests' allocations to whichever test is measuring —
+    /// which made `allocation_and_shape_budgets` fail on a busy CI runner while the frame it was
+    /// measuring allocated nothing. Per-thread counting measures what the assertion claims.
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+            // `try_with`: live TLS is unavailable while a thread is being torn down.
+            let _ = ALLOCATED.try_with(|n| n.set(n.get() + layout.size()));
         }
         p
     }
@@ -45,7 +52,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 fn allocated() -> usize {
-    ALLOCATED.load(Ordering::Relaxed)
+    ALLOCATED.with(|n| n.get())
 }
 
 fn bundle(html: &str, main_js: &str) -> AppBundle {
@@ -199,7 +206,7 @@ fn first_frame_breakdown_is_latched_and_idle_frames_do_not_reshape() {
 #[test]
 fn dialog_mock_resolves_without_os_ui() {
     let engine = Rc::new(RefCell::new(Engine::new(Box::new(MapAssets::default()))));
-    let mut host = DomHost::new(engine, "regression", Permissions::allow_all());
+    let mut host = DomHost::in_memory(engine, "regression", Permissions::allow_all());
     host.set_dialog_mock(Some(Some(vec!["/tmp/picked.txt".to_string()])));
     let r = Host::call(&mut host, "dialog_open", &[Val::Num(7.0), Val::Str("{}".into())]);
     assert!(r.is_ok(), "dialog_open op exists: {r:?}");
@@ -222,7 +229,7 @@ fn dialog_mock_resolves_without_os_ui() {
 #[test]
 fn ws_invalid_url_reports_error_completion() {
     let engine = Rc::new(RefCell::new(Engine::new(Box::new(MapAssets::default()))));
-    let mut host = DomHost::new(engine, "regression", Permissions::allow_all());
+    let mut host = DomHost::in_memory(engine, "regression", Permissions::allow_all());
     let r = Host::call(&mut host, "ws_connect", &[Val::Num(1.0), Val::Str("http://not-a-ws-url".into())]);
     assert!(r.is_ok(), "ws_connect validates scheme asynchronously: {r:?}");
     let errs: Vec<_> = host.poll_fetches().into_iter().filter(|f| f.status_text == TAG_WS_ERROR).collect();

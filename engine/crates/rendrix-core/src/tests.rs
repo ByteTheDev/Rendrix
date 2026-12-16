@@ -49,6 +49,76 @@ fn block_text_wraps_and_sizes_to_content() {
     assert!(rect(&e2, "p")[3] < 24.0, "one line high");
 }
 
+
+/// The float/clear re-arrange pass and Taffy's `calc()` probe are whole-tree walks that are
+/// skipped when no live style needs them. The counters that gate them must track styles as
+/// they are written, replaced and retired, or a float would silently stop being laid out.
+#[test]
+fn float_and_calc_style_counters_gate_the_post_passes() {
+    let mut e = engine(
+        r#"<div id="box"><div id="fl" class="f">float</div><p id="txt">body text that flows beside the float</p></div>"#,
+        "body{margin:0} #box{width:300px} .f{float:left;width:80px;height:40px} p{margin:0}",
+        800.0,
+        600.0,
+    );
+    assert!(e.has_float_or_clear(), "a floating box keeps the post-pass enabled");
+    assert!(!e.has_calc_styles(), "no calc() in this document");
+    let before = rect(&e, "txt");
+
+    // Dropping the float must retire its counter, or the gate would stay on forever.
+    let fl = by_id(&e, "fl");
+    e.doc.set_attr(fl, "class", "");
+    e.update(1.0);
+    assert!(!e.has_float_or_clear(), "removing the last float retires the counter");
+    let after = rect(&e, "txt");
+    // Floating, the div sits beside the paragraph (both at the top); in flow it pushes the paragraph
+    // down by its own line height, so the move proves the post-pass stopped re-arranging.
+    assert!(near(before[1], 0.0), "paragraph starts at the top beside the float: {before:?}");
+    assert!(after[1] > before[1], "without the float the div takes flow space above the paragraph: {before:?} -> {after:?}");
+
+    // Re-adding it re-arms the pass and the float is placed again.
+    e.doc.set_attr(fl, "class", "f");
+    e.update(2.0);
+    assert!(e.has_float_or_clear(), "float re-armed");
+    assert!(near(rect(&e, "txt")[1], before[1]), "float wrap restored");
+
+    // A generated box's float counts too: ::before content is a real box in the tree.
+    let g = engine(r#"<div id="box"><p id="txt">text</p></div>"#, "body{margin:0} #box{width:300px} p::before{content:'*';float:left;width:20px;height:20px}", 800.0, 600.0);
+    // The generated box is a real float in the box tree, so it must arm the same counter; float
+    // geometry itself is covered by `text_wraps_around_a_float` and the stacked-float test.
+    assert!(g.has_float_or_clear(), "a ::before float keeps the post-pass enabled");
+    assert!(rect(&g, "txt")[2] > 0.0);
+
+    // calc() dimensions are counted as well.
+    let mut c = engine(
+        r#"<div id="a"></div>"#,
+        "body{margin:0} #a{width:calc(50% - 10px);height:20px}",
+        800.0,
+        600.0,
+    );
+    assert!(c.has_calc_styles(), "the calc() width is counted");
+    assert!(near(rect(&c, "a")[2], 390.0), "calc() resolved against the parent: {:?}", rect(&c, "a"));
+    let a = by_id(&c, "a");
+    c.doc.set_attr(a, "style", "width:120px;height:20px");
+    c.update(1.0);
+    assert!(!c.has_calc_styles(), "removing the calc() width retires the counter");
+    assert!(near(rect(&c, "a")[2], 120.0));
+}
+
+/// A float added *after* a frame with none must re-enable the post-pass that was skipped, or the
+/// float would be laid out but never re-arranged.
+#[test]
+fn float_added_later_still_re_arranges() {
+    let mut e = engine(r#"<div id="box"><p id="txt">text beside nothing yet</p></div>"#, "body{margin:0} #box{width:300px} p{margin:0} .f{float:left;width:100px}", 800.0, 600.0);
+    assert!(!e.has_float_or_clear());
+    let y0 = rect(&e, "txt")[1];
+    let p = by_id(&e, "txt");
+    e.doc.set_attr(p, "class", "f");
+    e.update(1.0);
+    assert!(e.has_float_or_clear(), "the new float is counted");
+    assert!(near(rect(&e, "txt")[0], 0.0) && near(rect(&e, "txt")[1], y0), "the float is placed by the post-pass");
+}
+
 #[test]
 fn inline_elements_flow_inside_one_paragraph() {
     let e = engine(r#"<p id="p">Hello <b id="b">bold</b> and <i>italic</i> text</p>"#, "body{margin:0} p{margin:0}", 800.0, 600.0);
@@ -768,6 +838,85 @@ fn floats_pin_to_the_content_edges() {
 }
 
 #[test]
+fn floats_pack_side_by_side_on_one_line() {
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a,#b{float:left;width:100px;height:40px}",
+        800.0,
+        600.0,
+    );
+    let (a, b) = (rect(&e, "a"), rect(&e, "b"));
+    assert!(near(a[0], 0.0) && near(a[1], 0.0), "first float at the start of the line: {a:?}");
+    assert!(near(b[0], 100.0) && near(b[1], 0.0), "second float beside it, not below: {b:?}");
+}
+
+#[test]
+fn a_float_that_does_not_fit_wraps_to_the_next_line() {
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div><div id="c">c</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a,#b,#c{float:left;width:120px;height:40px}",
+        800.0,
+        600.0,
+    );
+    let (a, b, c) = (rect(&e, "a"), rect(&e, "b"), rect(&e, "c"));
+    assert!(near(a[0], 0.0) && near(b[0], 120.0) && near(a[1], b[1]), "two per 300px line: {a:?} {b:?}");
+    assert!(near(c[0], 0.0) && near(c[1], 40.0), "the third starts the next line: {c:?}");
+}
+
+#[test]
+fn a_right_float_sits_beside_a_left_float() {
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a{float:left;width:100px;height:40px} #b{float:right;width:80px;height:20px}",
+        800.0,
+        600.0,
+    );
+    let (a, b) = (rect(&e, "a"), rect(&e, "b"));
+    assert!(near(a[0], 0.0) && near(b[0], 220.0), "pinned to opposite edges: {a:?} {b:?}");
+    assert!(near(a[1], b[1]) && near(a[1], 0.0), "both on the same line: {a:?} {b:?}");
+}
+
+#[test]
+fn floats_with_different_heights_share_a_line() {
+    // The short float keeps its line; a following float starts a new line only if the first
+    // one's bottom edge is still in the way.
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div><div id="c">c</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a,#c{float:left;width:100px;height:40px} #b{float:left;width:100px;height:10px}",
+        800.0,
+        600.0,
+    );
+    let (a, b, c) = (rect(&e, "a"), rect(&e, "b"), rect(&e, "c"));
+    assert!(near(a[0], 0.0) && near(b[0], 100.0) && near(c[0], 200.0), "three to a 300px line: {a:?} {b:?} {c:?}");
+    assert!(near(a[1], 0.0) && near(c[1], 0.0), "all on the first line: {a:?} {c:?}");
+}
+
+#[test]
+fn an_auto_width_float_shrinks_to_its_content() {
+    let e = engine(
+        r#"<div id="wrap"><div id="fl">float text</div></div><span id="ref">float text</span>"#,
+        "body{margin:0} #wrap{width:300px} #fl,#ref{font-size:13px;white-space:nowrap} #fl{float:left}",
+        800.0,
+        600.0,
+    );
+    let (fl, r) = (rect(&e, "fl"), rect(&e, "ref"));
+    assert!(fl[2] < 150.0, "not the 300px block width: {fl:?}");
+    assert!((fl[2] - r[2]).abs() < 2.0, "as wide as its text: {fl:?} {r:?}");
+}
+
+#[test]
+fn clear_below_packed_floats() {
+    let e = engine(
+        r#"<div id="wrap"><div id="a">a</div><div id="b">b</div><div id="p">p</div></div>"#,
+        "body{margin:0} #wrap{width:300px} #a,#b{float:left;width:100px;height:40px} #p{clear:left;height:10px;margin-top:-30px}",
+        800.0,
+        600.0,
+    );
+    let p = rect(&e, "p");
+    assert!(near(p[1], 40.0), "clear goes below both packed floats: {p:?}");
+}
+
+#[test]
 fn clear_pushes_boxes_below_preceding_floats() {
     let e = engine(
         r#"<div id="wrap"><div id="fl">f</div><div id="pulled">p</div></div>"#,
@@ -845,6 +994,26 @@ fn logical_units_follow_the_writing_mode() {
 }
 
 #[test]
+fn writing_mode_vertical_maps_logical_sizes_and_reports_itself() {
+    // `inline-size` is the height in a vertical mode and `block-size` is the width; a plain
+    // `width`/`height` stays physical.
+    let e = engine(
+        r#"<div id="v">text</div>"#,
+        "body{margin:0} #v{writing-mode:vertical-rl;inline-size:50px;block-size:120px}",
+        800.0,
+        600.0,
+    );
+    let v = by_id(&e, "v");
+    let r = rect(&e, "v");
+    assert!(near(r[3], 50.0), "inline-size is the height: {r:?}");
+    assert!(near(r[2], 120.0), "block-size is the width: {r:?}");
+    assert_eq!(e.computed_value(v, "writing-mode"), "vertical-rl");
+
+    let lr = engine(r#"<div id="v"></div>"#, "body{margin:0} #v{writing-mode:vertical-lr}", 800.0, 600.0);
+    assert_eq!(lr.computed_value(by_id(&lr, "v"), "writing-mode"), "vertical-lr");
+}
+
+#[test]
 fn table_columns_size_to_their_content() {
     let e = engine(
         r#"<table id="t"><tr><td id="a">x</td><td id="b">a considerably longer piece of cell text</td></tr></table>"#,
@@ -855,6 +1024,92 @@ fn table_columns_size_to_their_content() {
     let (a, b) = (rect(&e, "a"), rect(&e, "b"));
     assert!(b[2] > a[2] + 100.0, "the long column is wider: {a:?} {b:?}");
     assert!(near(a[2] + b[2], 600.0), "columns fill the table: {a:?} {b:?}");
+}
+
+#[test]
+fn auto_width_table_shrinks_to_fit_its_columns() {
+    // No `width` on the table: it takes the sum of its columns, not the body width.
+    let e = engine(
+        r#"<table id="t"><colgroup><col width="60"><col width="40"></colgroup><tr><td id="a">a</td><td id="b">b</td></tr></table>"#,
+        "body{margin:0} td{height:10px;padding:0;font-size:0}",
+        800.0,
+        600.0,
+    );
+    let (t, a, b) = (rect(&e, "t"), rect(&e, "a"), rect(&e, "b"));
+    assert!(near(t[2], 100.0), "shrunk to the declared columns, not the 800px body: {t:?}");
+    assert!(near(a[2], 60.0) && near(b[0], 60.0) && near(b[2], 40.0), "{a:?} {b:?}");
+}
+
+#[test]
+fn auto_width_table_sizes_to_its_content() {
+    // Content-sized columns: the table is as wide as the text needs at max-content.
+    let e = engine(
+        r#"<table id="t"><tr><td id="a">wide text here</td></tr></table><span id="ref">wide text here</span>"#,
+        "body{margin:0} table,td{padding:0;margin:0} td,#ref{white-space:nowrap;font-size:13px}",
+        800.0,
+        600.0,
+    );
+    let (t, a, r) = (rect(&e, "t"), rect(&e, "a"), rect(&e, "ref"));
+    assert!(t[2] > 40.0 && t[2] < 300.0, "content-sized, far narrower than the body: {t:?}");
+    assert!(near(t[2], a[2]), "the single column is the table: {t:?} {a:?}");
+    assert!((a[2] - r[2]).abs() < 2.0, "same text as the reference span: {a:?} {r:?}");
+}
+
+#[test]
+fn auto_width_table_clamps_to_a_narrow_container() {
+    // Content wider than the container: the table takes the container, not max-content.
+    let e = engine(
+        r#"<div id="wrap"><table id="t"><tr><td id="a">one two three four five six seven eight</td></tr></table></div>"#,
+        "body{margin:0} #wrap{width:120px} td{padding:0;font-size:13px}",
+        800.0,
+        600.0,
+    );
+    let (t, a) = (rect(&e, "t"), rect(&e, "a"));
+    assert!(near(t[2], 120.0), "min(available, max-content): {t:?}");
+    assert!(near(a[2], 120.0), "the column takes the clamped width: {a:?}");
+    assert!(t[3] > 20.0, "the text wraps inside it: {t:?}");
+}
+
+#[test]
+fn table_layout_fixed_ignores_content_widths() {
+    let e = engine(
+        r#"<table id="t"><colgroup><col width="60"><col></colgroup>
+           <tr><td id="a">a very long cell that would widen its column</td><td id="b">b</td></tr></table>"#,
+        "body{margin:0} #t{table-layout:fixed;width:200px} td{padding:0;height:10px;font-size:0}",
+        800.0,
+        600.0,
+    );
+    let (a, b) = (rect(&e, "a"), rect(&e, "b"));
+    assert!(near(a[2], 60.0), "the declared column keeps its width: {a:?}");
+    assert!(near(b[2], 140.0) && near(b[0], 60.0), "the rest goes to the undeclared column: {b:?}");
+}
+
+#[test]
+fn table_layout_fixed_shares_the_width_equally_without_declarations() {
+    let e = engine(
+        r#"<table id="t"><tr><td id="a">a</td><td id="b">b</td><td id="c">c</td></tr></table>"#,
+        "body{margin:0} #t{table-layout:fixed;width:300px} td{padding:0;height:10px;font-size:0}",
+        800.0,
+        600.0,
+    );
+    let cols: Vec<f32> = ["a", "b", "c"].iter().map(|id| rect(&e, id)[2]).collect();
+    assert!(cols.iter().all(|w| near(*w, 100.0)), "three equal columns: {cols:?}");
+}
+
+#[test]
+fn computed_width_and_table_layout_are_reported() {
+    let e = engine(
+        r#"<table id="t"><tr><td>x</td></tr></table>"#,
+        "body{margin:0} #t{table-layout:fixed}",
+        800.0,
+        600.0,
+    );
+    let t = by_id(&e, "t");
+    // `width` reports the used width (as browsers do), which is the shrink-to-fit result.
+    assert_eq!(e.computed_value(t, "width"), format!("{}px", rect(&e, "t")[2]));
+    let w = rect(&e, "t")[2];
+    assert!(w > 0.0 && w < 24.0, "shrunk to its one short cell, not the 800px body: {w} (font metrics differ per platform)");
+    assert_eq!(e.computed_value(t, "table-layout"), "fixed");
 }
 
 #[test]
@@ -881,4 +1136,172 @@ fn table_column_widths_come_from_cols_and_cells() {
     e.doc.set_attr(d, "style", "");
     e.update(2.0);
     assert_eq!(widths(&e, ["d", "e"]), [200.0, 200.0], "the request is withdrawn");
+}
+
+
+/// The same bundled face, offered to `@font-face` in three containers. `@font-face` registers a face
+/// under the family name inside the font file, so the `font-family` here is the fixture's own.
+fn font_face_engine(container: &str, bytes: &[u8], family: &str) -> Engine {
+    let mut assets = MapAssets::default();
+    assets.0.insert(container.to_string(), bytes.to_vec());
+    let css = format!(
+        "@font-face{{font-family:'Rendrix Woff Fixture';src:url(\"{container}\")}} \
+         body{{margin:0}} #t{{font-family:{family};font-size:16px;white-space:nowrap;display:inline-block}}"
+    );
+    let src = format!("<html><head><style>{css}</style></head><body><span id=\"t\">The quick brown fox</span></body></html>");
+    let mut e = Engine::with_document(Document::parse(&src), Box::new(assets));
+    e.set_viewport(800.0, 600.0, 1.0);
+    e.update(0.0);
+    e
+}
+
+#[test]
+fn font_face_web_font_containers_measure_like_the_bare_font() {
+    const TTF: &[u8] = include_bytes!("../../rendrix-gfx/tests/fixtures/fixture.ttf");
+    const WOFF: &[u8] = include_bytes!("../../rendrix-gfx/tests/fixtures/fixture.woff");
+    const WOFF2: &[u8] = include_bytes!("../../rendrix-gfx/tests/fixtures/fixture.woff2");
+    let family = "'Rendrix Woff Fixture'";
+    let ttf = rect(&font_face_engine("fixture.ttf", TTF, family), "t")[2];
+    let woff = rect(&font_face_engine("fixture.woff", WOFF, family), "t")[2];
+    let woff2 = rect(&font_face_engine("fixture.woff2", WOFF2, family), "t")[2];
+    let fallback = rect(&font_face_engine("fixture.woff2", WOFF2, "monospace"), "t")[2];
+    assert!(ttf > 50.0, "the fixture face laid the text out: {ttf}");
+    assert!(near(woff2, ttf), "WOFF2 in @font-face lays out exactly like the TTF: {woff2} vs {ttf}");
+    assert!(near(woff, ttf), "WOFF in @font-face lays out exactly like the TTF: {woff} vs {ttf}");
+    assert!(!near(fallback, ttf), "a control family must not match, or the comparison proves nothing: {fallback} vs {ttf}");
+}
+
+#[test]
+fn text_wraps_around_a_float() {
+    // Same paragraph, with and without a floated box beside it: the wrapped one needs more lines,
+    // so it is taller, while its width is unchanged.
+    let text = r#"<div id="wrap"><div id="fl"></div><p id="txt">The quick brown fox jumps over the lazy dog and then keeps running well past the float.</p></div>"#;
+    let common = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fl{width:120px;height:60px}";
+    let plain = engine(text, common, 800.0, 600.0);
+    let floated = engine(text, &format!("{common} #fl{{float:left}}"), 800.0, 600.0);
+    let (p_rect, f_rect) = (rect(&plain, "txt"), rect(&floated, "txt"));
+    assert!(near(f_rect[2], p_rect[2]), "the block keeps the full width: {} vs {}", f_rect[2], p_rect[2]);
+    assert!(f_rect[3] > p_rect[3] + 10.0, "lines shortened beside the float need more room: {} vs {}", f_rect[3], p_rect[3]);
+    let fl = rect(&floated, "fl");
+    assert!(near(fl[0], 0.0) && near(fl[2], 120.0), "the float itself is still at the content edge: {fl:?}");
+}
+
+#[test]
+fn stacked_floats_narrow_different_line_bands() {
+    // Two left floats that cannot share a 240px line: text is inset by 140 beside the first,
+    // 120 beside the second (their line bands differ by height too).
+    let html = r#"<div id="wrap"><div id="fa"></div><div id="fb"></div><p id="txt">The quick brown fox jumps over the lazy dog and then keeps running well past both floats in this block.</p></div>"#;
+    let css = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fa,#fb{float:left;height:40px} #fa{width:140px} #fb{width:120px}";
+    let inline_css = "body{margin:0} #wrap{width:240px} #txt{margin:0;font-size:16px;line-height:20px} #fa,#fb{height:40px} #fa{width:140px} #fb{width:120px}";
+    let stacked = engine(html, css, 800.0, 600.0);
+    let alone = engine(html, inline_css, 800.0, 600.0);
+    assert!(rect(&stacked, "txt")[3] > rect(&alone, "txt")[3], "the wrapped paragraph is taller than the unwrapped one");
+    assert!(rect(&stacked, "fb")[1] >= rect(&stacked, "fa")[1] + 40.0 - 0.5, "the second float stacks below the first");
+}
+
+#[test]
+fn validation_bubble_is_painted_inside_the_viewport_and_clears() {
+    use rendrix_gfx::Item;
+    let mut e = engine(
+        r#"<div id="spacer"></div><input id="i">"#,
+        "body{margin:0;padding:10px} #spacer{height:70px} input{display:block;width:200px;height:24px}",
+        320.0,
+        240.0,
+    );
+    let n = by_id(&e, "i");
+    e.show_validation_bubble(n, "Please fill out this field.");
+    e.set_time(0.1);
+    e.update(0.1);
+    let bubble = e.validation_bubble_rect().expect("the bubble is placed");
+    let control = rect(&e, "i");
+    assert!(bubble[1] >= control[1] + control[3] - 0.5, "below the control: {bubble:?} vs {control:?}");
+    assert!(bubble[0] >= 0.0 && bubble[0] + bubble[2] <= 320.0 + 0.5, "inside the viewport: {bubble:?}");
+    assert!(bubble[3] > 10.0, "tall enough for the message: {bubble:?}");
+    let items = &e.display_list().items;
+    assert!(matches!(items.last(), Some(Item::Text(_))), "the message is painted after the document");
+    assert_eq!(e.validation_bubble(), Some((n, "Please fill out this field.")));
+
+    e.dismiss_validation_bubble(Some(n));
+    e.set_time(0.2);
+    e.update(0.2);
+    assert!(e.validation_bubble_rect().is_none(), "a dismissed bubble leaves the frame");
+    assert!(!matches!(e.display_list().items.last(), Some(Item::Text(_))), "and is no longer painted");
+}
+
+#[test]
+fn validation_bubble_flips_above_a_control_near_the_bottom() {
+    let mut e = engine(
+        r#"<div id="spacer"></div><input id="i">"#,
+        "body{margin:0;padding:10px} #spacer{height:200px} input{display:block;width:200px;height:24px}",
+        320.0,
+        240.0,
+    );
+    let n = by_id(&e, "i");
+    e.show_validation_bubble(n, "Please fill out this field.");
+    e.set_time(0.1);
+    e.update(0.1);
+    let bubble = e.validation_bubble_rect().expect("placed");
+    let control = rect(&e, "i");
+    assert!(bubble[1] + bubble[3] <= control[1] + 0.5, "no room below, so the bubble sits above: {bubble:?} vs {control:?}");
+    assert!(bubble[1] >= 0.0, "still inside the viewport: {bubble:?}");
+}
+
+// ----- `<video>`: the picture paint path -----------------------------------------------------
+
+/// Every `Image` item whose texture id is the one a `<video>` node owns.
+fn video_quads(e: &Engine) -> Vec<rendrix_gfx::ImageItem> {
+    let id = by_id(e, "v");
+    let wanted = rendrix_gfx::video_image_id(id);
+    e.display_list().items.iter().filter_map(|i| if let rendrix_gfx::Item::Image(im) = i { (im.image == wanted).then(|| im.clone()) } else { None }).collect()
+}
+
+#[test]
+fn a_video_frame_lays_out_at_its_intrinsic_size_and_paints_like_an_image() {
+    // No CSS size: the element takes its intrinsic size from the first frame.
+    let mut e = engine(r#"<video id="v" src="movie.mp4"></video>"#, "body{margin:0}", 800.0, 600.0);
+    assert!(video_quads(&e).is_empty(), "nothing to paint before a frame arrives");
+    assert!(near(rect(&e, "v")[2], 300.0), "replaced-element default before the first frame: {:?}", rect(&e, "v"));
+
+    let frame = vec![255u8; 64 * 32 * 4];
+    e.set_video_frame(by_id(&e, "v"), 64, 32, frame);
+    e.update(0.1);
+    let r = rect(&e, "v");
+    assert!(near(r[2], 64.0) && near(r[3], 32.0), "intrinsic size from the picture: {r:?}");
+    let quads = video_quads(&e);
+    assert_eq!(quads.len(), 1, "one textured quad for the video");
+    assert!(near(quads[0].rect[2], 64.0) && near(quads[0].rect[3], 32.0), "{:?}", quads[0].rect);
+    assert_eq!(quads[0].uv, [0.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+fn a_new_video_frame_repaints_without_re_solving_layout() {
+    let mut e = engine(r#"<video id="v" src="movie.mp4" style="width:120px;height:60px;object-fit:cover"></video>"#, "body{margin:0}", 800.0, 600.0);
+    e.set_video_frame(by_id(&e, "v"), 64, 32, vec![0u8; 64 * 32 * 4]);
+    e.update(0.1);
+    let (frames, layouts) = (e.stats.frames, e.stats.layouts);
+
+    e.set_video_frame(by_id(&e, "v"), 64, 32, vec![9u8; 64 * 32 * 4]);
+    let info = e.update(0.2);
+    assert!(info.repainted, "a new frame repaints");
+    assert_eq!(e.stats.frames, frames + 1, "exactly one frame for the new picture");
+    assert_eq!(e.stats.layouts, layouts, "no layout re-solve for a frame that keeps its size");
+
+    // object-fit: cover crops vertically: the quad is the content box, the uv shows the crop.
+    let quads = video_quads(&e);
+    assert_eq!(quads.len(), 1);
+    assert!(near(quads[0].rect[2], 120.0) && near(quads[0].rect[3], 60.0), "{:?}", quads[0].rect);
+    assert!(near(quads[0].uv[3], 0.5), "2:1 picture in a 2:1 box needs no crop: {:?}", quads[0].uv);
+}
+
+#[test]
+fn clearing_and_freeing_a_video_stops_painting_it() {
+    let mut e = engine(r#"<video id="v" src="movie.mp4" style="width:80px;height:40px"></video>"#, "body{margin:0}", 800.0, 600.0);
+    let v = by_id(&e, "v");
+    e.set_video_frame(v, 32, 16, vec![0u8; 32 * 16 * 4]);
+    e.update(0.1);
+    assert_eq!(video_quads(&e).len(), 1);
+    e.clear_video_frame(v);
+    e.update(0.2);
+    assert!(video_quads(&e).is_empty(), "an unloaded element paints nothing");
+    assert!(e.video_size(v).is_none());
 }
