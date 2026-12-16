@@ -103,12 +103,11 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   (each with a runnable example app) and an experimental WebAssembly target (`rendrix-web`) that runs
   the same engine in a browser Worker with the browser's own JS engine.
 
-Not yet: full browser parity, a manually verified screen-reader pass, macOS/Linux hardware validation,
-a browser-verified WebGL2 run (the renderer has a WebGL2 path, tested so far only under native downlevel
-limits), browser-backed WebSocket/Workers/storage on the web target,
-Service Workers, XHR, IndexedDB, canvas WebGPU, the rest of table and float fidelity (auto-width
-floats, side-by-side float packing), `writing-mode` and complex masks. Rendrix is not a browser and
-makes no browser-compatibility claim.
+Known gaps include manual screen-reader and macOS/Linux GPU-visible validation, a WebGL2 fallback run
+in a browser without WebGPU, Service Workers, IndexedDB and a WebGPU canvas context. Remaining CSS gaps
+include percentage columns in auto-width tables, floats spanning containing blocks, rotated vertical
+glyph runs and mask sizing and positioning. See the [compatibility matrix](docs/COMPATIBILITY.md) for
+feature-level status and test evidence and the [roadmap](docs/ROADMAP.md) for verification priorities.
 
 ## Repository
 
@@ -117,7 +116,7 @@ makes no browser-compatibility claim.
 | `engine/` | Rust workspace: `rendrix-css`, `-dom`, `-layout`, `-gfx`, `-core`, `-js`, `-runtime`, `-web` |
 | `packages/cli/` | The `rendrix` command (Node): build pipeline, packaging, templates, tests |
 | `packages/types/` | TypeScript declarations and JSX types (`rendrix`, `rendrix/jsx-runtime`) |
-| `packages/react-adapter/` | `react-reconciler` host config: React 19 on the Rendrix DOM, no `react-dom` |
+| `packages/react-adapter/` | `react-reconciler` host config for React 19 on the Rendrix DOM, with integration coverage documented in the [adapter guide](docs/ADAPTERS.md) |
 | `packages/solid-adapter/` | Solid reactivity adapter that renders on the Rendrix DOM |
 | `packages/vue-adapter/` | Experimental `createRenderer` adapter: Vue 3 on the Rendrix DOM |
 | `examples/react-contacts/`, `examples/solid-contacts/`, `examples/vue-contacts/` | A list/detail/form app per adapter, each with a scripted headless walk-through |

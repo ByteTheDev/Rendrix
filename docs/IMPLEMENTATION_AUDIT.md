@@ -2,13 +2,14 @@
 
 Date of audit: 2026-11-14. Scope: entire repository at `C:\Users\spoil\OneDrive\Desktop\Rendrix` (branch `dev`, HEAD `d4740ef`). This document reports only capabilities verified against source code and tests.
 
-> **Historical snapshot (refreshed 2026-11-24).** The "uncommitted working-tree" fixes mentioned below were
+> **Historical snapshot (refreshed 2026-11-24; not a current status report).** The "uncommitted working-tree" fixes mentioned below were
 > committed during the engine rewrite and shipped in 0.5.0/0.5.1; the tree is clean at the 0.5.1 release
 > commits. The capability matrix in the lower half of this file is a 2026-11-14 snapshot — rows marked ❌
 > there may be implemented today. Use [COMPATIBILITY.md](COMPATIBILITY.md) for current features,
 > [ROADMAP.md](ROADMAP.md) for status and [PERFORMANCE_AUDIT.md](PERFORMANCE_AUDIT.md) for measurements.
-> Test counts quoted below are historical; a 2026-11-24 run reported 410 Rust tests (2 ignored), 44 CLI
-> tests and 2 Solid adapter tests passing.
+> Test counts and priorities quoted below are historical. Use the current [roadmap](ROADMAP.md) and
+> [compatibility matrix](COMPATIBILITY.md) for today's status; do not rely on this audit's React or platform
+> verification notes as current test results.
 
 ## Implementation-mission addendum (2026-11-14, main-agent verified; since committed)
 
