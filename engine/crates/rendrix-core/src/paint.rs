@@ -531,13 +531,27 @@ impl<'a> Painter<'a> {
             if !matches!(fill, Fill::None) || border.is_some() {
                 self.list.push(Item::Rect(RectItem { rect, radii, fill, border }));
             }
-            let (px, py, pw, ph) = (rect[0] + style.border_width[3], rect[1] + style.border_width[0], rect[2] - style.border_width[1] - style.border_width[3], rect[3] - style.border_width[0] - style.border_width[2]);
-            // CSS paints the first layer on top, so draw the list back to front.
-            for (li, img) in style.background_images.iter().enumerate().rev() {
-                match img {
-                    BackgroundImage::Url(url) => self.paint_background_image(url, style, li, [px, py, pw, ph], radii),
-                    _ => self.paint_gradient_layer(img, style, li, [px, py, pw, ph], radii),
-                }
+        } else if border.is_some() {
+            self.list.push(Item::Rect(RectItem { rect, radii, fill: Fill::None, border }));
+        }
+        let (px, py, pw, ph) = (rect[0] + style.border_width[3], rect[1] + style.border_width[0], rect[2] - style.border_width[1] - style.border_width[3], rect[3] - style.border_width[0] - style.border_width[2]);
+        // The canvas owns the colour of a propagated root/body background, but its image
+        // layers still paint: over the whole canvas, so a page texture fills the viewport.
+        let (area, img_radii) = if propagated {
+            let canvas = self.clips[0];
+            let x0 = px.min(canvas[0]);
+            let y0 = py.min(canvas[1]);
+            let x1 = (px + pw).max(canvas[0] + canvas[2]);
+            let y1 = (py + ph).max(canvas[1] + canvas[3]);
+            ([x0, y0, x1 - x0, y1 - y0], [0.0; 4])
+        } else {
+            ([px, py, pw, ph], radii)
+        };
+        // CSS paints the first layer on top, so draw the list back to front.
+        for (li, img) in style.background_images.iter().enumerate().rev() {
+            match img {
+                BackgroundImage::Url(url) => self.paint_background_image(url, style, li, area, img_radii),
+                _ => self.paint_gradient_layer(img, style, li, area, img_radii),
             }
         }
         for sh in style.box_shadow.iter().filter(|s| s.inset) {
@@ -605,6 +619,12 @@ impl<'a> Painter<'a> {
         let content_y = rect[1] + b.border[0] + b.padding[0];
         let content_w = (b.width - b.border[1] - b.border[3] - b.padding[1] - b.padding[3]).max(0.0);
         let content_h = (b.height - b.border[0] - b.border[2] - b.padding[0] - b.padding[2]).max(0.0);
+        // Single-line inputs centre their text vertically (the clip stays the content box).
+        let text_dy = if node.id & ANON == 0 && engine.doc.tag(node.id as NodeId) == Some("input") && matches!(node.kind, LayoutKind::Text(_)) {
+            crate::single_line_offset(style, content_h)
+        } else {
+            0.0
+        };
         match &node.kind {
             LayoutKind::Text(content) => {
                 let is_real = node.id & ANON == 0;
@@ -623,6 +643,7 @@ impl<'a> Painter<'a> {
                         tx -= engine.input_scroll(c, cx, content_w);
                     }
                 }
+                let content_y = content_y + text_dy;
                 let width = if control.is_some() && engine.doc.tag(control.unwrap()) == Some("input") { 1.0e5 } else { content_w };
                 // `text-overflow: ellipsis` truncates single-line text with `…` when it
                 // would overflow the content box (controls keep their own scrolling).

@@ -139,8 +139,44 @@ impl Engine {
                 }
             }
             if !rest.is_empty() {
+                // CSS resolves `url()` against the stylesheet that contains it, so a sheet in
+                // a sub-folder (`ui/theme.css` → `url(../fonts/x.woff)`) must be rebased to a
+                // bundle-root key before its rules join the document's rule set.
+                if let Some(b) = base.filter(|b| !b.is_empty()) {
+                    rest = rest.into_iter().map(|r| rebase_rule(r, b)).collect();
+                }
                 let tmp = rendrix_css::parser::Stylesheet { rules: rest };
                 rules.add_stylesheet(&tmp, Origin::Author, media);
+            }
+        }
+        fn rebase_rule(rule: Rule, base: &str) -> Rule {
+            use rendrix_css::parser::FontFace;
+            let fix = |decls: Vec<rendrix_css::Declaration>| -> Vec<rendrix_css::Declaration> {
+                decls
+                    .into_iter()
+                    .map(|mut d| {
+                        if d.value.contains("url(") {
+                            d.value = rebase_urls(&d.value, base);
+                        }
+                        d
+                    })
+                    .collect()
+            };
+            match rule {
+                Rule::Style(mut sr) => {
+                    sr.declarations = fix(sr.declarations);
+                    Rule::Style(sr)
+                }
+                Rule::FontFace(f) => Rule::FontFace(FontFace { src: rebase_urls(&f.src, base), ..f }),
+                Rule::Media(q, rs) => Rule::Media(q, rs.into_iter().map(|r| rebase_rule(r, base)).collect()),
+                Rule::Supports(c, rs) => Rule::Supports(c, rs.into_iter().map(|r| rebase_rule(r, base)).collect()),
+                Rule::Layer(n, rs) => Rule::Layer(n, rs.into_iter().map(|r| rebase_rule(r, base)).collect()),
+                Rule::Container(n, q, rs) => Rule::Container(n, q, rs.into_iter().map(|r| rebase_rule(r, base)).collect()),
+                Rule::Keyframes(mut k) => {
+                    k.frames = k.frames.into_iter().map(|(o, d)| (o, fix(d))).collect();
+                    Rule::Keyframes(k)
+                }
+                other => other,
             }
         }
         fn base_dir(path: &str) -> Option<String> {
@@ -166,10 +202,10 @@ impl Engine {
             }
             if let Some(b) = base {
                 if !b.is_empty() {
-                    return format!("{}/{}", b.trim_end_matches('/'), u);
+                    return normalize_asset_path(&format!("{}/{}", b.trim_end_matches('/'), u));
                 }
             }
-            u
+            normalize_asset_path(&u)
         }
         for n in self.doc.depth_first(root) {
             match self.doc.tag(n) {
@@ -205,12 +241,18 @@ impl Engine {
         // Register @font-face fonts that point at bundled assets.
         let faces = rules.font_faces.clone();
         for f in faces {
-            if !self.loaded_fonts.insert(f.src.clone()) {
+            let key = format!("{}|{}|{:?}|{}", f.src, f.family, f.weight, f.italic);
+            if !self.loaded_fonts.insert(key) {
                 continue;
             }
-            if let Some(url) = extract_url(&f.src) {
-                if let Some(bytes) = self.assets.read(&url) {
-                    self.text.borrow_mut().load_font(bytes);
+            // `src` may list fallbacks (`url(a.woff2) format("woff2"), url(a.ttf)`): use the
+            // first one that exists in the bundle.
+            for part in rendrix_css::values::split_commas(&f.src) {
+                if let Some(url) = extract_url(&part) {
+                    if let Some(bytes) = self.assets.read(&url) {
+                        self.text.borrow_mut().load_font_face(bytes, &f.family, f.weight, f.italic);
+                        break;
+                    }
                 }
             }
         }
@@ -592,6 +634,56 @@ fn extract_url(src: &str) -> Option<String> {
     let rest = &src[start..];
     let end = rest.find(')')?;
     Some(rest[..end].trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+}
+
+/// Collapse `.` and `..` segments of a bundle-relative asset path (`ui/themes/../fonts/a.woff`
+/// → `ui/fonts/a.woff`). Leading `..` that would escape the bundle root are dropped.
+pub(crate) fn normalize_asset_path(path: &str) -> String {
+    if path.contains("://") || path.starts_with("data:") {
+        return path.to_string();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
+}
+
+/// Rewrite every relative `url(...)` in a declaration value to a bundle-root key resolved
+/// against the directory of the stylesheet that declared it.
+pub(crate) fn rebase_urls(value: &str, base: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 16);
+    let mut rest = value;
+    loop {
+        let Some(i) = rest.to_ascii_lowercase().find("url(") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..i + 4]);
+        let after = &rest[i + 4..];
+        let Some(close) = after.find(')') else {
+            out.push_str(after);
+            break;
+        };
+        let raw = after[..close].trim();
+        let unq = raw.trim_matches(|c| c == '"' || c == '\'');
+        let absolute = unq.is_empty() || unq.contains("://") || unq.starts_with("data:") || unq.starts_with('/') || unq.starts_with('#');
+        if absolute {
+            out.push_str(&after[..close]);
+        } else {
+            out.push('"');
+            out.push_str(&normalize_asset_path(&format!("{}/{}", base.trim_end_matches('/'), unq)));
+            out.push('"');
+        }
+        rest = &after[close..];
+    }
+    out
 }
 
 #[cfg(test)]

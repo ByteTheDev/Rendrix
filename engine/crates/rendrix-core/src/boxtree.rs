@@ -353,7 +353,9 @@ impl<'a> Builder<'a> {
                 let container = Arc::new(container);
                 let (text, run_style) = if value.is_empty() {
                     let mut ph = (*container).clone();
-                    ph.color = rendrix_css::Color::rgba(0.46, 0.46, 0.46, 1.0);
+                    // Placeholder: the field's own text colour, faded (like browsers'
+                    // `::placeholder` default), so it suits light and dark themes alike.
+                    ph.color = style.color.with_alpha_mul(0.5);
                     (doc.get_attr(id, "placeholder").unwrap_or("").to_string(), Arc::new(ph))
                 } else if ty == "password" {
                     ("•".repeat(value.chars().count()), container.clone())
@@ -377,7 +379,9 @@ impl<'a> Builder<'a> {
                 let value = doc.value(id);
                 let (text, rs) = if value.is_empty() {
                     let mut ph = (**style).clone();
-                    ph.color = rendrix_css::Color::rgba(0.46, 0.46, 0.46, 1.0);
+                    // Placeholder: the field's own text colour, faded (like browsers'
+                    // `::placeholder` default), so it suits light and dark themes alike.
+                    ph.color = style.color.with_alpha_mul(0.5);
                     (doc.get_attr(id, "placeholder").unwrap_or("").to_string(), Arc::new(ph))
                 } else {
                     (value, style.clone())

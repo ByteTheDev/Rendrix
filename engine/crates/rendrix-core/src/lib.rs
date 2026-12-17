@@ -1121,8 +1121,12 @@ impl Engine {
         let b = self.layout_result.boxes.get(&(id as u64))?;
         let r = self.rects.get(&id)?;
         let x = r[0] + b.border[3] + b.padding[3];
-        let y = r[1] + b.border[0] + b.padding[0];
+        let mut y = r[1] + b.border[0] + b.padding[0];
         let w = b.width - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
+        if self.doc.tag(id) == Some("input") {
+            let h = b.height - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
+            y += self.style_of(id).map(|s| single_line_offset(&s, h)).unwrap_or(0.0);
+        }
         Some((x, y, w))
     }
 
@@ -1883,6 +1887,13 @@ fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_cs
         }
     }
     changed
+}
+
+/// Single-line text controls centre their line box vertically in the content box, as browsers
+/// do: a 34px-tall `<input>` with 14px text puts the text in the middle, not at the top.
+pub(crate) fn single_line_offset(style: &rendrix_css::ComputedStyle, content_h: f32) -> f32 {
+    let line = style.line_height.resolve(style.font_size);
+    ((content_h - line) * 0.5).max(0.0)
 }
 
 fn serialize_filter(ops: &[rendrix_css::FilterOp]) -> String {

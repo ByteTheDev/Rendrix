@@ -1791,7 +1791,7 @@ impl Renderer {
             });
             // The globals bind group references the instance buffer, so it must
             // be recreated — once per regrow, not once per frame.
-            slot.globals_bind = Self::make_globals_bind(&self.device, &self.g_layout, &self.globals_buf, &slot.inst_buf, self.webgl2);
+            slot.globals_bind = Self::make_globals_bind(&self.device, &self.g_layout, &slot.globals_buf, &slot.inst_buf, self.webgl2);
         }
         if !insts.is_empty() {
             self.queue.write_buffer(&slot.inst_buf, 0, bytemuck::cast_slice(&insts));
@@ -2609,6 +2609,9 @@ impl Renderer {
                 Item::PushClip { rect, radius } => {
                     let r = intersect_rect(xf, rect, clip);
                     let sc = (xf[0] * xf[3] - xf[1] * xf[2]).abs().sqrt();
+                    // CSS clamps corner radii to the box (a 999px "pill" radius on a 6px-tall
+                    // bar is 3px); an unclamped radius would clip the whole box away.
+                    let radius = radius.min(rect[2].min(rect[3]) * 0.5).max(0.0);
                     st.clip.push(ClipEntry { rect: r, radius: radius * sc, ellipse: false });
                 }
                 Item::PushEllipseClip { rect } => {
@@ -3483,6 +3486,27 @@ mod tests {
         assert_eq!(r.last_batches, 1, "atlas-sampled rects merge into a single batch, one pipeline");
         let c = px(&img, 200, 30, 120);
         assert!(c[0] > 240 && (c[1] as i32 - 127).abs() < 16 && (c[2] as i32 - 127).abs() < 16 && c[3] == 255, "50% red over white is pink-opaque: {c:?}");
+    }
+
+    #[test]
+    fn instance_buffer_regrow_keeps_viewport() {
+        // More instances than the initial capacity force a regrow mid-frame; the rebuilt
+        // bind group must still read this slot's viewport uniform, or the whole frame
+        // collapses to the clear colour.
+        let mut l = DisplayList::new(200.0, 200.0, Color::WHITE);
+        for i in 0..3000 {
+            let (x, y) = ((i % 100) as f32 * 2.0, (i / 100) as f32 * 2.0);
+            l.push(rect(x, y, 2.0, 2.0, Color::BLACK));
+        }
+        l.push(rect(100.0, 150.0, 40.0, 40.0, Color::from_u8(255, 0, 0, 1.0)));
+        let Some(ctx) = GpuContext::headless().ok() else { return };
+        let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
+        let mut t = TextSystem::new();
+        let img = r.render_to_rgba(&l, &mut t, (200, 200), 1.0);
+        assert!(r.last_instances > 1024);
+        assert_eq!(px(&img, 200, 10, 10)[0], 0, "grid painted");
+        let c = px(&img, 200, 120, 170);
+        assert!(c[0] > 240 && c[1] < 16, "last rect painted after the regrow: {c:?}");
     }
 
     #[test]

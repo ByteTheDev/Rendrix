@@ -343,6 +343,37 @@ impl TextSystem {
         }
     }
 
+    /// Register an `@font-face` font. Besides the font's own internal family name, each face is
+    /// also registered under the CSS `family` (so `font-family: "Brand"` finds a file whose
+    /// internal name differs) with the rule's `font-weight` / `font-style` descriptors, which is
+    /// what CSS font matching uses.
+    pub fn load_font_face(&mut self, data: Vec<u8>, family: &str, weight: Option<u16>, italic: bool) {
+        self.ensure_loaded();
+        let db = self.fonts.db_mut();
+        let ids = db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(crate::webfont::decode(data))));
+        for id in ids {
+            let Some(info) = db.face(id).cloned() else { continue };
+            let same_family = info.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(family));
+            let same_weight = weight.is_none_or(|w| info.weight.0 == w);
+            let same_style = !italic || info.style != fontdb::Style::Normal;
+            if same_family && same_weight && same_style {
+                continue;
+            }
+            let mut alias = info;
+            alias.families = vec![(family.to_string(), fontdb::Language::English_UnitedStates)];
+            if let Some(w) = weight {
+                alias.weight = fontdb::Weight(w);
+            }
+            if italic {
+                alias.style = fontdb::Style::Italic;
+            }
+            db.push_face_info(alias);
+        }
+        self.installed = build_installed(&self.fonts);
+        self.cache.clear();
+        self.templates.clear();
+    }
+
     /// Register an application font (TTF/OTF/TTC, or WOFF/WOFF2 which are unpacked to SFNT first).
     pub fn load_font(&mut self, data: Vec<u8>) {
         self.ensure_loaded();
