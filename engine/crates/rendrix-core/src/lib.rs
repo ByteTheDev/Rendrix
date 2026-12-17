@@ -5,6 +5,7 @@
 //! The engine knows nothing about windows, GPUs or JavaScript; those layers sit above it.
 
 mod anchor;
+mod scrollfx;
 mod assets;
 mod boxtree;
 mod table;
@@ -163,6 +164,8 @@ pub struct Engine {
     scroll: RefCell<HashMap<NodeId, (f32, f32)>>,
     /// Smooth scrolls in flight: (from, to, start time).
     scroll_anim: HashMap<NodeId, ((f32, f32), (f32, f32), f64)>,
+    /// Snap containers a user scroll moved, with the time of the last input.
+    snap_pending: HashMap<NodeId, f64>,
     /// The last full box-tree build met CSS counters (incremental patches are then unsafe).
     pub(crate) counters_seen: std::cell::Cell<bool>,
     input_scroll: RefCell<HashMap<NodeId, f32>>,
@@ -262,6 +265,7 @@ impl Engine {
             rects: HashMap::new(),
             scroll: RefCell::new(HashMap::new()),
             scroll_anim: HashMap::new(),
+            snap_pending: HashMap::new(),
             counters_seen: std::cell::Cell::new(false),
             input_scroll: RefCell::new(HashMap::new()),
             caret_epoch: 0.0,
@@ -626,7 +630,8 @@ impl Engine {
             }
         }
         self.stats.last_style_micros = t0.elapsed().as_micros() as u64;
-        let scrolling = self.tick_scroll(now);
+        let snapping = self.tick_snap(now);
+        let scrolling = self.tick_scroll(now) || snapping;
         let animating = self.tick_motion(now) || !self.anim.is_empty() || scrolling;
 
         // Caret blink toggles need a repaint without any DOM change.
@@ -871,11 +876,33 @@ impl Engine {
     }
 
     fn next_wake(&self) -> Option<f64> {
-        if self.focused_text_control().is_some() {
+        let caret = self.focused_text_control().is_some().then(|| {
             let phase = (self.now - self.caret_epoch) * 2.0;
-            Some(self.caret_epoch + (phase.floor() + 1.0) / 2.0)
-        } else {
-            None
+            self.caret_epoch + (phase.floor() + 1.0) / 2.0
+        });
+        match (caret, self.snap_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Viewport rects from the layout tree for boxes the painter did not reach, following
+    /// scroll offsets like the painter does (transforms are not applied).
+    fn add_layout_rects(&self, n: &LayoutNode, origin: (f32, f32), rects: &mut HashMap<NodeId, [f32; 4]>, is_root: bool) {
+        let Some(b) = self.layout_result.boxes.get(&n.id) else { return };
+        let r = [origin.0 + b.x, origin.1 + b.y, b.width, b.height];
+        if n.id & boxtree::ANON == 0 {
+            rects.entry(n.id as NodeId).or_insert(r);
+        }
+        let mut child = (r[0], r[1]);
+        if n.style.clips_overflow() || is_root {
+            let inner_w = b.width - b.border[1] - b.border[3];
+            let inner_h = b.height - b.border[0] - b.border[2];
+            let (sx, sy) = self.scroll_offset(n.id as NodeId, (b.content_width - inner_w).max(0.0), (b.content_height.max(if is_root { b.height } else { 0.0 }) - if is_root { self.viewport.1 } else { inner_h }).max(0.0));
+            child = (r[0] - sx, r[1] - sy);
+        }
+        for c in &n.children {
+            self.add_layout_rects(c, child, rects, false);
         }
     }
 
@@ -913,6 +940,8 @@ impl Engine {
         for h in &hits {
             rects.entry(h.node).or_insert(h.rect);
         }
+        // Boxes culled from painting (outside a clip or the viewport) still have geometry.
+        self.add_layout_rects(&tree, (0.0, 0.0), &mut rects, true);
         self.display = list;
         self.hits = hits;
         self.scrolls = scrolls;
@@ -944,9 +973,10 @@ impl Engine {
     /// to the returned bounding box.
     pub fn element_rect(&self, id: NodeId) -> Option<[f32; 4]> {
         let r = *self.rects.get(&id)?;
-        // Apply the cumulative transform recorded for hit testing, if any.
-        let h = self.hits.iter().find(|h| h.node == id)?;
-        match h.inv.and_then(rendrix_css::animation::mat_invert) {
+        // Apply the cumulative transform recorded for hit testing, if any. Boxes culled from
+        // painting (scrolled out of view) have no hit entry and keep their layout rect.
+        let inv = self.hits.iter().find(|h| h.node == id).and_then(|h| h.inv);
+        match inv.and_then(rendrix_css::animation::mat_invert) {
             Some(m) => {
                 let cs = [mat_apply(m, r[0], r[1]), mat_apply(m, r[0] + r[2], r[1]), mat_apply(m, r[0], r[1] + r[3]), mat_apply(m, r[0] + r[2], r[1] + r[3])];
                 let x0 = cs.iter().map(|c| c.0).fold(f32::MAX, f32::min);
@@ -1226,6 +1256,7 @@ impl Engine {
                 self.scroll_anim.remove(&s.node);
                 self.scroll.borrow_mut().insert(s.node, (nx, ny));
                 self.force_repaint = true;
+                self.note_user_scroll(s.node);
                 return true;
             }
         }
@@ -1304,6 +1335,14 @@ impl Engine {
         };
         if let Some(v) = name.strip_prefix("--") {
             return s.custom.get(&format!("--{v}")).cloned().unwrap_or_default();
+        }
+        for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+            if name == format!("scroll-margin-{side}") {
+                return px(s.scroll_margin[i]);
+            }
+            if name == format!("scroll-padding-{side}") {
+                return dim(s.scroll_padding[i]);
+            }
         }
         // Compact 4-side shorthands like browsers (`margin: 10px` not `10px 10px 10px 10px`).
         let sides = |vals: [String; 4]| {

@@ -692,6 +692,59 @@ keyword_enum!(
     /// `backface-visibility`.
     BackfaceVisibility { Visible => "visible", Hidden => "hidden" } default Visible);
 
+/// `animation-timeline` for one animation. Axes: 0 block, 1 inline, 2 x, 3 y.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum AnimTimeline {
+    /// The document timeline (time-driven).
+    #[default]
+    Auto,
+    None,
+    /// `scroll(<scroller> <axis>)`; scroller 0 nearest, 1 root, 2 self.
+    Scroll { source: u8, axis: u8 },
+    /// `view(<axis> <inset>)`: the element's visibility in its nearest scroller.
+    View { axis: u8, inset: [Dim; 2] },
+    /// A `scroll-timeline-name` or `view-timeline-name`.
+    Named(String),
+}
+
+/// One end of an `animation-range`: a named timeline range and an offset into it.
+/// Names: 0 normal, 1 cover, 2 contain, 3 entry, 4 exit, 5 entry-crossing, 6 exit-crossing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangePoint {
+    pub name: u8,
+    pub offset: Dim,
+}
+
+impl RangePoint {
+    pub const START: RangePoint = RangePoint { name: 0, offset: Dim::Percent(0.0) };
+    pub const END: RangePoint = RangePoint { name: 0, offset: Dim::Percent(100.0) };
+}
+
+/// A timeline axis keyword: 0 block, 1 inline, 2 x, 3 y.
+pub fn parse_timeline_axis(k: &str) -> Option<u8> {
+    Some(match k.trim().to_ascii_lowercase().as_str() {
+        "block" | "vertical" => 0,
+        "inline" | "horizontal" => 1,
+        "x" => 2,
+        "y" => 3,
+        _ => return None,
+    })
+}
+
+/// A named timeline range: 1 cover … 6 exit-crossing (0 is `normal`).
+pub fn parse_range_name(k: &str) -> Option<u8> {
+    Some(match k.trim().to_ascii_lowercase().as_str() {
+        "normal" => 0,
+        "cover" => 1,
+        "contain" => 2,
+        "entry" => 3,
+        "exit" => 4,
+        "entry-crossing" => 5,
+        "exit-crossing" => 6,
+        _ => return None,
+    })
+}
+
 /// One region choice on one axis of the `position-area` grid around an anchor.
 pub mod anchor_region {
     pub const START: u8 = 0;
@@ -981,6 +1034,24 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// `scroll-padding` (top, right, bottom, left); `auto` is 0.
+    pub scroll_padding: [Dim; 4],
+    /// `scroll-margin` (top, right, bottom, left) in px.
+    pub scroll_margin: [f32; 4],
+    /// `scroll-snap-stop: always`.
+    pub scroll_snap_stop: bool,
+    /// `scroll-snap-align` (block, inline): 0 none, 1 start, 2 center, 3 end.
+    pub scroll_snap_align: (u8, u8),
+    /// `scroll-snap-type`: (axis 1 = x, 2 = y, 3 = both; mandatory).
+    pub scroll_snap_type: Option<(u8, bool)>,
+    /// `view-timeline`: named timelines (name, axis) this subject drives.
+    pub view_timeline: Vec<(String, u8)>,
+    /// `scroll-timeline`: named timelines (name, axis) this scroller drives.
+    pub scroll_timeline: Vec<(String, u8)>,
+    /// `animation-range` start and end, one per animation (cycled).
+    pub animation_range: Vec<(RangePoint, RangePoint)>,
+    /// `animation-timeline`, one per animation (cycled).
+    pub animation_timeline: Vec<AnimTimeline>,
     /// Inset (0..4 = top, right, bottom, left) and size (4 = width, 5 = height) values that use `anchor()` or `anchor-size()`, kept as text and resolved after layout.
     pub anchor_exprs: Vec<(u8, String)>,
     /// `position-try-fallbacks`: placements tried in order when the box overflows the viewport.
@@ -1179,6 +1250,15 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            scroll_padding: [Dim::Px(0.0); 4],
+            scroll_margin: [0.0; 4],
+            scroll_snap_stop: false,
+            scroll_snap_align: (0, 0),
+            scroll_snap_type: None,
+            view_timeline: Vec::new(),
+            scroll_timeline: Vec::new(),
+            animation_range: Vec::new(),
+            animation_timeline: Vec::new(),
             anchor_exprs: Vec::new(),
             position_try: Vec::new(),
             position_area: None,

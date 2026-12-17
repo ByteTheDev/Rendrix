@@ -587,3 +587,52 @@ fn position_area_and_try_fallbacks() {
     let flip = rect(&mut e, "flip");
     assert!(near(flip[0], 305.0) && near(flip[1], 500.0), "{flip:?}");
 }
+
+#[test]
+fn scroll_and_view_timelines_drive_animations() {
+    let html = r#"<div id="sc" style="height:100px;overflow:auto;width:200px">
+                    <div id="bar" style="height:10px;animation:grow linear both;animation-timeline:scroll()"></div>
+                    <div style="height:290px"></div>
+                    <div id="card" style="height:50px;animation:fade linear both;animation-timeline:view();animation-range:entry"></div>
+                    <div style="height:200px"></div>
+                  </div>"#;
+    let css = "body { margin: 0 } @keyframes grow { from { opacity: 0 } to { opacity: 1 } } @keyframes fade { from { opacity: 0.2 } to { opacity: 1 } }";
+    let mut e = engine(html, css, 400.0, 300.0);
+    let sc = by_id(&e, "sc");
+    let op = |e: &Engine, id: &str| e.computed_value(by_id(e, id), "opacity").parse::<f32>().unwrap();
+    assert!(op(&e, "bar") < 0.01, "{}", op(&e, "bar"));
+    // Content is 550px tall in a 100px view: 450px of scroll.
+    e.set_scroll(sc, 0.0, 225.0);
+    e.update(0.1);
+    e.update(0.11);
+    assert!((op(&e, "bar") - 0.5).abs() < 0.03, "{}", op(&e, "bar"));
+    // The card starts 300px down: its entry range is scroll 200..250. Halfway through it at 225.
+    assert!((op(&e, "card") - 0.6).abs() < 0.05, "{}", op(&e, "card"));
+    e.set_scroll(sc, 0.0, 450.0);
+    e.update(0.2);
+    e.update(0.21);
+    assert!(op(&e, "bar") > 0.97, "{}", op(&e, "bar"));
+    assert!(op(&e, "card") > 0.97, "{}", op(&e, "card"));
+}
+
+#[test]
+fn scroll_snap_settles_on_the_nearest_item() {
+    let html = r#"<div id="sc" style="height:100px;overflow:auto;width:200px;scroll-snap-type:y mandatory;scroll-padding-top:10px">
+                    <div style="height:100px;scroll-snap-align:start"></div>
+                    <div style="height:100px;scroll-snap-align:start;scroll-margin-top:5px"></div>
+                    <div style="height:100px;scroll-snap-align:start"></div>
+                    <div style="height:100px;scroll-snap-align:start"></div>
+                  </div>"#;
+    let mut e = engine(html, "body { margin: 0 }", 400.0, 300.0);
+    let sc = by_id(&e, "sc");
+    assert!(e.scroll_by(50.0, 50.0, 0.0, 70.0));
+    e.update(0.05);
+    // Still scrolling: no snap yet.
+    assert!(near(e.get_scroll(sc).1, 70.0), "{:?}", e.get_scroll(sc));
+    e.update(0.3);
+    e.update(0.7);
+    // Item 2 starts at 100; minus its 5px margin and the 10px padding.
+    assert!(near(e.get_scroll(sc).1, 85.0), "{:?}", e.get_scroll(sc));
+    let s = e.style_of(sc).unwrap();
+    assert_eq!(s.scroll_snap_type, Some((2, true)));
+}

@@ -475,6 +475,21 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "scroll-padding" => cp!(scroll_padding),
+        "scroll-margin" => cp!(scroll_margin),
+        "scroll-snap-stop" => cp!(scroll_snap_stop),
+        "scroll-snap-align" => cp!(scroll_snap_align),
+        "scroll-snap-type" => cp!(scroll_snap_type),
+        "view-timeline-axis" => cp!(view_timeline),
+        "view-timeline-name" => cp!(view_timeline),
+        "view-timeline" => cp!(view_timeline),
+        "scroll-timeline-axis" => cp!(scroll_timeline),
+        "scroll-timeline-name" => cp!(scroll_timeline),
+        "scroll-timeline" => cp!(scroll_timeline),
+        "animation-range-end" => cp!(animation_range),
+        "animation-range-start" => cp!(animation_range),
+        "animation-range" => cp!(animation_range),
+        "animation-timeline" => cp!(animation_timeline),
         "position-try" => cp!(position_try),
         "position-try-fallbacks" => cp!(position_try),
         "position-area" => cp!(position_area),
@@ -1698,7 +1713,199 @@ fn apply_inner(
                 }
             }
         }
-        "animation" => st.animations = parse_animations(v)?,
+        "animation" => {
+            st.animations = parse_animations(v)?;
+            // The shorthand resets the timeline and range longhands.
+            st.animation_timeline.clear();
+            st.animation_range.clear();
+        }
+        "animation-timeline" => {
+            let mut out = Vec::new();
+            for item in split_commas(v) {
+                // `scroll()`/`view()` with no arguments.
+                let item = match item.trim() {
+                    t if t.ends_with("()") => format!("{}( )", &t[..t.len() - 2]),
+                    t => t.to_string(),
+                };
+                let t = item.as_str();
+                let lower = t.to_ascii_lowercase();
+                out.push(if lower == "auto" {
+                    AnimTimeline::Auto
+                } else if lower == "none" {
+                    AnimTimeline::None
+                } else if t.starts_with("--") {
+                    AnimTimeline::Named(t.to_string())
+                } else if let Some(args) = strip_func(t, "scroll") {
+                    let (mut source, mut axis) = (0u8, 0u8);
+                    for k in split_ws(args).into_iter().filter(|k| !k.is_empty()) {
+                        match k.to_ascii_lowercase().as_str() {
+                            "nearest" => source = 0,
+                            "root" => source = 1,
+                            "self" => source = 2,
+                            k => axis = parse_timeline_axis(k)?,
+                        }
+                    }
+                    AnimTimeline::Scroll { source, axis }
+                } else if let Some(args) = strip_func(t, "view") {
+                    let (mut axis, mut inset) = (0u8, Vec::new());
+                    for k in split_ws(args).into_iter().filter(|k| !k.is_empty()) {
+                        if let Some(a) = parse_timeline_axis(&k) {
+                            axis = a;
+                        } else if k.eq_ignore_ascii_case("auto") {
+                            inset.push(Dim::Px(0.0));
+                        } else {
+                            inset.push(parse_length(&k, cx)?);
+                        }
+                    }
+                    let start = inset.first().copied().unwrap_or(Dim::Px(0.0));
+                    AnimTimeline::View { axis, inset: [start, inset.get(1).copied().unwrap_or(start)] }
+                } else {
+                    return None;
+                });
+            }
+            st.animation_timeline = out;
+        }
+        "animation-range" | "animation-range-start" | "animation-range-end" => {
+            let mut out = Vec::new();
+            for (i, item) in split_commas(v).iter().enumerate() {
+                let toks = split_ws(item);
+                // Read `<name>? <offset>?` pairs.
+                let mut pts: Vec<(Option<u8>, Option<Dim>)> = Vec::new();
+                for k in &toks {
+                    if let Some(n) = parse_range_name(k) {
+                        pts.push((Some(n), None));
+                    } else {
+                        let d = parse_length(k, cx)?;
+                        match pts.last_mut() {
+                            Some((_, off @ None)) => *off = Some(d),
+                            _ => pts.push((None, Some(d))),
+                        }
+                    }
+                }
+                let point = |p: &(Option<u8>, Option<Dim>), end: bool| RangePoint {
+                    name: p.0.unwrap_or(0),
+                    offset: p.1.unwrap_or(Dim::Percent(if end { 100.0 } else { 0.0 })),
+                };
+                let prev = st.animation_range.get(i).copied().unwrap_or((RangePoint::START, RangePoint::END));
+                out.push(match (name, pts.as_slice()) {
+                    ("animation-range-start", [p]) => (point(p, false), prev.1),
+                    ("animation-range-end", [p]) => (prev.0, point(p, true)),
+                    // A lone name covers that whole range.
+                    ("animation-range", [p @ (Some(n), None)]) => (point(p, false), RangePoint { name: *n, offset: Dim::Percent(100.0) }),
+                    ("animation-range", [p]) => (point(p, false), RangePoint::END),
+                    ("animation-range", [a, b]) => (point(a, false), point(b, true)),
+                    _ => return None,
+                });
+            }
+            st.animation_range = out;
+        }
+        "scroll-timeline" | "view-timeline" | "scroll-timeline-name" | "view-timeline-name" | "scroll-timeline-axis" | "view-timeline-axis" => {
+            let list = if name.starts_with("scroll") { &mut st.scroll_timeline } else { &mut st.view_timeline };
+            let items = split_commas(v);
+            if name.ends_with("-axis") {
+                for (i, item) in items.iter().enumerate() {
+                    let ax = parse_timeline_axis(item)?;
+                    if let Some(e) = list.get_mut(i) {
+                        e.1 = ax;
+                    }
+                }
+            } else if items.len() == 1 && items[0].trim().eq_ignore_ascii_case("none") {
+                list.clear();
+            } else {
+                let mut out = Vec::new();
+                for item in &items {
+                    let toks = split_ws(item);
+                    let n = toks.first().filter(|t| t.starts_with("--"))?.clone();
+                    let ax = match toks.get(1) {
+                        Some(a) if !name.ends_with("-name") => parse_timeline_axis(a)?,
+                        _ => 0,
+                    };
+                    out.push((n, ax));
+                }
+                *list = out;
+            }
+        }
+        "scroll-snap-type" => {
+            let toks: Vec<String> = split_ws(v).iter().map(|t| t.to_ascii_lowercase()).collect();
+            st.scroll_snap_type = match toks.first().map(String::as_str) {
+                Some("none") => None,
+                Some(a) => {
+                    let axis = match a {
+                        "x" | "inline" => 1,
+                        "y" | "block" => 2,
+                        "both" => 3,
+                        _ => return None,
+                    };
+                    let mandatory = match toks.get(1).map(String::as_str) {
+                        None | Some("proximity") => false,
+                        Some("mandatory") => true,
+                        _ => return None,
+                    };
+                    Some((axis, mandatory))
+                }
+                None => return None,
+            };
+        }
+        "scroll-snap-align" => {
+            let kw = |k: &str| -> Option<u8> {
+                Some(match k.to_ascii_lowercase().as_str() {
+                    "none" => 0,
+                    "start" => 1,
+                    "center" => 2,
+                    "end" => 3,
+                    _ => return None,
+                })
+            };
+            let toks = split_ws(v);
+            let b = kw(toks.first()?)?;
+            let i = match toks.get(1) { Some(t) => kw(t)?, None => b };
+            st.scroll_snap_align = (b, i);
+        }
+        "scroll-snap-stop" => st.scroll_snap_stop = match v.trim().to_ascii_lowercase().as_str() {
+            "always" => true,
+            "normal" => false,
+            _ => return None,
+        },
+        "timeline-scope" | "view-timeline-inset" | "scroll-start" | "scroll-initial-target" => {}
+        n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
+            let padding = n.starts_with("scroll-padding");
+            let base = if padding { "scroll-padding" } else { "scroll-margin" };
+            let suffix = n.strip_prefix(base)?;
+            let sides: &[usize] = match suffix {
+                "" => &[0, 1, 2, 3],
+                "-top" | "-block-start" => &[0],
+                "-right" | "-inline-end" => &[1],
+                "-bottom" | "-block-end" => &[2],
+                "-left" | "-inline-start" => &[3],
+                "-block" => &[0, 2],
+                "-inline" => &[3, 1],
+                _ => return None,
+            };
+            let parts = split_ws(v);
+            let vals: Vec<Dim> = parts
+                .iter()
+                .map(|p| if padding && p.eq_ignore_ascii_case("auto") { Some(Dim::Px(0.0)) } else { parse_length(p, cx) })
+                .collect::<Option<_>>()?;
+            let pick: Vec<Dim> = if suffix.is_empty() {
+                match vals.len() {
+                    1 => vec![vals[0]; 4],
+                    2 => vec![vals[0], vals[1], vals[0], vals[1]],
+                    3 => vec![vals[0], vals[1], vals[2], vals[1]],
+                    4 => vals.clone(),
+                    _ => return None,
+                }
+            } else {
+                sides.iter().enumerate().map(|(i, _)| vals.get(i).or(vals.first()).copied()).collect::<Option<_>>()?
+            };
+            for (k, side) in sides.iter().enumerate() {
+                let d = pick[if suffix.is_empty() { *side } else { k }];
+                if padding {
+                    st.scroll_padding[*side] = d;
+                } else {
+                    st.scroll_margin[*side] = d.resolve(0.0).unwrap_or(0.0);
+                }
+            }
+        }
         "animation-name" => {
             let names: Vec<String> = split_commas(v);
             if names.len() == 1 && names[0].eq_ignore_ascii_case("none") {
@@ -2948,6 +3155,9 @@ fn parse_animations(v: &str) -> Option<Vec<AnimationSpec>> {
             } else if let Some(f) = parse_fill(&tok).filter(|_| !tok.eq_ignore_ascii_case("none")) {
                 a.fill = f;
             } else if matches!(tok.to_ascii_lowercase().as_str(), "running" | "paused") {
+            } else if tok.eq_ignore_ascii_case("auto") && times == 0 {
+                // `auto` duration: 0s on the document timeline, the whole range on a scroll one.
+                times += 1;
             } else {
                 a.name = tok;
             }

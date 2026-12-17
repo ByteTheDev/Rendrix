@@ -451,7 +451,8 @@ impl Engine {
         let mut overrides: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         for a in &state.animations {
             let (Some(kf), Some(spec)) = (self.rules.keyframes.get(&a.name), base.animations.get(a.spec_index)) else { continue };
-            if let Some(m) = rendrix_css::animation::sample_custom_properties(base, kf, spec, (now - a.start) as f32, &self.rules.properties, &sc) {
+            let Some((spec, elapsed)) = self.animation_time(id, base, spec, a.spec_index, (now - a.start) as f32) else { continue };
+            if let Some(m) = rendrix_css::animation::sample_custom_properties(base, kf, &spec, elapsed, &self.rules.properties, &sc) {
                 overrides.extend(m);
             }
         }
@@ -479,8 +480,8 @@ impl Engine {
         }
         for a in &state.animations {
             let (Some(kf), Some(spec)) = (self.rules.keyframes.get(&a.name), base.animations.get(a.spec_index)) else { continue };
-            let elapsed = (now - a.start) as f32;
-            if let Some(sample) = sample_animation(&out, parent_style.as_deref().unwrap_or(&default_parent), kf, spec, elapsed, &sc) {
+            let Some((spec, elapsed)) = self.animation_time(id, base, spec, a.spec_index, (now - a.start) as f32) else { continue };
+            if let Some(sample) = sample_animation(&out, parent_style.as_deref().unwrap_or(&default_parent), kf, &spec, elapsed, &sc) {
                 out = sample.style;
             }
         }
@@ -496,6 +497,10 @@ impl Engine {
             let base = self.styles.get(*id as usize).cloned().flatten();
             st.animations.retain(|a| {
                 let Some(spec) = base.as_ref().and_then(|b| b.animations.get(a.spec_index)) else { return false };
+                // Scroll-driven animations live as long as their declaration does.
+                if base.as_ref().is_some_and(|b| Engine::scroll_driven(b, a.spec_index)) {
+                    return true;
+                }
                 let finished = !spec.iterations.is_infinite() && spec.duration > 0.0 && (now - a.start) as f32 - spec.delay >= spec.duration * spec.iterations;
                 !finished || matches!(spec.fill, rendrix_css::FillMode::Forwards | rendrix_css::FillMode::Both)
             });

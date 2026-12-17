@@ -389,3 +389,15 @@ fn stepping_a_range_from_script_is_silent() {
     assert_eq!(eval(&mut s, "(r => (r.stepDown(), r.value))(document.getElementById('r'))"), "110");
     assert_eq!(take_log(&mut s), "");
 }
+
+#[test]
+fn scroll_into_view_honours_scroll_padding_and_margin() {
+    let html = r#"<html><head><style>
+      body{margin:0} #sc{height:200px;overflow:auto;scroll-padding-top:40px} #sc div{height:100px} #t{scroll-margin-top:10px}
+    </style></head><body><div id="sc"><div></div><div></div><div></div><div id="t"></div><div></div><div></div></div></body></html>"#;
+    let mut s = session(html, "");
+    eval(&mut s, "(document.getElementById('t').scrollIntoView(), 0)");
+    s.frame();
+    // #t starts at 300: 40px of header padding and 10px of margin stay above it.
+    assert_eq!(eval(&mut s, "document.getElementById('sc').scrollTop"), "250");
+}

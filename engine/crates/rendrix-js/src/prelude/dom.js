@@ -525,11 +525,16 @@ class Element extends Node {
       if (m && (isRoot || (m[1] > m[3] + 0.5 && /auto|scroll/.test(N('computed', p[ID], 'overflow-y'))))) {
         const pr = isRoot ? { top: 0, bottom: window.innerHeight, height: window.innerHeight } : p.getBoundingClientRect();
         const cur = N('get_scroll', p[ID], true)[1];
+        // `scroll-margin` on the target and `scroll-padding` on the scroller (e.g. under a sticky header).
+        const len = (v, basis) => { v = String(v || ''); return v.endsWith('%') ? parseFloat(v) / 100 * basis : (parseFloat(v) || 0); };
+        const mt = len(N('computed', this[ID], 'scroll-margin-top')), mb = len(N('computed', this[ID], 'scroll-margin-bottom'));
+        const pt = len(N('computed', p[ID], 'scroll-padding-top'), pr.height), pb = len(N('computed', p[ID], 'scroll-padding-bottom'), pr.height);
+        const top = r.top - mt, bottom = r.bottom + mb, vtop = pr.top + pt, vbottom = pr.bottom - pb;
         let y = cur;
-        if (blockMode === 'center') y = cur + (r.top + r.height / 2) - (pr.top + pr.height / 2);
-        else if (blockMode === 'end') y = cur + (r.bottom - pr.bottom);
-        else if (blockMode === 'nearest') { if (r.top < pr.top) y = cur - (pr.top - r.top); else if (r.bottom > pr.bottom) y = cur + (r.bottom - pr.bottom); }
-        else y = cur + (r.top - pr.top);
+        if (blockMode === 'center') y = cur + (top + bottom) / 2 - (vtop + vbottom) / 2;
+        else if (blockMode === 'end') y = cur + (bottom - vbottom);
+        else if (blockMode === 'nearest') { if (top < vtop) y = cur - (vtop - top); else if (bottom > vbottom) y = cur + (bottom - vbottom); }
+        else y = cur + (top - vtop);
         N('set_scroll', p[ID], undefined, y, b);
         break;
       }
