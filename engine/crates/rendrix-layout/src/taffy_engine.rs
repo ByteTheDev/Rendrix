@@ -175,6 +175,7 @@ impl TaffyEngine {
         n: &LayoutNode,
         parent_id: u64,
         parent_areas: Option<&Vec<Vec<String>>>,
+        parent_col_stretch: bool,
         stats: &mut (usize, usize),
         tmp: &mut Vec<NodeId>,
         dirtied: &mut Vec<(u64, bool)>,
@@ -208,7 +209,7 @@ impl TaffyEngine {
         }
 
         self.last_synced_nodes += 1;
-        let style = to_taffy(&n.style, &n.kind, parent_areas);
+        let style = to_taffy_in(&n.style, &n.kind, parent_areas, parent_col_stretch);
         let kind_sig = Self::kind_signature(&n.kind);
         let ctx = match &n.kind {
             LayoutKind::Box => None,
@@ -223,7 +224,7 @@ impl TaffyEngine {
         // identities, new nodes have no cache entry and always take the full path, and the
         // parent's re-solve reassigns positions without touching the children's styles.
         let areas_changed = match self.nodes.get(&n.id) {
-            Some(c) => c.source_style.grid_template_areas != n.style.grid_template_areas,
+            Some(c) => c.source_style.grid_template_areas != n.style.grid_template_areas || col_stretch(&c.source_style) != col_stretch(&n.style),
             None => true,
         };
         let force_children = force || areas_changed;
@@ -235,7 +236,7 @@ impl TaffyEngine {
         // This node's areas are the containing-block areas for its children.
         let my_areas = if n.style.grid_template_areas.is_empty() { None } else { Some(&n.style.grid_template_areas) };
         for c in &n.children {
-            let id = self.sync(c, n.id, my_areas, stats, tmp, dirtied, dropped, dirty, affected, force_children);
+            let id = self.sync(c, n.id, my_areas, col_stretch(&n.style), stats, tmp, dirtied, dropped, dirty, affected, force_children);
             tmp.push(id);
         }
 
@@ -357,7 +358,7 @@ impl TaffyEngine {
         let mut dirtied: Vec<(u64, bool)> = Vec::new();
         let mut dropped = Vec::new();
         let mut timer = std::time::Instant::now();
-        let root_node = self.sync(root, NO_PARENT, None, &mut stats, &mut tmp, &mut dirtied, &mut dropped, dirty, &affected, false);
+        let root_node = self.sync(root, NO_PARENT, None, false, &mut stats, &mut tmp, &mut dirtied, &mut dropped, dirty, &affected, false);
         self.last_sync_micros = timer.elapsed().as_micros() as u64;
         // Resolve dropped children against this frame's visits, then their subtrees vanish
         // from the Taffy tree, the cache and the collected geometry together.
@@ -385,7 +386,7 @@ impl TaffyEngine {
             // The resolved tree has fresh style Arcs and grid contexts on every node, so the
             // dirty hint is meaningless for it: fall back to a forced, full second sync pass.
             let empty = HashSet::new();
-            let root_node2 = self.sync(&resolved, NO_PARENT, None, &mut stats, &mut tmp, &mut dirtied2, &mut dropped2, None, &empty, true);
+            let root_node2 = self.sync(&resolved, NO_PARENT, None, false, &mut stats, &mut tmp, &mut dirtied2, &mut dropped2, None, &empty, true);
             self.resolve_drops(&dropped2, out);
             compute_with_measure(&mut self.tree, root_node2, avail, measurer);
             // Geometry changed tree-wide: always do a full collect for the second pass.
@@ -988,7 +989,20 @@ fn placement(l: css::GridLine) -> GridPlacement<String> {
     }
 }
 
+/// Whether a container stretches its children across a column flex line: the one case where a
+/// child's `aspect-ratio` needs the stretched width made explicit (see `to_taffy_in`).
+fn col_stretch(s: &css::ComputedStyle) -> bool {
+    matches!(s.display, css::Display::Flex | css::Display::InlineFlex)
+        && matches!(s.flex_direction, css::FlexDirection::Column | css::FlexDirection::ColumnReverse)
+        && matches!(s.align_items, css::Align::Stretch | css::Align::Normal | css::Align::Auto)
+}
+
+#[cfg(test)]
 pub(crate) fn to_taffy(s: &css::ComputedStyle, kind: &LayoutKind, parent_areas: Option<&Vec<Vec<String>>>) -> Style {
+    to_taffy_in(s, kind, parent_areas, false)
+}
+
+pub(crate) fn to_taffy_in(s: &css::ComputedStyle, kind: &LayoutKind, parent_areas: Option<&Vec<Vec<String>>>, parent_col_stretch: bool) -> Style {
     use css::Display as D;
     let display = match s.display {
         D::None => Display::None,
@@ -1021,7 +1035,24 @@ pub(crate) fn to_taffy(s: &css::ComputedStyle, kind: &LayoutKind, parent_areas: 
         } else {
             Rect { top: lpa(s.inset[0]), right: lpa(s.inset[1]), bottom: lpa(s.inset[2]), left: lpa(s.inset[3]) }
         },
-        size: Size { width: dim(s.width), height: dim(s.height) },
+        size: Size {
+            // Taffy 0.9 does not derive the main size of a stretched item from its aspect ratio
+            // in a column flexbox, so it collapses to its content. A stretched item is exactly as
+            // wide as the line, so say so and let the ratio give the height.
+            width: if parent_col_stretch
+                && s.aspect_ratio.is_some()
+                && matches!(s.width, Dim::Auto)
+                && matches!(s.height, Dim::Auto)
+                && matches!(s.align_self, css::Align::Auto | css::Align::Stretch | css::Align::Normal)
+                && s.margin[1] == Dim::Px(0.0)
+                && s.margin[3] == Dim::Px(0.0)
+            {
+                Dimension::percent(1.0)
+            } else {
+                dim(s.width)
+            },
+            height: dim(s.height),
+        },
         min_size: Size { width: dim(s.min_width), height: dim(s.min_height) },
         max_size: Size { width: dim(s.max_width), height: dim(s.max_height) },
         aspect_ratio: s.aspect_ratio,
@@ -1033,7 +1064,9 @@ pub(crate) fn to_taffy(s: &css::ComputedStyle, kind: &LayoutKind, parent_areas: 
             bottom: LengthPercentage::length(s.border_width[2]),
             left: LengthPercentage::length(s.border_width[3]),
         },
-        align_items: align_items(s.align_items),
+        // Taffy 0.9 positions grid baseline items at `start` but still runs its unfinished
+        // baseline shim, which can blow a row up to an enormous height. Ask for `start` directly.
+        align_items: if display == Display::Grid && s.align_items == css::Align::Baseline { Some(AlignItems::Start) } else { align_items(s.align_items) },
         align_self: align_items(s.align_self),
         justify_items: align_items(s.justify_items),
         justify_self: align_items(s.justify_self),

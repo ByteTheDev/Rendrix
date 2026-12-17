@@ -348,3 +348,92 @@ fn unused_features_add_no_markers_or_batches() {
     assert!(!has_marker(e.display_list(), "ellipse"));
     assert!(e.display_list().items.iter().all(|i| !matches!(i, Item::PushFilter(_) | Item::PopFilter | Item::PushBackdrop(_) | Item::PopBackdrop | Item::PushEllipseClip { .. })));
 }
+
+/// `align-items: baseline` on a grid used to run Taffy's unfinished baseline shim, which blew
+/// the row up to hundreds of pixels and pushed everything after it off screen.
+#[test]
+fn grid_align_items_baseline_keeps_rows_tight() {
+    let e = engine(
+        r#"<div id="g"><span id="d"></span><span id="t">Deploy promoted</span><span>2m</span></div><p id="after">after</p>"#,
+        "#g { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: baseline; gap: 12px; width: 300px; } #d { width: 7px; height: 7px; } body { margin: 0; font-size: 14px; }",
+        400.0,
+        300.0,
+    );
+    let g = e.element_rect(by_id(&e, "g")).unwrap();
+    assert!(g[3] < 30.0, "the grid row is one line tall, got {}", g[3]);
+    let after = e.element_rect(by_id(&e, "after")).unwrap();
+    assert!(after[1] < 60.0, "content after the grid stays in view, got y={}", after[1]);
+}
+
+/// A one-sided border (wider on one side than the opposite) paints in its own colour, not the
+/// top colour: the per-side weights must account for the inner box's offset.
+#[test]
+fn single_side_border_keeps_its_colour() {
+    let e = engine(
+        r#"<div style="border-left:6px solid red;padding-left:8px">x</div><div style="border-top:6px solid blue;margin-top:10px">y</div>"#,
+        "body { margin: 8px; }",
+        200.0,
+        100.0,
+    );
+    let Some(img) = render_frame(&e) else { return };
+    let left = px(&img, 200, 10, 16);
+    assert!(left[0] > 200 && left[1] < 40 && left[2] < 40, "left border is red: {left:?}");
+    let top = px(&img, 200, 100, 41);
+    assert!(top[2] > 200 && top[0] < 40, "top border is blue: {top:?}");
+}
+
+/// `aspect-ratio` on an item stretched across a column flexbox takes its height from the
+/// stretched width (it used to collapse to its content height, i.e. zero for an empty box).
+#[test]
+fn aspect_ratio_in_column_flex_uses_stretched_width() {
+    let e = engine(
+        r#"<div id="col"><div id="sq"></div><span>caption</span></div>"#,
+        "body { margin: 0; } #col { display: flex; flex-direction: column; width: 120px; } #sq { aspect-ratio: 1; background: red; }",
+        400.0,
+        300.0,
+    );
+    let r = e.element_rect(by_id(&e, "sq")).unwrap();
+    assert!(near(r[2], 120.0) && near(r[3], 120.0), "square follows the stretched width: {r:?}");
+}
+
+/// Focusing a control dirties every ancestor (`:focus-within`), so the incremental box patch
+/// rebuilds from the root. A node appended elsewhere in the same frame used to be built but
+/// never laid out: layout's dirty hint named only the unit root, and the sync fast path reused
+/// the unchanged ancestors above the new box without descending to it.
+#[test]
+fn append_after_focus_in_same_frame_is_laid_out() {
+    let mut e = engine(r#"<div><div id="l" style="overflow:auto;height:30px">list</div><input id="i"></div><div id="b"></div>"#, "body { margin: 0; }", 300.0, 140.0);
+    let (l, i, b) = (by_id(&e, "l"), by_id(&e, "i"), by_id(&e, "b"));
+    e.ensure_layout();
+    e.set_scroll(l, 0.0, 1e6);
+    e.doc.set_focus(Some(i));
+    let p = e.doc.create_element("p");
+    let t = e.doc.create_text("after");
+    e.doc.append_child(p, t).unwrap();
+    e.doc.append_child(b, p).unwrap();
+    e.update(0.1);
+    let r = e.element_rect(p).expect("the appended paragraph has a box");
+    assert!(r[3] > 10.0, "and a real height: {r:?}");
+}
+
+#[test]
+fn max_width_flex_column_children_resolve_percent_against_it() {
+    // A centred `max-width` column inside a block inside a flex container (an editor page in an
+    // app shell). Block content sizing first lays the column out with no known width; the final
+    // pass at the clamped width used to reuse that layout, leaving `width: 100%` children at the
+    // shell's width. Fixed in the vendored Taffy cache (engine/vendor/taffy/RENDRIX-PATCHES.md).
+    let text = "Most of the software I love has one thing in common: it waits for me. It does not ping.";
+    let mut e = engine(
+        &format!(r#"<div style="display:flex;flex-direction:column;height:60px;width:500px"><div><div id="m" style="max-width:300px;margin:0 auto;display:flex;flex-direction:column"><textarea id="t" style="box-sizing:border-box;width:100%;height:40px">{text}</textarea><div id="d" style="width:100%">{text}</div></div></div></div>"#),
+        "body { margin: 0; font: 14px sans-serif }",
+        600.0,
+        300.0,
+    );
+    e.ensure_layout();
+    let m = e.element_rect(by_id(&e, "m")).unwrap();
+    assert!(near(m[0], 100.0) && near(m[2], 300.0), "the column is centred and clamped: {m:?}");
+    for id in ["t", "d"] {
+        let r = e.element_rect(by_id(&e, id)).unwrap();
+        assert!(near(r[0], 100.0) && near(r[2], 300.0), "#{id} fills the 300px column: {r:?}");
+    }
+}

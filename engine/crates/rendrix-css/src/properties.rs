@@ -90,6 +90,25 @@ pub fn is_inherited_property(name: &str) -> bool {
 /// (the declaration is then ignored, as CSS requires).
 pub fn apply_declaration(style: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str, sc: &StyleContext) -> bool {
     let value = value.trim();
+    if let Some(sides) = logical_sides(name) {
+        let lower = value.to_ascii_lowercase();
+        if matches!(lower.as_str(), "inherit" | "initial" | "unset") {
+            // None of these properties inherit, so `unset` is `initial`.
+            let initial = ComputedStyle::default();
+            let src = if lower == "inherit" { parent } else { &initial };
+            for side in sides {
+                let i = ["top", "right", "bottom", "left"].iter().position(|n| side.ends_with(n)).unwrap_or(0);
+                if side.starts_with("margin") {
+                    style.margin[i] = src.margin[i];
+                } else if side.starts_with("padding") {
+                    style.padding[i] = src.padding[i];
+                } else {
+                    style.inset[i] = src.inset[i];
+                }
+            }
+            return true;
+        }
+    }
     match value.to_ascii_lowercase().as_str() {
         "inherit" => return copy_property(style, parent, name),
         "initial" => return copy_property(style, &ComputedStyle::default(), name),
@@ -109,7 +128,52 @@ pub fn apply_declaration(style: &mut ComputedStyle, parent: &ComputedStyle, name
     lcx_own.container_h = sc.container_basis.1.unwrap_or(sc.viewport_h);
     lcx_own.vertical = style.writing_mode.is_vertical();
     let lcx_parent = LengthContext { font_size: parent.font_size, ..lcx_own };
+    if let Some(sides) = logical_sides(name) {
+        // `margin-inline: 8px 16px` → margin-left / margin-right, and so on. One value sets both
+        // sides; two set start then end. Parse every part first so a bad value changes nothing.
+        let parts = split_ws(value);
+        let vals: Vec<&str> = match (sides.len(), parts.len()) {
+            (1, 1) => vec![parts[0].as_str()],
+            (2, 1) => vec![parts[0].as_str(), parts[0].as_str()],
+            (2, 2) => vec![parts[0].as_str(), parts[1].as_str()],
+            _ => return false,
+        };
+        let mut trial = style.clone();
+        for (side, v) in sides.iter().zip(vals) {
+            if apply_inner(&mut trial, parent, side, v, &lcx_own, &lcx_parent).is_none() {
+                return false;
+            }
+        }
+        *style = trial;
+        return true;
+    }
     apply_inner(style, parent, name, value, &lcx_own, &lcx_parent).is_some()
+}
+
+/// Physical longhands for a logical margin/padding/inset property in the engine's
+/// horizontal-tb, left-to-right flow: `*-inline` is left/right and `*-block` is top/bottom.
+pub fn logical_sides(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "margin-inline" => &["margin-left", "margin-right"],
+        "margin-block" => &["margin-top", "margin-bottom"],
+        "margin-inline-start" => &["margin-left"],
+        "margin-inline-end" => &["margin-right"],
+        "margin-block-start" => &["margin-top"],
+        "margin-block-end" => &["margin-bottom"],
+        "padding-inline" => &["padding-left", "padding-right"],
+        "padding-block" => &["padding-top", "padding-bottom"],
+        "padding-inline-start" => &["padding-left"],
+        "padding-inline-end" => &["padding-right"],
+        "padding-block-start" => &["padding-top"],
+        "padding-block-end" => &["padding-bottom"],
+        "inset-inline" => &["left", "right"],
+        "inset-block" => &["top", "bottom"],
+        "inset-inline-start" => &["left"],
+        "inset-inline-end" => &["right"],
+        "inset-block-start" => &["top"],
+        "inset-block-end" => &["bottom"],
+        _ => return None,
+    })
 }
 
 fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
@@ -1987,6 +2051,26 @@ mod tests {
             apply_declaration(&mut st, &parent, n, v, &sc);
         }
         st
+    }
+
+    #[test]
+    fn logical_margin_padding_inset() {
+        let p = ComputedStyle::default();
+        let sc = StyleContext::default();
+        let mut s = ComputedStyle::default();
+        assert!(apply_declaration(&mut s, &p, "margin-inline", "8px 16px", &sc));
+        assert_eq!((s.margin[3], s.margin[1]), (Dim::Px(8.0), Dim::Px(16.0)));
+        assert!(apply_declaration(&mut s, &p, "padding-block", "12px", &sc));
+        assert_eq!((s.padding[0], s.padding[2]), (Dim::Px(12.0), Dim::Px(12.0)));
+        assert!(apply_declaration(&mut s, &p, "margin-inline", "auto", &sc));
+        assert_eq!((s.margin[3], s.margin[1]), (Dim::Auto, Dim::Auto));
+        assert!(apply_declaration(&mut s, &p, "inset-inline-start", "4px", &sc));
+        assert_eq!(s.inset[3], Dim::Px(4.0));
+        let before = s.clone();
+        assert!(!apply_declaration(&mut s, &p, "padding-inline", "4px bogus", &sc), "a bad part rejects the whole declaration");
+        assert_eq!(s.padding, before.padding);
+        assert!(apply_declaration(&mut s, &p, "margin-block", "initial", &sc));
+        assert_eq!(s.margin[0], Dim::Px(0.0));
     }
 
     #[test]

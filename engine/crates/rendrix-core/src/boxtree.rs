@@ -37,6 +37,10 @@ pub(crate) struct Builder<'a> {
     dirty: HashSet<NodeId>,
     /// Slot grids computed during this build.
     tables: HashMap<NodeId, Rc<TableSlots>>,
+    /// P1: ids of element boxes built fresh (not reused from `taken`) during a patch. Layout
+    /// treats each as dirty: a fresh box deep inside a rebuilt unit can hang under ancestors
+    /// whose own child lists and styles are unchanged, so the unit root alone is not enough.
+    fresh: Vec<u64>,
 }
 
 fn is_text_input(engine: &Engine, id: NodeId) -> bool {
@@ -45,7 +49,7 @@ fn is_text_input(engine: &Engine, id: NodeId) -> bool {
 
 impl<'a> Builder<'a> {
     pub fn new(engine: &'a Engine) -> Self {
-        Builder { engine, abs_stack: vec![Vec::new()], taken: HashMap::new(), dirty: HashSet::new(), tables: HashMap::new() }
+        Builder { engine, abs_stack: vec![Vec::new()], taken: HashMap::new(), dirty: HashSet::new(), tables: HashMap::new(), fresh: Vec::new() }
     }
 
     pub fn build_root(mut self) -> Option<LayoutNode> {
@@ -168,6 +172,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        self.fresh.push(id as u64);
         self.build_box(id)
     }
 
@@ -930,12 +935,13 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
         } else {
             return (false, Vec::new()); // unit not in the old tree: full rebuild
         }
-        let mut builder = Builder { engine, abs_stack: vec![Vec::new()], taken: std::mem::take(&mut pool), dirty: dirty.clone(), tables: HashMap::new() };
+        let mut builder = Builder { engine, abs_stack: vec![Vec::new()], taken: std::mem::take(&mut pool), dirty: dirty.clone(), tables: HashMap::new(), fresh: Vec::new() };
         let rebuilt = builder.build_box_cached(u);
         if !builder.abs_stack[0].is_empty() {
             return (false, Vec::new()); // escaping out-of-flow boxes: full rebuild re-hangs them
         }
         pool = std::mem::take(&mut builder.taken);
+        let fresh = std::mem::take(&mut builder.fresh);
         match rebuilt {
             Some(node) => {
                 if old_root.id == u as u64 {
@@ -945,8 +951,10 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
                 } else {
                     return (false, Vec::new());
                 }
-                // This box id is a real box in the new tree; Taffy must re-sync its subtree.
+                // This box id is a real box in the new tree; Taffy must re-sync its subtree,
+                // and every box rebuilt inside it (see `Builder::fresh`).
                 rebuilt_units.push(u as u64);
+                rebuilt_units.extend(fresh.into_iter().filter(|f| *f != u as u64));
             }
             None => {
                 // The whole unit is now `display: none`: drop it.

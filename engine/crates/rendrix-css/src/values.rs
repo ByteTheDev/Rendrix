@@ -141,6 +141,9 @@ pub fn parse_length(s: &str, cx: &LengthContext) -> Option<Dim> {
     if let Some(inner) = strip_func(s, "calc") {
         return calc(inner, cx);
     }
+    if let Some(d) = min_max_clamp(s, cx) {
+        return Some(d);
+    }
     if let Some((n, unit)) = split_number(s) {
         return match unit.as_str() {
             "" if n == 0.0 => Some(Dim::Px(0.0)),
@@ -193,6 +196,41 @@ pub fn parse_px(s: &str, cx: &LengthContext) -> Option<f32> {
         Dim::Px(v) => Some(v),
         _ => None,
     }
+}
+
+/// `min()`, `max()` and `clamp()` whose arguments reduce to one kind of length: all absolute
+/// (px, em, rem, vw, vh… are baked to px by [`LengthContext`]) or all percentages. That covers
+/// fluid type and spacing such as `clamp(1rem, 2.5vw, 2rem)`. Mixed absolute/percent arguments
+/// (`min(100%, 640px)`) need layout-time resolution and are rejected, so the declaration is
+/// dropped exactly like any other invalid value (and `rendrix check` reports it).
+fn min_max_clamp(s: &str, cx: &LengthContext) -> Option<Dim> {
+    let (kind, inner) = if let Some(i) = strip_func(s, "min") {
+        ("min", i)
+    } else if let Some(i) = strip_func(s, "max") {
+        ("max", i)
+    } else if let Some(i) = strip_func(s, "clamp") {
+        ("clamp", i)
+    } else {
+        return None;
+    };
+    let args: Vec<Dim> = split_commas(inner).iter().map(|a| parse_length(a, cx)).collect::<Option<_>>()?;
+    if args.is_empty() || (kind == "clamp" && args.len() != 3) {
+        return None;
+    }
+    let (vals, pct) = if args.iter().all(|d| matches!(d, Dim::Px(_))) {
+        (args.iter().map(|d| if let Dim::Px(v) = d { *v } else { 0.0 }).collect::<Vec<f32>>(), false)
+    } else if args.iter().all(|d| matches!(d, Dim::Percent(_))) {
+        (args.iter().map(|d| if let Dim::Percent(v) = d { *v } else { 0.0 }).collect::<Vec<f32>>(), true)
+    } else {
+        return None;
+    };
+    let v = match kind {
+        "min" => vals.iter().copied().fold(f32::INFINITY, f32::min),
+        "max" => vals.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        // clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX)); MIN wins over MAX per spec.
+        _ => vals[1].min(vals[2]).max(vals[0]),
+    };
+    Some(if pct { Dim::Percent(v) } else { Dim::Px(v) })
 }
 
 pub fn strip_func<'a>(s: &'a str, name: &str) -> Option<&'a str> {
@@ -284,6 +322,13 @@ fn calc(expr: &str, cx: &LengthContext) -> Option<Dim> {
         toks
     }
     fn operand(t: &str, cx: &LengthContext) -> Option<V> {
+        if let Some(d) = min_max_clamp(t, cx) {
+            return match d {
+                Dim::Px(v) => Some(V::Abs(v)),
+                Dim::Percent(p) => Some(V::Pct(p)),
+                _ => None,
+            };
+        }
         if let Some(inner) = strip_func(t, "calc").or_else(|| t.strip_prefix('(').and_then(|x| x.strip_suffix(')'))) {
             return match calc(inner, cx)? {
                 Dim::Px(v) => Some(V::Abs(v)),
@@ -563,6 +608,21 @@ mod tests {
         assert_eq!(substitute_env("env(nope, 7px) env(keyboard-inset-height)", sa, 300.0).unwrap(), "7px 300px");
         assert!(substitute_env("env(nope)", sa, 0.0).is_none());
         assert_eq!(substitute_env("10px", sa, 0.0).unwrap(), "10px");
+    }
+
+    #[test]
+    fn min_max_clamp() {
+        // cx: em = 20px, rem = 16px, viewport 1000 x 500.
+        assert_eq!(parse_length("clamp(1rem, 2.5vw, 2rem)", &cx()), Some(Dim::Px(25.0)));
+        assert_eq!(parse_length("clamp(1rem, 1vw, 2rem)", &cx()), Some(Dim::Px(16.0)), "below the floor");
+        assert_eq!(parse_length("clamp(1rem, 10vw, 2rem)", &cx()), Some(Dim::Px(32.0)), "above the ceiling");
+        assert_eq!(parse_length("min(40px, 3em)", &cx()), Some(Dim::Px(40.0)));
+        assert_eq!(parse_length("max(40px, 3em, 1vw)", &cx()), Some(Dim::Px(60.0)));
+        assert_eq!(parse_length("min(50%, 80%)", &cx()), Some(Dim::Percent(50.0)));
+        assert_eq!(parse_length("calc(clamp(10px, 5vw, 20px) + 4px)", &cx()), Some(Dim::Px(24.0)));
+        assert_eq!(parse_length("max(calc(10px * 2), 1em)", &cx()), Some(Dim::Px(20.0)));
+        assert_eq!(parse_length("min(100%, 640px)", &cx()), None, "mixed units need layout time");
+        assert_eq!(parse_length("clamp(1px, 2px)", &cx()), None, "clamp takes three arguments");
     }
 
     #[test]

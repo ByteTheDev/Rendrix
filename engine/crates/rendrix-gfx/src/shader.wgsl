@@ -184,10 +184,10 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
             // Distance past each side's inner edge. At a corner two weights are
             // positive, so their ratio blends the two side colours smoothly.
             let wgt = vec4<f32>(
-                max(0.0, -ihalf.y - ioff.y - d.y),
+                max(0.0, -ihalf.y + ioff.y - d.y),
                 max(0.0, d.x - ioff.x - ihalf.x),
                 max(0.0, d.y - ioff.y - ihalf.y),
-                max(0.0, -ihalf.x - ioff.x - d.x)
+                max(0.0, -ihalf.x + ioff.x - d.x)
             );
             let wsum = dot(wgt, vec4<f32>(1.0));
             var bcol = inst.bcolor;
