@@ -474,8 +474,7 @@ pub fn compute_style<E: SelectorElement>(
         if v.contains("var(") {
             v = substitute_vars(&v, custom)?;
         }
-        // `content` keeps `attr()` for generated text; everywhere else it substitutes here.
-        if d.name != "content" && v.contains("attr(") {
+        if v.contains("attr(") {
             v = crate::custom::substitute_attr(&v, &attr_of)?;
         }
         if v.len() > 11 && v.to_ascii_lowercase().contains("light-dark(") {

@@ -428,3 +428,65 @@ fn border_image_nine_slices_and_gradients() {
     assert!(l[0] > 200 && l[2] < 60 && r[2] > 200 && r[0] < 60, "gradient border: {l:?} {r:?}");
     assert_eq!(px(&img, 200, 140, 40), [255, 255, 255], "no fill: the middle stays clear");
 }
+
+fn texts(e: &Engine) -> Vec<String> {
+    e.display_list()
+        .items
+        .iter()
+        .filter_map(|i| if let rendrix_gfx::Item::Text(t) = i { Some(t.content.runs.iter().map(|r| r.text.clone()).collect::<String>()) } else { None })
+        .collect()
+}
+
+#[test]
+fn counters_and_content_lists() {
+    let html = r#"<article><h2>A</h2><h3>x</h3><h3>y</h3><h2>B</h2><h3>z</h3></article>
+                  <p id="q" data-who="Ada">hi</p><ol class="n"><li>a<ol class="n"><li>b</li><li>c</li></ol></li></ol>"#;
+    let css = r#"body { margin: 0 } article { counter-reset: sec }
+        h2 { counter-increment: sec; counter-reset: sub } h2::before { content: counter(sec, upper-roman) ". " }
+        h3::before { counter-increment: sub; content: counter(sec) "." counter(sub, lower-alpha) " " }
+        #q::before { content: open-quote attr(data-who) ": " } #q::after { content: close-quote "\2192" }
+        ol.n { counter-reset: item; list-style: none } ol.n > li::before { counter-increment: item; content: counters(item, ".") " " }"#;
+    let e = engine(html, css, 600.0, 600.0);
+    let t = texts(&e);
+    for want in ["I. A", "1.a x", "1.b y", "II. B", "2.a z", "\u{201C}Ada: hi\u{201D}\u{2192}", "1 a", "1.1 b", "1.2 c"] {
+        assert!(t.iter().any(|s| s == want), "missing {want:?} in {t:?}");
+    }
+}
+
+#[test]
+fn text_indent_object_position_logical_borders_and_individual_transforms() {
+    let html = r#"<p id="p" style="margin:0;width:300px;font:20px sans-serif;line-height:24px;text-indent:60px;color:black">xx</p>
+        <div id="b" style="border-inline:3px solid red;border-block-start-width:7px;border-block-start-style:solid;border-start-end-radius:9px"></div>
+        <div id="t" style="width:20px;height:20px;translate:10px 5px;rotate:90deg;scale:200%"></div>"#;
+    let e = engine(html, "body { margin: 0; background: white }", 400.0, 200.0);
+    let b = e.style_of(by_id(&e, "b")).unwrap();
+    assert_eq!(b.border_width[1], 3.0);
+    assert_eq!(b.border_width[3], 3.0);
+    assert_eq!(b.border_width[0], 7.0);
+    assert_eq!(b.border_color[3], rendrix_css::Color::from_u8(255, 0, 0, 1.0));
+    let t = e.style_of(by_id(&e, "t")).unwrap();
+    assert_eq!(t.full_transform().len(), 3);
+    assert_eq!(t.scale, vec![rendrix_css::TransformOp::Scale(2.0, 2.0)]);
+    let Some(img) = render_frame(&e) else { return };
+    let ink = |x0: u32, x1: u32| (0..24u32).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| px(&img, 400, x, y)[0] < 100).count();
+    assert_eq!(ink(0, 58), 0, "the first line starts after the indent");
+    assert!(ink(60, 90) > 4, "text after the indent");
+}
+
+#[test]
+fn object_position_places_the_picture() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#ff0000"/></svg>"##;
+    let mut assets = MapAssets::default();
+    assets.0.insert("r.svg".into(), svg.as_bytes().to_vec());
+    let html = r#"<img src="r.svg" style="position:absolute;left:0;top:0;width:100px;height:40px;object-fit:none;object-position:right 0 top 0">
+                  <img src="r.svg" style="position:absolute;left:0;top:50px;width:100px;height:40px;object-fit:contain;object-position:0 50%">"#;
+    let src = format!("<html><head><style>body {{ margin: 0; background: white }}</style></head><body>{html}</body></html>");
+    let mut e = Engine::with_document(Document::parse(&src), Box::new(assets));
+    e.set_viewport(120.0, 100.0, 1.0);
+    e.update(0.0);
+    let Some(img) = render_frame(&e) else { return };
+    assert!(close(px(&img, 120, 90, 5), [255, 0, 0], 8), "none + right top: {:?}", px(&img, 120, 90, 5));
+    assert_eq!(px(&img, 120, 10, 5), [255, 255, 255]);
+    assert!(close(px(&img, 120, 20, 70), [255, 0, 0], 8), "contain + left: {:?}", px(&img, 120, 20, 70));
+    assert_eq!(px(&img, 120, 60, 70), [255, 255, 255]);
+}

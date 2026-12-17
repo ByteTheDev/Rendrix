@@ -162,6 +162,8 @@ pub struct Engine {
     scroll: RefCell<HashMap<NodeId, (f32, f32)>>,
     /// Smooth scrolls in flight: (from, to, start time).
     scroll_anim: HashMap<NodeId, ((f32, f32), (f32, f32), f64)>,
+    /// The last full box-tree build met CSS counters (incremental patches are then unsafe).
+    pub(crate) counters_seen: std::cell::Cell<bool>,
     input_scroll: RefCell<HashMap<NodeId, f32>>,
     caret_epoch: f64,
     last_caret_visible: bool,
@@ -259,6 +261,7 @@ impl Engine {
             rects: HashMap::new(),
             scroll: RefCell::new(HashMap::new()),
             scroll_anim: HashMap::new(),
+            counters_seen: std::cell::Cell::new(false),
             input_scroll: RefCell::new(HashMap::new()),
             caret_epoch: 0.0,
             last_caret_visible: false,

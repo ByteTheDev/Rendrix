@@ -41,8 +41,9 @@ test('modern CSS the engine now handles lints clean', () => {
     .f { font-variant-numeric: tabular-nums; font-feature-settings: "ss01"; overflow-wrap: anywhere; hyphens: manual; vertical-align: middle; }
     .g { resize: both; scroll-behavior: smooth; scrollbar-width: thin; scrollbar-color: #888 transparent; list-style: square inside; }
     .h { border-image: linear-gradient(red, blue) 1; background-attachment: fixed; width: fit-content(300px); background-image: image-set(url(a.png) 1x); }
-    .i { will-change: transform; contain: paint; content-visibility: auto; transition-behavior: allow-discrete; outline-style: dashed; }`;
-  assert.deepEqual(messages(css).filter(m => !/"rotate"/.test(m)), []);
+    .i { will-change: transform; contain: paint; content-visibility: auto; transition-behavior: allow-discrete; outline-style: dashed; }
+    .j { text-indent: 2em; object-position: right top; border-inline: 1px solid; border-start-start-radius: 4px; translate: 4px; scale: 1.1; counter-reset: s; counter-increment: s; content: counter(s) ". " attr(title); }`;
+  assert.deepEqual(messages(css), []);
 });
 
 test('unsupported properties, values and at-rules are reported with line numbers', () => {

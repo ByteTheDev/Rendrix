@@ -105,10 +105,15 @@ pub fn split_ws(s: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for c in s.chars() {
         if let Some(q) = quote {
             cur.push(c);
-            if c == q {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
                 quote = None;
             }
             continue;
@@ -696,6 +701,21 @@ fn calc(expr: &str, cx: &LengthContext) -> Option<Dim> {
 
 /// A unitless number given as `calc()` or a math function (`calc(1 / 3)`, `round(2.6)`,
 /// `sin(30deg)`), for properties such as `opacity`, `line-height` and `flex-grow`.
+/// A math function inside a colour component (`oklch(70% 0.15 calc(var(--h) + 30))`),
+/// rewritten as the plain number, percentage or angle the colour parser reads.
+pub fn math_component(s: &str) -> Option<String> {
+    if !is_math_function(s) {
+        return None;
+    }
+    let cx = LengthContext::new(16.0, 16.0, 0.0, 0.0);
+    match eval_expr(s.trim(), &cx)? {
+        V::Num(v) if v.is_finite() => Some(format!("{v}")),
+        V::Pct(p) if p.is_finite() => Some(format!("{p}%")),
+        V::Ang(r) if r.is_finite() => Some(format!("{}deg", r.to_degrees())),
+        _ => None,
+    }
+}
+
 pub fn math_number(s: &str, cx: &LengthContext) -> Option<f32> {
     if !is_math_function(s) {
         return None;

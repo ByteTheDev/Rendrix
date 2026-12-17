@@ -16,6 +16,44 @@ use std::sync::Arc;
 
 pub const ANON: u64 = 1 << 40;
 
+/// `text-indent`: a zero-width, non-breaking spacer run whose letter-spacing is the indent,
+/// placed before the block's first text, so the first line shifts and wraps around it.
+fn indent_first_line(style: &ComputedStyle, items: &mut Vec<Item>) {
+    let indent = match style.text_indent {
+        Dim::Px(p) => p,
+        Dim::Calc(0.0, p) => p,
+        _ => 0.0,
+    };
+    if indent == 0.0 {
+        return;
+    }
+    let mut at = None;
+    for (i, it) in items.iter().enumerate() {
+        match it {
+            Item::Run(r) if r.is_break || !r.text.trim().is_empty() => {
+                at = Some(i);
+                break;
+            }
+            // An in-flow block first: the first line is not this box's.
+            Item::Block(n) if !n.style.is_out_of_flow() => return,
+            Item::Atomic(_) => {
+                at = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(at) = at else { return };
+    let (node, base) = match &items[at] {
+        Item::Run(r) => (r.node, r.style.clone()),
+        _ => (0, Arc::new(ComputedStyle::inherit_from(style))),
+    };
+    let mut s = (*base).clone();
+    s.letter_spacing = indent;
+    s.text_decoration = Default::default();
+    items.insert(at, Item::Run(InlineRun { text: "\u{2060}".into(), style: Arc::new(s), node, is_break: false }));
+}
+
 pub(crate) fn anon_id(parent: u64, idx: u64) -> u64 {
     ANON | (parent << 8) | (idx & 0xff)
 }
@@ -41,6 +79,9 @@ pub(crate) struct Builder<'a> {
     /// treats each as dirty: a fresh box deep inside a rebuilt unit can hang under ancestors
     /// whose own child lists and styles are unchanged, so the unit root alone is not enough.
     fresh: Vec<u64>,
+    /// CSS counters in scope, outermost first: (name, value, the element whose children
+    /// the instance is scoped to).
+    counters: Vec<(String, i32, NodeId)>,
 }
 
 fn is_text_input(engine: &Engine, id: NodeId) -> bool {
@@ -49,10 +90,11 @@ fn is_text_input(engine: &Engine, id: NodeId) -> bool {
 
 impl<'a> Builder<'a> {
     pub fn new(engine: &'a Engine) -> Self {
-        Builder { engine, abs_stack: vec![Vec::new()], taken: HashMap::new(), dirty: HashSet::new(), tables: HashMap::new(), fresh: Vec::new() }
+        Builder { engine, abs_stack: vec![Vec::new()], taken: HashMap::new(), dirty: HashSet::new(), tables: HashMap::new(), fresh: Vec::new(), counters: Vec::new() }
     }
 
     pub fn build_root(mut self) -> Option<LayoutNode> {
+        self.engine.counters_seen.set(false);
         let html = self.engine.doc.document_element()?;
         let mut node = self.build_box(html)?;
         // Fixed / viewport-level absolutes hang off the root.
@@ -487,9 +529,14 @@ impl<'a> Builder<'a> {
 
     fn push_generated(&mut self, parent: NodeId, before: bool, flex: bool, items: &mut Vec<Item>) {
         let Some(ps) = self.engine.pseudo_style_of(parent, before) else { return };
-        let Some(text) = ps.content.clone() else { return };
+        let Some(mut text) = ps.content.clone() else { return };
         if ps.display == Display::None {
             return;
+        }
+        // The pseudo-element's own counter operations, scoped to its element.
+        self.counter_ops(parent, &ps);
+        if text.contains(rendrix_css::COUNTER_OPEN) {
+            text = self.resolve_counters(&text);
         }
         let run = InlineRun { text, style: ps.clone(), node: parent as u64, is_break: false };
         if !flex && matches!(ps.display, Display::Inline) {
@@ -501,7 +548,69 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Apply `counter-reset`, `-increment` and `-set` for an element or pseudo-element, in that order.
+    /// Instances it creates are scoped to the children of `scope`.
+    fn counter_ops(&mut self, scope: NodeId, s: &ComputedStyle) {
+        if s.counter_reset.is_empty() && s.counter_increment.is_empty() && s.counter_set.is_empty() {
+            return;
+        }
+        self.engine.counters_seen.set(true);
+        for (name, v) in &s.counter_reset {
+            self.counters.push((name.clone(), *v, scope));
+        }
+        for (name, v) in &s.counter_increment {
+            match self.counters.iter_mut().rev().find(|c| c.0 == *name) {
+                Some(c) => c.1 += v,
+                None => self.counters.push((name.clone(), *v, scope)),
+            }
+        }
+        for (name, v) in &s.counter_set {
+            match self.counters.iter_mut().rev().find(|c| c.0 == *name) {
+                Some(c) => c.1 = *v,
+                None => self.counters.push((name.clone(), *v, scope)),
+            }
+        }
+    }
+
+    /// Replace `counter()` / `counters()` placeholders with the values now in scope.
+    fn resolve_counters(&self, text: &str) -> String {
+        use rendrix_css::{COUNTER_CLOSE, COUNTER_OPEN, COUNTER_SEP};
+        self.engine.counters_seen.set(true);
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(i) = rest.find(COUNTER_OPEN) {
+            out.push_str(&rest[..i]);
+            let after = &rest[i + COUNTER_OPEN.len_utf8()..];
+            let Some(end) = after.find(COUNTER_CLOSE) else { break };
+            let body = &after[..end];
+            rest = &after[end + COUNTER_CLOSE.len_utf8()..];
+            let (all, body) = match body.strip_prefix('*') {
+                Some(b) => (true, b),
+                None => (false, body),
+            };
+            let mut parts = body.split(COUNTER_SEP);
+            let (name, sep, style) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("decimal"));
+            let ty = rendrix_css::ListStyleType::parse(style).unwrap_or(rendrix_css::ListStyleType::Decimal);
+            let vals: Vec<i32> = self.counters.iter().filter(|c| c.0 == name).map(|c| c.1).collect();
+            if all {
+                let shown: Vec<String> = if vals.is_empty() { vec![ty.format(0)] } else { vals.iter().map(|v| ty.format(*v)).collect() };
+                out.push_str(&shown.join(sep));
+            } else {
+                out.push_str(&ty.format(vals.last().copied().unwrap_or(0)));
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn collect(&mut self, parent: NodeId, parent_style: &Arc<ComputedStyle>, flex: bool, items: &mut Vec<Item>) {
+        self.counter_ops(self.engine.doc.parent(parent).unwrap_or(parent), parent_style);
+        self.collect_inner(parent, parent_style, flex, items);
+        // Counters created by this element's children go out of scope with it.
+        self.counters.retain(|c| c.2 != parent);
+    }
+
+    fn collect_inner(&mut self, parent: NodeId, parent_style: &Arc<ComputedStyle>, flex: bool, items: &mut Vec<Item>) {
         let engine = self.engine;
         let doc = &engine.doc;
         self.push_generated(parent, true, flex, items);
@@ -647,6 +756,8 @@ impl<'a> Builder<'a> {
             return (LayoutKind::Box, children);
         }
 
+        let mut items = items;
+        indent_first_line(style, &mut items);
         let has_block = items.iter().any(|i| matches!(i, Item::Block(_)));
         let has_atomic = items.iter().any(|i| matches!(i, Item::Atomic(_)));
         if !has_block && !has_atomic {
@@ -996,6 +1107,11 @@ pub(crate) fn patch_tree(engine: &Engine, old_root: &mut LayoutNode, dirty_ids: 
 /// the changed subtrees (a dirty DOM node may be `display: contents` / pseudo / table internal
 /// and have no box of its own, in which case its containing unit is the real change site).
 pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, dirty_ids: &[NodeId]) -> (bool, Vec<u64>) {
+    // Counter values depend on everything before a box in document order, so a document
+    // that uses them always rebuilds whole.
+    if engine.counters_seen.get() {
+        return (false, Vec::new());
+    }
     // Resolve dirty DOM nodes to rebuild units (innermost candidate present in the old tree),
     // dropping units nested inside another unit.
     let mut units: Vec<NodeId> = Vec::new();
@@ -1049,7 +1165,7 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
         } else {
             return (false, Vec::new()); // unit not in the old tree: full rebuild
         }
-        let mut builder = Builder { engine, abs_stack: vec![Vec::new()], taken: std::mem::take(&mut pool), dirty: dirty.clone(), tables: HashMap::new(), fresh: Vec::new() };
+        let mut builder = Builder { engine, abs_stack: vec![Vec::new()], taken: std::mem::take(&mut pool), dirty: dirty.clone(), counters: Vec::new(), tables: HashMap::new(), fresh: Vec::new() };
         let rebuilt = builder.build_box_cached(u);
         if !builder.abs_stack[0].is_empty() {
             return (false, Vec::new()); // escaping out-of-flow boxes: full rebuild re-hangs them

@@ -98,6 +98,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "text-wrap-mode"
             | "border-collapse"
             | "border-spacing"
+            | "text-indent"
             | "scrollbar-color"
             | "list-style-position"
             | "-webkit-hyphens"
@@ -154,6 +155,14 @@ pub fn apply_declaration(style: &mut ComputedStyle, parent: &ComputedStyle, name
             return true;
         }
     }
+    if let Some(sides) = logical_border(name) {
+        let lower = value.to_ascii_lowercase();
+        if matches!(lower.as_str(), "inherit" | "initial" | "unset") {
+            let initial = ComputedStyle::default();
+            let src = if lower == "inherit" { parent } else { &initial };
+            return sides.iter().all(|side| copy_property(style, src, side));
+        }
+    }
     match value.to_ascii_lowercase().as_str() {
         "inherit" => return copy_property(style, parent, name),
         "initial" => return copy_property(style, &ComputedStyle::default(), name),
@@ -173,6 +182,26 @@ pub fn apply_declaration(style: &mut ComputedStyle, parent: &ComputedStyle, name
     lcx_own.container_h = sc.container_basis.1.unwrap_or(sc.viewport_h);
     lcx_own.vertical = style.writing_mode.is_vertical();
     let lcx_parent = LengthContext { font_size: parent.font_size, ..lcx_own };
+    if let Some(sides) = logical_border(name) {
+        // A two-sided shorthand (`border-inline: 1px solid red`) sets both sides; a two-sided
+        // longhand takes start then end (`border-inline-width: 1px 4px`).
+        let shorthand = !(name.ends_with("-width") || name.ends_with("-color") || name.ends_with("-style"));
+        let parts = if shorthand { vec![value.to_string()] } else { split_ws(value) };
+        let vals: Vec<&str> = match (sides.len(), parts.len()) {
+            (1, _) => vec![value],
+            (2, 1) => vec![parts[0].as_str(), parts[0].as_str()],
+            (2, 2) => vec![parts[0].as_str(), parts[1].as_str()],
+            _ => return false,
+        };
+        let mut trial = style.clone();
+        for (side, v) in sides.iter().zip(vals) {
+            if apply_inner(&mut trial, parent, side, v, &lcx_own, &lcx_parent).is_none() {
+                return false;
+            }
+        }
+        *style = trial;
+        return true;
+    }
     if let Some(sides) = logical_sides(name) {
         // `margin-inline: 8px 16px` → margin-left / margin-right, and so on. One value sets both
         // sides; two set start then end. Parse every part first so a bad value changes nothing.
@@ -217,6 +246,43 @@ pub fn logical_sides(name: &str) -> Option<&'static [&'static str]> {
         "inset-inline-end" => &["right"],
         "inset-block-start" => &["top"],
         "inset-block-end" => &["bottom"],
+        _ => return None,
+    })
+}
+
+/// Physical longhands for a logical border property (horizontal-tb, left-to-right): the
+/// `*-inline*` sides are left/right, `*-block*` top/bottom, and `border-start-start-radius`
+/// the top-left corner.
+pub fn logical_border(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "border-inline" => &["border-left", "border-right"],
+        "border-inline-start" => &["border-left"],
+        "border-inline-end" => &["border-right"],
+        "border-inline-width" => &["border-left-width", "border-right-width"],
+        "border-inline-start-width" => &["border-left-width"],
+        "border-inline-end-width" => &["border-right-width"],
+        "border-inline-color" => &["border-left-color", "border-right-color"],
+        "border-inline-start-color" => &["border-left-color"],
+        "border-inline-end-color" => &["border-right-color"],
+        "border-inline-style" => &["border-left-style", "border-right-style"],
+        "border-inline-start-style" => &["border-left-style"],
+        "border-inline-end-style" => &["border-right-style"],
+        "border-block" => &["border-top", "border-bottom"],
+        "border-block-start" => &["border-top"],
+        "border-block-end" => &["border-bottom"],
+        "border-block-width" => &["border-top-width", "border-bottom-width"],
+        "border-block-start-width" => &["border-top-width"],
+        "border-block-end-width" => &["border-bottom-width"],
+        "border-block-color" => &["border-top-color", "border-bottom-color"],
+        "border-block-start-color" => &["border-top-color"],
+        "border-block-end-color" => &["border-bottom-color"],
+        "border-block-style" => &["border-top-style", "border-bottom-style"],
+        "border-block-start-style" => &["border-top-style"],
+        "border-block-end-style" => &["border-bottom-style"],
+        "border-start-start-radius" => &["border-top-left-radius"],
+        "border-start-end-radius" => &["border-top-right-radius"],
+        "border-end-start-radius" => &["border-bottom-left-radius"],
+        "border-end-end-radius" => &["border-bottom-right-radius"],
         _ => return None,
     })
 }
@@ -335,6 +401,14 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "counter-set" => cp!(counter_set),
+        "counter-increment" => cp!(counter_increment),
+        "counter-reset" => cp!(counter_reset),
+        "object-position" => cp!(object_position),
+        "text-indent" => cp!(text_indent),
+        "scale" => cp!(scale),
+        "rotate" => cp!(rotate),
+        "translate" => cp!(translate),
         "border-image-repeat" => cp!(border_image),
         "border-image-outset" => cp!(border_image),
         "border-image-width" => cp!(border_image),
@@ -1027,6 +1101,35 @@ fn apply_inner(
         }
         "box-shadow" => st.box_shadow = parse_shadows(v, st.color, cx)?,
         "transform" => st.transform = parse_transform(v, cx)?,
+        // Individual transforms: `translate: x [y [z]]`, `rotate: [z] <angle>`, `scale: x [y [z]]`.
+        "translate" => {
+            let p = split_ws(v);
+            st.translate = match p.len() {
+                1 if p[0].eq_ignore_ascii_case("none") => Vec::new(),
+                1 => parse_transform(&format!("translate({})", p[0]), cx)?,
+                2 | 3 => parse_transform(&format!("translate({}, {})", p[0], p[1]), cx)?,
+                _ => return None,
+            };
+        }
+        "rotate" => {
+            let p = split_ws(v);
+            st.rotate = match &p[..] {
+                [n] if n.eq_ignore_ascii_case("none") => Vec::new(),
+                [a] => parse_transform(&format!("rotate({a})"), cx)?,
+                [z, a] if z.eq_ignore_ascii_case("z") => parse_transform(&format!("rotate({a})"), cx)?,
+                [a, z] if z.eq_ignore_ascii_case("z") => parse_transform(&format!("rotate({a})"), cx)?,
+                _ => return None,
+            };
+        }
+        "scale" => {
+            let p: Vec<String> = split_ws(v).into_iter().map(|t| t.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).map(|n| (n / 100.0).to_string()).unwrap_or(t)).collect();
+            st.scale = match p.len() {
+                1 if p[0].eq_ignore_ascii_case("none") => Vec::new(),
+                1 => parse_transform(&format!("scale({})", p[0]), cx)?,
+                2 | 3 => parse_transform(&format!("scale({}, {})", p[0], p[1]), cx)?,
+                _ => return None,
+            };
+        }
         "transform-origin" => {
             let p = split_ws(v);
             let axis = |t: &str, horizontal: bool| -> Option<Dim> {
@@ -1042,16 +1145,10 @@ fn apply_inner(
             st.transform_origin = (axis(p.first()?, true)?, axis(p.get(1).map(|s| s.as_str()).unwrap_or("center"), false)?);
         }
         "object-fit" => st.object_fit = ObjectFit::parse(v)?,
-        "content" => {
-            let t = v.trim();
-            st.content = if matches!(t.to_ascii_lowercase().as_str(), "none" | "normal") {
-                None
-            } else if (t.starts_with('"') && t.ends_with('"') || t.starts_with('\'') && t.ends_with('\'')) && t.len() >= 2 {
-                Some(t[1..t.len() - 1].to_string())
-            } else {
-                return None;
-            };
-        }
+        "content" => st.content = parse_content(v)?,
+        "counter-reset" => st.counter_reset = parse_counter_ops(v, 0)?,
+        "counter-increment" => st.counter_increment = parse_counter_ops(v, 1)?,
+        "counter-set" => st.counter_set = parse_counter_ops(v, 0)?,
 
         // ----- text -----
         "font-family" => {
@@ -1347,6 +1444,11 @@ fn apply_inner(
         }
         "list-style-position" => st.list_style_position = ListStylePosition::parse(v)?,
         "scroll-behavior" => st.scroll_behavior = ScrollBehavior::parse(v)?,
+        "object-position" => st.object_position = parse_bg_position(&split_ws(v), cx)?,
+        "text-indent" => {
+            let len = split_ws(v).into_iter().find(|t| !t.eq_ignore_ascii_case("hanging") && !t.eq_ignore_ascii_case("each-line"))?;
+            st.text_indent = parse_length(&len, cx)?;
+        }
         "border-image-source" => st.border_image.source = if v.trim().eq_ignore_ascii_case("none") { None } else { Some(parse_background_image(v, st.color, cx)?) },
         "border-image-slice" => (st.border_image.slice, st.border_image.fill) = parse_border_image_slice(v)?,
         "border-image-width" => st.border_image.width = parse_border_image_quad(v, cx, true)?,
@@ -1786,6 +1888,110 @@ fn parse_border_image_repeat(v: &str) -> Option<[BorderImageRepeat; 2]> {
         [a, b] => Some([a, b]),
         _ => None,
     }
+}
+
+/// `content`: `none`/`normal`, or a list of strings, `counter()`, `counters()` and quote
+/// keywords (alternative text after `/` is dropped). Counters become placeholders the box
+/// tree fills in; `attr()` was already substituted by the cascade.
+fn parse_content(v: &str) -> Option<Option<String>> {
+    let t = v.trim();
+    if matches!(t.to_ascii_lowercase().as_str(), "none" | "normal") {
+        return Some(None);
+    }
+    let mut out = String::new();
+    for tok in split_ws(t) {
+        if tok == "/" {
+            break;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if tok.len() >= 2 && (tok.starts_with('"') && tok.ends_with('"') || tok.starts_with('\'') && tok.ends_with('\'')) {
+            out.push_str(&unescape_css_string(&tok[1..tok.len() - 1]));
+        } else if lower == "open-quote" {
+            out.push('\u{201C}');
+        } else if lower == "close-quote" {
+            out.push('\u{201D}');
+        } else if lower == "no-open-quote" || lower == "no-close-quote" {
+        } else if let Some(inner) = strip_func(&tok, "counter") {
+            let parts = split_commas(inner);
+            let style = parts.get(1).map(|s| s.trim().to_string()).unwrap_or_else(|| "decimal".into());
+            ListStyleType::parse(&style)?;
+            out.push(COUNTER_OPEN);
+            out.push_str(parts.first()?.trim());
+            out.push(COUNTER_SEP);
+            out.push(COUNTER_SEP);
+            out.push_str(&style);
+            out.push(COUNTER_CLOSE);
+        } else if let Some(inner) = strip_func(&tok, "counters") {
+            let parts = split_commas(inner);
+            let sep = parts.get(1)?.trim();
+            if !(sep.len() >= 2 && (sep.starts_with('"') || sep.starts_with('\''))) {
+                return None;
+            }
+            let style = parts.get(2).map(|s| s.trim().to_string()).unwrap_or_else(|| "decimal".into());
+            ListStyleType::parse(&style)?;
+            out.push(COUNTER_OPEN);
+            out.push_str(parts.first()?.trim());
+            out.push(COUNTER_SEP);
+            out.push_str(&unescape_css_string(&sep[1..sep.len() - 1]));
+            out.push(COUNTER_SEP);
+            out.push_str(&style);
+            out.push(COUNTER_CLOSE);
+            // A `counters()` placeholder is told apart by a leading separator mark.
+            let at = out.rfind(COUNTER_OPEN).unwrap();
+            out.insert(at + COUNTER_OPEN.len_utf8(), '*');
+        } else {
+            return None;
+        }
+    }
+    Some(Some(out))
+}
+
+/// `\a` and friends in CSS strings: hex escapes and escaped characters.
+fn unescape_css_string(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && it.peek().is_some_and(|h| h.is_ascii_hexdigit()) {
+            hex.push(it.next().unwrap());
+        }
+        if hex.is_empty() {
+            if let Some(n) = it.next() {
+                out.push(n);
+            }
+        } else {
+            if it.peek() == Some(&' ') {
+                it.next();
+            }
+            out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+        }
+    }
+    out
+}
+
+/// `counter-reset` / `-increment` / `-set`: `none` or `name [integer]` pairs.
+fn parse_counter_ops(v: &str, default: i32) -> Option<Vec<(String, i32)>> {
+    if v.trim().eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let mut out: Vec<(String, i32)> = Vec::new();
+    for t in split_ws(v) {
+        if let Ok(n) = t.parse::<i32>() {
+            out.last_mut()?.1 = n;
+        } else if t.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '-') && !t.contains('(') {
+            out.push((t.to_string(), default));
+        } else {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 fn parse_background_images(v: &str, cur: Color, cx: &LengthContext) -> Option<Vec<BackgroundImage>> {

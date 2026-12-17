@@ -121,11 +121,33 @@ fn parse_hex(h: &str) -> Option<Color> {
 }
 
 fn split_args(args: &str) -> Vec<String> {
-    args.replace('/', " / ")
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|p| !p.is_empty() && *p != "/")
-        .map(|p| p.to_string())
-        .collect()
+    // Split on top-level commas, whitespace and `/`; math functions stay whole and are
+    // evaluated to plain components.
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut flush = |cur: &mut String, out: &mut Vec<String>| {
+        if !cur.is_empty() {
+            let t = std::mem::take(cur);
+            out.push(crate::values::math_component(&t).unwrap_or(t));
+        }
+    };
+    for c in args.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            c if depth == 0 && (c == ',' || c == '/' || c.is_whitespace()) => flush(&mut cur, &mut out),
+            c => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
 }
 
 fn component(p: &str, scale: f32) -> Option<f32> {
@@ -929,5 +951,19 @@ mod tests {
     #[test]
     fn contrast_ratio() {
         assert!((Color::BLACK.contrast(Color::WHITE) - 21.0).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod math_component_tests {
+    use super::*;
+
+    #[test]
+    fn math_functions_inside_colour_components() {
+        let cur = Color::BLACK;
+        assert_eq!(Color::parse("rgb(calc(200 + 55) 0 0)", cur), Color::parse("rgb(255 0 0)", cur));
+        assert_eq!(Color::parse("hsl(calc(60deg * 2) 100% 50% / calc(1 / 2))", cur), Color::parse("hsl(120 100% 50% / 0.5)", cur));
+        assert_eq!(Color::parse("oklch(70% 0.15 calc(250 * 1))", cur), Color::parse("oklch(70% 0.15 250)", cur));
+        assert!(Color::parse("oklch(70% 0.15 calc(250 * 1))", cur).is_some());
     }
 }

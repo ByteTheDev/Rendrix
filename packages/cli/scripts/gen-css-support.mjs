@@ -22,8 +22,10 @@ export function supportedProperties(rust) {
     for (const q of m[1].matchAll(/"([a-z-]+)"/g)) names.add(q[1]);
   }
   // Logical margin/padding/inset properties, mapped to physical sides before apply_inner.
-  const logical = rust.indexOf('pub fn logical_sides(');
-  if (logical >= 0) {
+  // Logical border properties likewise (logical_border).
+  for (const fn of ['pub fn logical_sides(', 'pub fn logical_border(']) {
+    const logical = rust.indexOf(fn);
+    if (logical < 0) continue;
     const block = rust.slice(logical, rust.indexOf('\n}', logical));
     for (const m of block.matchAll(/^\s*"([a-z-]+)" =>/gm)) names.add(m[1]);
   }

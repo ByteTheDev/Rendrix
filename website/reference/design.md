@@ -158,10 +158,18 @@ Do not report a design as finished from the code alone.
   `min()`/`max()`/`clamp()` (also mixing `%` with `px`, e.g. `width: min(100%, 640px)`), `text-wrap: balance`
   for headings and `pretty` for paragraphs (the kit sets both), `border-collapse`/`border-spacing` on tables,
   and logical `margin-inline`/`padding-block`/`inset-inline-start`.
-* **Not available:** `resize`, `@property`, `light-dark()` (use `@media (prefers-color-scheme: dark)`), `attr()`
-  outside `content`, math functions such as `round()` or `sin()`.
-* **Mixed-unit `min()`/`max()`/`clamp()`** work as the whole value of a property, not nested inside
-  `calc()` or in grid tracks; `rendrix check` flags those.
+* **Also supported, for richer surfaces:** blend modes (`mix-blend-mode`, `background-blend-mode`,
+  `isolation`), `background-clip: text`, `border-image` (images and gradients), `background-attachment: fixed`,
+  `-webkit-text-stroke`, `text-decoration-color`/`-style: wavy`/`-thickness` with `text-underline-offset`,
+  `font-variant-numeric: tabular-nums` and `font-feature-settings`, `accent-color`, `color-scheme` with
+  `light-dark()`, `@property` (typed, animatable custom properties), `attr()` in any property, CSS math
+  (`round()`, `sin()`, `pow()`, …), mixed `min()`/`max()` nested in `calc()` and in grid tracks, the
+  individual `translate`/`rotate`/`scale` properties, counters in `content`, `list-style-type`,
+  `scroll-behavior: smooth`, `scrollbar-color`, `appearance: none`, `resize`, `object-position` and
+  `text-indent`. Use them with intent: gradient text and blend modes read as decoration, so keep them for
+  one hero moment, not every heading.
+* **Not available:** 3D transforms and `perspective` (use `<rendrix-scene>`), anchor positioning, view
+  transitions, scroll-driven animations, scroll snapping, `shape-outside` and `font-variation-settings`.
 * **Scroll columns:** a flex column that scrolls needs `min-height: 0` on itself, and its direct children
   `flex-shrink: 0`. Otherwise children shrink to fit instead of overflowing.
 * **Negative margins with `flex-shrink: 0`** can mis-size the row (overlapping avatars): keep `flex-shrink: 1`

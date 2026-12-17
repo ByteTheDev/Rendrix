@@ -16,28 +16,37 @@ fn replaced_quad(image: u32, iw: f32, ih: f32, content: [f32; 4], radii: [f32; 4
     if iw <= 0.0 || ih <= 0.0 || dw <= 0.0 || dh <= 0.0 {
         return None;
     }
-    let (mut r, mut uv) = ([content_x, content_y, dw, dh], [0.0, 0.0, 1.0, 1.0]);
-    match style.object_fit {
-        ObjectFit::Fill => {}
+    // The picture's drawn size, then `object-position` places it (percentages of the free
+    // space, so 50% centres), and the part outside the content box is cut off through UVs.
+    let (w, h) = match style.object_fit {
+        ObjectFit::Fill => (dw, dh),
         ObjectFit::Contain | ObjectFit::ScaleDown => {
             let mut k = (dw / iw).min(dh / ih);
             if style.object_fit == ObjectFit::ScaleDown {
                 k = k.min(1.0);
             }
-            let (w, h) = (iw * k, ih * k);
-            r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
+            (iw * k, ih * k)
         }
-        ObjectFit::None => {
-            let (w, h) = (iw.min(dw), ih.min(dh));
-            r = [content_x + (dw - w) / 2.0, content_y + (dh - h) / 2.0, w, h];
-            uv = [(iw - w) / 2.0 / iw, (ih - h) / 2.0 / ih, w / iw, h / ih];
-        }
+        ObjectFit::None => (iw, ih),
         ObjectFit::Cover => {
             let k = (dw / iw).max(dh / ih);
-            let (vw, vh) = (dw / k, dh / k);
-            uv = [(iw - vw) / 2.0 / iw, (ih - vh) / 2.0 / ih, vw / iw, vh / ih];
+            (iw * k, ih * k)
         }
+    };
+    let place = |d: Dim, free: f32| match d {
+        Dim::Px(p) => p,
+        Dim::Percent(p) => free * p / 100.0,
+        Dim::Calc(p, px) => free * p / 100.0 + px,
+        _ => free / 2.0,
+    };
+    let (x, y) = (content_x + place(style.object_position.0, dw - w), content_y + place(style.object_position.1, dh - h));
+    let (x0, y0) = (x.max(content_x), y.max(content_y));
+    let (x1, y1) = ((x + w).min(content_x + dw), (y + h).min(content_y + dh));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
     }
+    let r = [x0, y0, x1 - x0, y1 - y0];
+    let uv = [(x0 - x) / w, (y0 - y) / h, (x1 - x0) / w, (y1 - y0) / h];
     Some(Item::Image(ImageItem { image, rect: r, radii, uv }))
 }
 
@@ -406,7 +415,7 @@ impl<'a> Painter<'a> {
         let mut pops: Vec<Item> = Vec::new();
         let mut popped_xf = false;
         if style.has_transform() {
-            let m = transform_matrix(&style.transform, style.transform_origin, b.width, b.height);
+            let m = transform_matrix(&style.full_transform(), style.transform_origin, b.width, b.height);
             let full = mat_mul(mat_mul([1.0, 0.0, 0.0, 1.0, x, y], m), [1.0, 0.0, 0.0, 1.0, -x, -y]);
             self.list.push(Item::PushTransform(full));
             let cum = mat_mul(self.cur_xf(), full);
@@ -1252,7 +1261,7 @@ impl RangeAxis {
 
 /// Bounds of a box after its own transform, expressed in the parent's coordinate space.
 fn transformed_bounds(style: &ComputedStyle, ext: [f32; 4], rect: [f32; 4]) -> [f32; 4] {
-    let m = transform_matrix(&style.transform, style.transform_origin, rect[2], rect[3]);
+    let m = transform_matrix(&style.full_transform(), style.transform_origin, rect[2], rect[3]);
     let full = mat_mul(mat_mul([1.0, 0.0, 0.0, 1.0, rect[0], rect[1]], m), [1.0, 0.0, 0.0, 1.0, -rect[0], -rect[1]]);
     aabb(full, ext)
 }

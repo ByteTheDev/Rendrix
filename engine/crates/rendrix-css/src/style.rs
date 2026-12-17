@@ -35,6 +35,12 @@ keyword_enum!(
     /// `background-attachment`: `fixed` positions the background against the viewport.
     BackgroundAttachment { Scroll => "scroll", Fixed => "fixed", Local => "local" } default Scroll);
 
+/// Placeholder delimiters for `counter()` / `counters()` inside a computed `content` string;
+/// the box tree replaces them with the counter values in document order.
+pub const COUNTER_OPEN: char = '\u{E000}';
+pub const COUNTER_SEP: char = '\u{E002}';
+pub const COUNTER_CLOSE: char = '\u{E001}';
+
 /// `list-style-type`: the marker an `li` draws.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub enum ListStyleType {
@@ -76,8 +82,8 @@ impl ListStyleType {
         })
     }
 
-    /// The marker text for the item at 1-based ordinal `n`, including its trailing separator.
-    pub fn marker(&self, n: i32) -> Option<String> {
+    /// The counter representation of `n` in this style, without a suffix (`counter()` text).
+    pub fn format(&self, n: i32) -> String {
         fn alpha(mut n: i32, base: &[char]) -> String {
             if n <= 0 {
                 return n.to_string();
@@ -106,19 +112,29 @@ impl ListStyleType {
         }
         let latin: Vec<char> = ('a'..='z').collect();
         let greek: Vec<char> = "αβγδεζηθικλμνξοπρστυφχψω".chars().collect();
+        match self {
+            ListStyleType::None => String::new(),
+            ListStyleType::Disc => "\u{2022}".into(),
+            ListStyleType::Circle => "\u{25E6}".into(),
+            ListStyleType::Square => "\u{25AA}".into(),
+            ListStyleType::Decimal => n.to_string(),
+            ListStyleType::DecimalLeadingZero => format!("{n:02}"),
+            ListStyleType::LowerAlpha => alpha(n, &latin),
+            ListStyleType::UpperAlpha => alpha(n, &latin).to_uppercase(),
+            ListStyleType::LowerRoman => roman(n),
+            ListStyleType::UpperRoman => roman(n).to_uppercase(),
+            ListStyleType::LowerGreek => alpha(n, &greek),
+            ListStyleType::String(s) => s.clone(),
+        }
+    }
+
+    /// The marker text for the item at 1-based ordinal `n`, including its trailing separator.
+    pub fn marker(&self, n: i32) -> Option<String> {
         Some(match self {
             ListStyleType::None => return None,
-            ListStyleType::Disc => "\u{2022} ".into(),
-            ListStyleType::Circle => "\u{25E6} ".into(),
-            ListStyleType::Square => "\u{25AA} ".into(),
-            ListStyleType::Decimal => format!("{n}. "),
-            ListStyleType::DecimalLeadingZero => format!("{n:02}. "),
-            ListStyleType::LowerAlpha => format!("{}. ", alpha(n, &latin)),
-            ListStyleType::UpperAlpha => format!("{}. ", alpha(n, &latin).to_uppercase()),
-            ListStyleType::LowerRoman => format!("{}. ", roman(n)),
-            ListStyleType::UpperRoman => format!("{}. ", roman(n).to_uppercase()),
-            ListStyleType::LowerGreek => format!("{}. ", alpha(n, &greek)),
             ListStyleType::String(s) => s.clone(),
+            ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square => format!("{} ", self.format(n)),
+            _ => format!("{}. ", self.format(n)),
         })
     }
 }
@@ -853,6 +869,22 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// `counter-set`.
+    pub counter_set: Vec<(String, i32)>,
+    /// `counter-increment`.
+    pub counter_increment: Vec<(String, i32)>,
+    /// `counter-reset`.
+    pub counter_reset: Vec<(String, i32)>,
+    /// `object-position`: where a replaced element's picture sits in its box.
+    pub object_position: (Dim, Dim),
+    /// `text-indent`: first-line indent (lengths; percentages need the line width and resolve to 0).
+    pub text_indent: Dim,
+    /// `scale`.
+    pub scale: Vec<TransformOp>,
+    /// `rotate`.
+    pub rotate: Vec<TransformOp>,
+    /// `translate` (applied before `rotate`, `scale` and `transform`).
+    pub translate: Vec<TransformOp>,
     /// `border-image` and its longhands.
     pub border_image: BorderImage,
     /// The `L` of `width: fit-content(L)`: shrink-to-fit capped at `L` (never below min-content).
@@ -1017,6 +1049,14 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            counter_set: Vec::new(),
+            counter_increment: Vec::new(),
+            counter_reset: Vec::new(),
+            object_position: (Dim::Percent(50.0), Dim::Percent(50.0)),
+            text_indent: Dim::Px(0.0),
+            scale: Vec::new(),
+            rotate: Vec::new(),
+            translate: Vec::new(),
             border_image: BorderImage::default(),
             fit_content_limit: None,
             background_attachment: Vec::new(),
@@ -1077,6 +1117,7 @@ impl ComputedStyle {
             text_wrap_style: parent.text_wrap_style,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
+            text_indent: parent.text_indent.clone(),
             scrollbar_color: parent.scrollbar_color.clone(),
             list_style_position: parent.list_style_position.clone(),
             list_style_type: parent.list_style_type.clone(),
@@ -1110,7 +1151,20 @@ impl ComputedStyle {
     }
 
     pub fn has_transform(&self) -> bool {
-        !self.transform.is_empty()
+        !self.transform.is_empty() || !self.translate.is_empty() || !self.rotate.is_empty() || !self.scale.is_empty()
+    }
+
+    /// The whole transform: `translate`, `rotate`, `scale`, then `transform`, as CSS composes them.
+    pub fn full_transform(&self) -> std::borrow::Cow<'_, [TransformOp]> {
+        if self.translate.is_empty() && self.rotate.is_empty() && self.scale.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.transform);
+        }
+        let mut v = Vec::with_capacity(self.translate.len() + self.rotate.len() + self.scale.len() + self.transform.len());
+        v.extend_from_slice(&self.translate);
+        v.extend_from_slice(&self.rotate);
+        v.extend_from_slice(&self.scale);
+        v.extend_from_slice(&self.transform);
+        std::borrow::Cow::Owned(v)
     }
 
     /// True when `other` would lay out identically: every property that feeds
@@ -1183,6 +1237,7 @@ impl ComputedStyle {
             && self.text_overflow_ellipsis == other.text_overflow_ellipsis
             && self.list_style_none == other.list_style_none
             && self.list_style_type == other.list_style_type
+            && self.text_indent == other.text_indent
             && self.list_style_position == other.list_style_position
             // `visibility` preserves space, so it never affects layout.
             // Everything else (colours, backgrounds, shadows, transforms, opacity,
@@ -1245,7 +1300,7 @@ impl ComputedStyle {
         }
         match n.as_str() {
             "opacity" | "color" | "background-color" | "background" | "border-color" | "border-radius"
-            | "outline-color" | "transform" | "box-shadow" | "text-shadow" | "filter"
+            | "outline-color" | "transform" | "translate" | "rotate" | "scale" | "box-shadow" | "text-shadow" | "filter"
             | "backdrop-filter" | "clip-path" | "mask-image" | "mask" | "visibility"
             | "z-index" | "pointer-events" | "cursor" | "object-fit" => false,
             _ => true,
