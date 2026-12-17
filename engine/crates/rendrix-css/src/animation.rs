@@ -348,25 +348,10 @@ fn touched_properties(decls: &[Declaration]) -> Vec<&'static str> {
     out
 }
 
-/// Result of sampling an animation at a point in time.
-pub struct AnimationSample {
-    pub style: ComputedStyle,
-    pub finished: bool,
-}
-
-/// Sample a keyframe animation. `base` is the element's computed style without the animation;
-/// the returned style has animated properties overridden. `None` means the animation has no effect right now.
-pub fn sample_animation(
-    base: &ComputedStyle,
-    parent: &ComputedStyle,
-    kf: &Keyframes,
-    spec: &AnimationSpec,
-    elapsed: f32,
-    sc: &StyleContext,
-) -> Option<AnimationSample> {
-    if kf.frames.is_empty() {
-        return None;
-    }
+/// Where an animation is at `elapsed` seconds: `None` when it has no effect, `Some((None,
+/// finished))` when it shows the base style, otherwise the directed progress through one
+/// iteration (before easing).
+fn animation_progress(spec: &AnimationSpec, elapsed: f32) -> Option<(Option<f32>, bool)> {
     let local = elapsed - spec.delay;
     let active_duration = if spec.iterations.is_infinite() { f32::INFINITY } else { spec.duration * spec.iterations };
     let finished = spec.duration > 0.0 && local >= active_duration;
@@ -375,7 +360,7 @@ pub fn sample_animation(
             return None;
         }
     } else if finished && !matches!(spec.fill, FillMode::Forwards | FillMode::Both) {
-        return Some(AnimationSample { style: base.clone(), finished: true });
+        return Some((None, true));
     }
     let (iteration, progress) = if spec.duration <= 0.0 {
         (0u32, 1.0)
@@ -395,7 +380,32 @@ pub fn sample_animation(
         AnimationDirection::Alternate => iteration % 2 == 1,
         AnimationDirection::AlternateReverse => iteration % 2 == 0,
     };
-    let p = if reversed { 1.0 - progress } else { progress };
+    Some((Some(if reversed { 1.0 - progress } else { progress }), finished))
+}
+
+/// Result of sampling an animation at a point in time.
+pub struct AnimationSample {
+    pub style: ComputedStyle,
+    pub finished: bool,
+}
+
+/// Sample a keyframe animation. `base` is the element's computed style without the animation;
+/// the returned style has animated properties overridden. `None` means the animation has no effect right now.
+pub fn sample_animation(
+    base: &ComputedStyle,
+    parent: &ComputedStyle,
+    kf: &Keyframes,
+    spec: &AnimationSpec,
+    elapsed: f32,
+    sc: &StyleContext,
+) -> Option<AnimationSample> {
+    if kf.frames.is_empty() {
+        return None;
+    }
+    let (p, finished) = match animation_progress(spec, elapsed)? {
+        (Some(p), f) => (p, f),
+        (None, f) => return Some(AnimationSample { style: base.clone(), finished: f }),
+    };
 
     // Build a computed style for every keyframe (base + that frame's declarations).
     let mut frames: Vec<(f32, ComputedStyle, Vec<&'static str>)> = Vec::new();
@@ -531,4 +541,84 @@ mod tests {
         let second = sample_animation(&base, &base, &kf, &alt, 1.0 + 2.0 + 0.5, &sc).unwrap();
         assert!((second.style.opacity - 0.75).abs() < 1e-4, "second iteration plays in reverse: {}", second.style.opacity);
     }
+}
+
+/// Animated custom properties: for each `--name` the keyframes set, the value at `elapsed`.
+/// Registered typed properties (`@property --angle { syntax: "<angle>" … }`) interpolate;
+/// others flip at the midpoint, as CSS does for unregistered custom properties.
+pub fn sample_custom_properties(
+    base: &ComputedStyle,
+    kf: &Keyframes,
+    spec: &AnimationSpec,
+    elapsed: f32,
+    registry: &std::collections::HashMap<String, crate::parser::PropertyRule>,
+    sc: &StyleContext,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut names: Vec<&str> = Vec::new();
+    for (_, decls) in &kf.frames {
+        for d in decls {
+            if d.name.starts_with("--") && !names.contains(&d.name.as_str()) {
+                names.push(&d.name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let (p, _) = animation_progress(spec, elapsed)?;
+    let p = p?;
+    let mut cx = crate::values::LengthContext::new(base.font_size, sc.root_font_size, sc.viewport_w, sc.viewport_h);
+    cx.container_w = sc.container_basis.0.unwrap_or(sc.viewport_w);
+    cx.container_h = sc.container_basis.1.unwrap_or(sc.viewport_h);
+    let resolve = |v: &str| -> String {
+        let mut v = v.to_string();
+        if v.contains("var(") {
+            v = crate::values::substitute_vars(&v, &base.custom).unwrap_or_default();
+        }
+        if v.to_ascii_lowercase().contains("light-dark(") {
+            v = crate::custom::substitute_light_dark(&v, base.color_scheme.is_dark(sc.dark)).unwrap_or_default();
+        }
+        v
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for name in names {
+        let base_v = base.custom.get(name).cloned().unwrap_or_default();
+        let mut frames: Vec<(f32, String)> = Vec::new();
+        for (off, decls) in &kf.frames {
+            if let Some(d) = decls.iter().rev().find(|d| d.name == name) {
+                frames.push((*off, resolve(&d.value)));
+            }
+        }
+        if frames.first().is_none_or(|f| f.0 > 0.0) {
+            frames.insert(0, (0.0, base_v.clone()));
+        }
+        if frames.last().is_none_or(|f| f.0 < 1.0) {
+            frames.push((1.0, base_v.clone()));
+        }
+        let mut lo = &frames[0];
+        let mut hi = &frames[frames.len() - 1];
+        for f in &frames {
+            if f.0 <= p {
+                lo = f;
+            }
+        }
+        for f in frames.iter().rev() {
+            if f.0 >= p {
+                hi = f;
+            }
+        }
+        let t = if hi.0 > lo.0 { ((p - lo.0) / (hi.0 - lo.0)).clamp(0.0, 1.0) } else { 1.0 };
+        let eased = spec.timing.eval(t);
+        let typed = registry.get(name).filter(|r| r.syntax.trim() != "*").and_then(|r| {
+            let a = crate::custom::parse_typed(&r.syntax, &lo.1, &cx, base.color)?;
+            let b = crate::custom::parse_typed(&r.syntax, &hi.1, &cx, base.color)?;
+            a.lerp(b, eased)
+        });
+        let v = match typed {
+            Some(t) => t.to_css(),
+            None => if eased < 0.5 { lo.1.clone() } else { hi.1.clone() },
+        };
+        out.insert(name.to_string(), v);
+    }
+    Some(out)
 }

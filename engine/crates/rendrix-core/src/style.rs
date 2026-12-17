@@ -82,6 +82,8 @@ impl Engine {
             keyboard_h: self.keyboard_h,
             container_sizes: self.container_sizes.clone(),
             container_basis: (None, None),
+            dark: self.dark,
+            custom_overrides: None,
         }
     }
 
@@ -438,6 +440,31 @@ impl Engine {
     /// The style as displayed at time `now` (base style plus transitions and animations).
     pub(crate) fn effective_from(&self, id: NodeId, base: &Arc<ComputedStyle>, now: f64) -> Arc<ComputedStyle> {
         let Some(state) = self.anim.get(&id) else { return base.clone() };
+        let parent_style = self.doc.parent(id).and_then(|p| self.styles.get(p as usize).cloned().flatten());
+        let default_parent = ComputedStyle::default();
+        let mut sc = self.style_context();
+        if !sc.container_sizes.is_empty() {
+            sc = with_container_basis(&ElRef::new(&self.doc, id), &sc, false);
+        }
+        // Animated custom properties (`@keyframes { to { --angle: 360deg } }`) re-cascade the
+        // element with the sampled values, so every property using `var(--angle)` follows.
+        let mut overrides: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        for a in &state.animations {
+            let (Some(kf), Some(spec)) = (self.rules.keyframes.get(&a.name), base.animations.get(a.spec_index)) else { continue };
+            if let Some(m) = rendrix_css::animation::sample_custom_properties(base, kf, spec, (now - a.start) as f32, &self.rules.properties, &sc) {
+                overrides.extend(m);
+            }
+        }
+        let recomputed;
+        let base: &Arc<ComputedStyle> = if overrides.is_empty() || self.doc.element(id).is_none() {
+            base
+        } else {
+            let mut sc2 = sc.clone();
+            sc2.custom_overrides = Some(Arc::new(overrides));
+            let inline = self.doc.element(id).unwrap().inline_style.clone();
+            recomputed = Arc::new(compute_style(&ElRef::new(&self.doc, id), &self.rules, &inline, parent_style.as_deref(), &sc2, None));
+            &recomputed
+        };
         let mut out = (**base).clone();
         for t in &state.transitions {
             let elapsed = (now - t.start) as f32 - t.delay;
@@ -449,12 +476,6 @@ impl Engine {
             if p < 1.0 {
                 interpolate_property(t.prop, &t.from, base, t.timing.eval(p), &mut out);
             }
-        }
-        let parent_style = self.doc.parent(id).and_then(|p| self.styles.get(p as usize).cloned().flatten());
-        let default_parent = ComputedStyle::default();
-        let mut sc = self.style_context();
-        if !sc.container_sizes.is_empty() {
-            sc = with_container_basis(&ElRef::new(&self.doc, id), &sc, false);
         }
         for a in &state.animations {
             let (Some(kf), Some(spec)) = (self.rules.keyframes.get(&a.name), base.animations.get(a.spec_index)) else { continue };
@@ -536,7 +557,8 @@ impl Engine {
                     .frames
                     .iter()
                     .flat_map(|(_, decls)| decls.iter())
-                    .any(|d| ComputedStyle::decl_affects_layout(&d.name))
+                    // A custom property can feed any property, so it counts as layout.
+                    .any(|d| d.name.starts_with("--") || ComputedStyle::decl_affects_layout(&d.name))
                 {
                     return true;
                 }

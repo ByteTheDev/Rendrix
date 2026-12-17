@@ -7,6 +7,7 @@
 pub mod animation;
 pub mod cascade;
 pub mod color;
+pub mod custom;
 pub mod parser;
 pub mod properties;
 pub mod selector;

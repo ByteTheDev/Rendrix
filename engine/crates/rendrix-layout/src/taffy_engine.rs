@@ -755,6 +755,33 @@ pub fn has_calc_in_style(s: &css::ComputedStyle) -> bool {
         || any(&s.margin)
         || any(&s.padding)
         || any(&s.inset)
+        || tracks_have_calc(&s.grid_template_columns)
+        || tracks_have_calc(&s.grid_template_rows)
+}
+
+fn tracks_have_calc(items: &[TrackItem]) -> bool {
+    items.iter().any(|i| match i {
+        TrackItem::Single(t) => t.has_calc(),
+        TrackItem::Repeat(_, ts) => ts.iter().any(|t| t.has_calc()),
+    })
+}
+
+fn resolve_track(t: &TrackSize, basis: f32) -> TrackSize {
+    match t {
+        TrackSize::Calc(d) => TrackSize::Px(d.resolve(basis).unwrap_or(0.0).max(0.0)),
+        TrackSize::MinMax(a, b) => TrackSize::MinMax(Box::new(resolve_track(a, basis)), Box::new(resolve_track(b, basis))),
+        t => t.clone(),
+    }
+}
+
+fn resolve_tracks(items: &[TrackItem], basis: f32) -> Vec<TrackItem> {
+    items
+        .iter()
+        .map(|i| match i {
+            TrackItem::Single(t) => TrackItem::Single(resolve_track(t, basis)),
+            TrackItem::Repeat(c, ts) => TrackItem::Repeat(*c, ts.iter().map(|t| resolve_track(t, basis)).collect()),
+        })
+        .collect()
 }
 
 fn has_calc_in_tree(n: &LayoutNode) -> bool {
@@ -804,8 +831,16 @@ fn content_box_size(b: &BoxLayout) -> (f32, f32) {
 }
 
 fn resolve_tree_calcs(n: &LayoutNode, parent_w: f32, parent_h: f32, boxes: &HashMap<u64, BoxLayout>) -> LayoutNode {
-    let style = std::sync::Arc::new(resolve_style_calcs(&n.style, parent_w, parent_h));
     let (my_w, my_h) = boxes.get(&n.id).map(content_box_size).unwrap_or((parent_w, parent_h));
+    let mut resolved = resolve_style_calcs(&n.style, parent_w, parent_h);
+    // A grid's own tracks resolve against its content box, not its containing block.
+    if tracks_have_calc(&n.style.grid_template_columns) {
+        resolved.grid_template_columns = resolve_tracks(&n.style.grid_template_columns, my_w);
+    }
+    if tracks_have_calc(&n.style.grid_template_rows) {
+        resolved.grid_template_rows = resolve_tracks(&n.style.grid_template_rows, my_h);
+    }
+    let style = std::sync::Arc::new(resolved);
     let children = n.children.iter().map(|c| resolve_tree_calcs(c, my_w, my_h, boxes)).collect();
     LayoutNode { id: n.id, style, kind: n.kind.clone(), children }
 }
@@ -948,6 +983,8 @@ fn track_min(t: &TrackSize) -> MinTrackSizingFunction {
         TrackSize::MaxContent => MinTrackSizingFunction::max_content(),
         TrackSize::MinMax(a, _) => track_min(a),
         TrackSize::Auto | TrackSize::Fr(_) | TrackSize::FitContent(_) => MinTrackSizingFunction::auto(),
+        // First pass only; the second pass replaces it with px.
+        TrackSize::Calc(_) => MinTrackSizingFunction::auto(),
     }
 }
 
@@ -960,7 +997,7 @@ fn track_max(t: &TrackSize) -> MaxTrackSizingFunction {
         TrackSize::Fr(f) => MaxTrackSizingFunction::fr(*f),
         TrackSize::FitContent(px) => MaxTrackSizingFunction::fit_content_px(*px),
         TrackSize::MinMax(_, b) => track_max(b),
-        TrackSize::Auto => MaxTrackSizingFunction::auto(),
+        TrackSize::Auto | TrackSize::Calc(_) => MaxTrackSizingFunction::auto(),
     }
 }
 

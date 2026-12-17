@@ -20,6 +20,11 @@ pub struct StyleContext {
     /// Basis for container units of the element being computed, as (width, height). `None`
     /// means "no container", so the units fall back to the viewport.
     pub container_basis: (Option<f32>, Option<f32>),
+    /// The user prefers a dark colour scheme (`prefers-color-scheme: dark`); used by
+    /// `light-dark()` for elements with `color-scheme: light dark`.
+    pub dark: bool,
+    /// Custom property values that win over the cascade, such as animated `@property` values.
+    pub custom_overrides: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
 }
 
 /// The query container an element sits in (or is), as measured by the last layout.
@@ -45,6 +50,8 @@ impl Default for StyleContext {
             keyboard_h: 0.0,
             container_sizes: std::sync::Arc::new(std::collections::HashMap::new()),
             container_basis: (None, None),
+            dark: false,
+            custom_overrides: None,
         }
     }
 }
@@ -56,7 +63,7 @@ pub fn is_font_size_property(name: &str) -> bool {
 
 /// Properties the cascade applies before all others: later values are computed against them.
 pub fn is_early_property(name: &str) -> bool {
-    is_font_size_property(name) || matches!(name, "color" | "writing-mode" | "direction")
+    is_font_size_property(name) || matches!(name, "color" | "accent-color" | "writing-mode" | "direction")
 }
 
 /// `white-space` with its wrapping half replaced (`text-wrap-mode`), keeping how spaces collapse.
@@ -91,6 +98,8 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "text-wrap-mode"
             | "border-collapse"
             | "border-spacing"
+            | "accent-color"
+            | "color-scheme"
             | "text-shadow"
             | "visibility"
             | "cursor"
@@ -306,6 +315,9 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "resize" => cp!(resize),
+        "accent-color" => cp!(accent_color),
+        "color-scheme" => cp!(color_scheme),
         "text-wrap-mode" => cp!(white_space),
         "text-wrap" => cp!(text_wrap_style, white_space),
         "border-collapse" => cp!(border_collapse),
@@ -376,7 +388,16 @@ fn parse_border_width(s: &str, cx: &LengthContext) -> Option<f32> {
     }
 }
 
+/// Math functions in number and angle positions only see font-relative units at their
+/// defaults; `calc(1 / 3)`, `round(2.6)` and `sin(30deg)` need no context at all.
+fn math_cx() -> LengthContext {
+    LengthContext::new(16.0, 16.0, 0.0, 0.0)
+}
+
 fn parse_number(s: &str) -> Option<f32> {
+    if let Some(v) = crate::values::math_number(s, &math_cx()) {
+        return Some(v);
+    }
     let (n, u) = split_number(s)?;
     if u.is_empty() {
         Some(n)
@@ -386,6 +407,9 @@ fn parse_number(s: &str) -> Option<f32> {
 }
 
 fn parse_angle(s: &str) -> Option<f32> {
+    if let Some(v) = crate::values::math_angle(s, &math_cx()) {
+        return Some(v);
+    }
     let (n, u) = split_number(s)?;
     match u.as_str() {
         "deg" | "" => Some(n.to_radians()),
@@ -471,7 +495,7 @@ fn apply_inner(
             st.inset = box4(&d)?;
         }
         "z-index" => {
-            st.z_index = if v.eq_ignore_ascii_case("auto") { None } else { Some(v.parse::<i32>().ok()?) };
+            st.z_index = if v.eq_ignore_ascii_case("auto") { None } else { Some(v.parse::<i32>().ok().or_else(|| crate::values::math_number(v, cx).map(|n| n.round() as i32))?) };
         }
         "overflow" => {
             let parts: Vec<_> = split_ws(v).iter().map(|p| Overflow::parse(p)).collect::<Option<_>>()?;
@@ -982,6 +1006,9 @@ fn apply_inner(
         "white-space" => st.white_space = WhiteSpace::parse(v)?,
         "word-break" => st.word_break = WordBreak::parse(v)?,
         "text-wrap-style" => st.text_wrap_style = TextWrapStyle::parse(v)?,
+        "color-scheme" => st.color_scheme = ColorScheme::parse(v)?,
+        "resize" => st.resize = Resize::parse(v)?,
+        "accent-color" => st.accent_color = if v.eq_ignore_ascii_case("auto") { None } else { Some(Color::parse(v, st.color)?) },
         // `text-wrap-mode` is `white-space`'s wrapping half: nowrap collapses spaces and stays on one line.
         "text-wrap-mode" => match v.trim().to_ascii_lowercase().as_str() {
             "wrap" => st.white_space = with_wrap_mode(st.white_space, true),
@@ -1205,8 +1232,9 @@ fn parse_track(t: &str, cx: &LengthContext) -> Option<TrackSize> {
         Dim::Px(p) => Some(TrackSize::Px(p)),
         Dim::Percent(p) => Some(TrackSize::Percent(p)),
         Dim::Auto => Some(TrackSize::Auto),
-        // Mixed calc() in tracks would need layout-time resolution; reject for now.
-        Dim::Calc(..) | Dim::Clamp(..) | Dim::FitContent => None,
+        // Mixed calc()/min()/max()/clamp() resolve in layout against the container size.
+        d @ (Dim::Calc(..) | Dim::Clamp(..)) => Some(TrackSize::Calc(d)),
+        Dim::FitContent => None,
     }
 }
 

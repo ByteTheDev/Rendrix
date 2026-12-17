@@ -22,6 +22,71 @@ macro_rules! keyword_enum {
 keyword_enum!(
     /// `border-collapse`: `collapse` merges the borders of adjacent table cells.
     BorderCollapse { Separate => "separate", Collapse => "collapse" } default Separate);
+/// `color-scheme`: `normal` and `light` render light; `dark` renders dark; `light dark`
+/// follows the user's preference (`prefers-color-scheme`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorScheme {
+    #[default]
+    Normal,
+    Light,
+    Dark,
+    LightDark,
+}
+
+/// The default accent (`accent-color: auto`) for checked controls and range sliders.
+pub const DEFAULT_ACCENT: Color = Color::rgba(0.102, 0.451, 0.91, 1.0);
+
+impl ColorScheme {
+    pub fn parse(v: &str) -> Option<ColorScheme> {
+        let (mut light, mut dark) = (false, false);
+        for w in v.split_whitespace() {
+            match w.to_ascii_lowercase().as_str() {
+                "normal" => return (v.split_whitespace().count() == 1).then_some(ColorScheme::Normal),
+                "light" => light = true,
+                "dark" => dark = true,
+                "only" => {}
+                // Unknown custom scheme names are allowed and ignored.
+                _ => {}
+            }
+        }
+        Some(match (light, dark) {
+            (true, true) => ColorScheme::LightDark,
+            (false, true) => ColorScheme::Dark,
+            _ => ColorScheme::Light,
+        })
+    }
+    /// The used scheme is dark, given whether the user prefers dark.
+    pub fn is_dark(self, prefers_dark: bool) -> bool {
+        match self {
+            ColorScheme::Normal | ColorScheme::Light => false,
+            ColorScheme::Dark => true,
+            ColorScheme::LightDark => prefers_dark,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ColorScheme::Normal => "normal",
+            ColorScheme::Light => "light",
+            ColorScheme::Dark => "dark",
+            ColorScheme::LightDark => "light dark",
+        }
+    }
+}
+
+keyword_enum!(
+    /// `resize`: a user-draggable grip on the bottom-right corner (horizontal-tb writing).
+    Resize { None => "none", Both => "both", Horizontal => "horizontal", Vertical => "vertical", Block => "block", Inline => "inline" } default None);
+impl Resize {
+    /// (width, height) the grip changes.
+    pub fn axes(self) -> (bool, bool) {
+        match self {
+            Resize::None => (false, false),
+            Resize::Both => (true, true),
+            Resize::Horizontal | Resize::Inline => (true, false),
+            Resize::Vertical | Resize::Block => (false, true),
+        }
+    }
+}
 keyword_enum!(
     /// `text-wrap-style`: how wrapped lines are balanced.
     TextWrapStyle { Auto => "auto", Balance => "balance", Pretty => "pretty", Stable => "stable" } default Auto);
@@ -80,6 +145,8 @@ keyword_enum!(Cursor {
     Auto => "auto", Default => "default", Pointer => "pointer", Text => "text", Move => "move",
     NotAllowed => "not-allowed", Grab => "grab", Grabbing => "grabbing", Crosshair => "crosshair",
     Wait => "wait", Help => "help", ColResize => "col-resize", RowResize => "row-resize",
+    EwResize => "ew-resize", NsResize => "ns-resize", NwseResize => "nwse-resize", NeswResize => "nesw-resize",
+    ZoomIn => "zoom-in", ZoomOut => "zoom-out", Progress => "progress", Copy => "copy", None => "none",
 } default Auto);
 keyword_enum!(GridAutoFlow {
     Row => "row", Column => "column", RowDense => "row dense", ColumnDense => "column dense",
@@ -125,6 +192,20 @@ pub enum TrackSize {
     MaxContent,
     MinMax(Box<TrackSize>, Box<TrackSize>),
     FitContent(f32),
+    /// A mixed `calc()`/`min()`/`max()`/`clamp()` length, resolved against the grid container's
+    /// content box in layout's second pass.
+    Calc(crate::values::Dim),
+}
+
+impl TrackSize {
+    /// True when this track (or a `minmax()` bound) needs the container size to resolve.
+    pub fn has_calc(&self) -> bool {
+        match self {
+            TrackSize::Calc(_) => true,
+            TrackSize::MinMax(a, b) => a.has_calc() || b.has_calc(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -553,6 +634,12 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// `resize`: which axes the user can drag the bottom-right grip along.
+    pub resize: Resize,
+    /// `accent-color` for checkboxes, radios and range sliders; `None` is `auto`. Inherited.
+    pub accent_color: Option<Color>,
+    /// `color-scheme`: which schemes the element supports; picks the side of `light-dark()`. Inherited.
+    pub color_scheme: ColorScheme,
     pub text_overflow_ellipsis: bool,
     /// `-webkit-line-clamp`: maximum number of visible lines before an ellipsis.
     /// Only effective with `display: -webkit-box` / `-webkit-box-orient: vertical`
@@ -667,6 +754,9 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            resize: Resize::None,
+            accent_color: None,
+            color_scheme: ColorScheme::Normal,
             text_overflow_ellipsis: false,
             line_clamp: None,
             container_type: ContainerType::Normal,
@@ -702,6 +792,8 @@ impl ComputedStyle {
             text_wrap_style: parent.text_wrap_style,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
+            accent_color: parent.accent_color.clone(),
+            color_scheme: parent.color_scheme.clone(),
             line_clamp: parent.line_clamp,
             visibility: parent.visibility,
             cursor: parent.cursor,

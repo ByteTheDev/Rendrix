@@ -29,6 +29,18 @@ pub struct Keyframes {
     pub frames: Vec<(f32, Vec<Declaration>)>,
 }
 
+/// A registered custom property (`@property`). Registration gives the property a type, so it
+/// computes to an absolute value, can skip inheritance, has an initial value, and animates
+/// smoothly instead of flipping at 50%.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyRule {
+    pub name: String,
+    /// The `syntax` descriptor without quotes, such as `<angle>` or `<length> | auto`; `*` is untyped.
+    pub syntax: String,
+    pub inherits: bool,
+    pub initial: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FontFace {
     pub family: String,
@@ -64,6 +76,8 @@ pub enum Rule {
     Container(String, MediaQueryList, Vec<Rule>),
     Keyframes(Keyframes),
     FontFace(FontFace),
+    /// `@property --name { syntax; inherits; initial-value }`: a registered custom property.
+    Property(PropertyRule),
     /// `@import "x.css" [media]` — resolved against bundled assets in `rendrix-core`.
     /// Stored as (url, media prelude). Rules from the imported sheet splice in place.
     Import(String, String),
@@ -654,6 +668,17 @@ fn parse_at_rule(prelude: &str, body: &str, out: &mut Vec<Rule>) {
             }
             frames.sort_by(|a, b| a.0.total_cmp(&b.0));
             out.push(Rule::Keyframes(Keyframes { name: args.trim_matches(|c| c == '"' || c == '\'').to_string(), frames }));
+        }
+        "property" if args.starts_with("--") => {
+            let decls = parse_declarations(body);
+            let get = |n: &str| decls.iter().find(|d| d.name == n).map(|d| d.value.trim().to_string());
+            let syntax = get("syntax").map(|s| s.trim_matches(|c| c == '"' || c == '\'').trim().to_string()).unwrap_or_else(|| "*".into());
+            let inherits = get("inherits").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            // Per spec a typed registration needs an initial value; an untyped one may omit it.
+            let initial = get("initial-value");
+            if syntax == "*" || initial.is_some() {
+                out.push(Rule::Property(PropertyRule { name: args.trim().to_string(), syntax, inherits, initial }));
+            }
         }
         "font-face" => {
             let decls = parse_declarations(body);

@@ -1,7 +1,7 @@
 //! The cascade: rule indexing, matching, ordering by origin/importance/specificity/source order,
 //! custom property resolution, and computed style construction.
 
-use crate::parser::{Declaration, FontFace, Keyframes, MediaContext, MediaQueryList, Rule, StyleRule, Stylesheet, SupportsCondition};
+use crate::parser::{Declaration, FontFace, Keyframes, MediaContext, MediaQueryList, PropertyRule, Rule, StyleRule, Stylesheet, SupportsCondition};
 use crate::properties::{apply_declaration, StyleContext};
 use crate::selector::{PseudoElement, Selector, SelectorElement};
 use crate::style::{ComputedStyle, Display, Position};
@@ -35,6 +35,8 @@ pub struct RuleSet {
     by_tag: HashMap<String, Vec<u32>>,
     universal: Vec<u32>,
     pub keyframes: HashMap<String, Keyframes>,
+    /// Registered custom properties (`@property`), by name.
+    pub properties: HashMap<String, PropertyRule>,
     pub font_faces: Vec<FontFace>,
     next_order: u32,
     /// Cascade layer names in first-appearance order.
@@ -146,6 +148,9 @@ impl RuleSet {
                     self.keyframes.insert(k.name.clone(), k.clone());
                 }
                 Rule::FontFace(f) => self.font_faces.push(f.clone()),
+                Rule::Property(p) => {
+                    self.properties.insert(p.name.clone(), p.clone());
+                }
                 Rule::Import(_, _) => {
                     // Resolved by `rendrix-core` (bundled-asset splice) before
                     // indexing; a bare parsed sheet ignores it defensively.
@@ -410,38 +415,88 @@ pub fn compute_style<E: SelectorElement>(
     // Custom properties (inherited): start from the parent's, then apply in cascade order.
     // P5: the common case defines no `--x` at all, so scan first and only clone the map
     // when something will actually be inserted. `inherit_from` already shared the parent's Arc.
-    let mut any_custom = false;
-    for d in &ordered {
-        if d.name.starts_with("--") {
-            any_custom = true;
-            break;
-        }
-    }
+    let any_custom = ordered.iter().any(|d| d.name.starts_with("--"));
+    let registered = !rules.properties.is_empty();
     let mut owned_custom: Option<BTreeMap<String, String>> = None;
-    let custom: &BTreeMap<String, String> = if any_custom {
+    if any_custom || registered || sc.custom_overrides.is_some() {
         let mut m = (*parent_style.custom).clone();
+        // Registered properties that do not inherit start from their initial value; ones never
+        // set anywhere have it too.
+        for (name, p) in &rules.properties {
+            if !p.inherits || !m.contains_key(name) {
+                match &p.initial {
+                    Some(i) => m.insert(name.clone(), i.clone()),
+                    None => m.remove(name),
+                };
+            }
+        }
         for d in &ordered {
             if d.name.starts_with("--") {
-                m.insert(d.name.clone(), d.value.clone());
+                let v = d.value.trim();
+                match v.to_ascii_lowercase().as_str() {
+                    "inherit" => {
+                        match parent_style.custom.get(&d.name) {
+                            Some(pv) => m.insert(d.name.clone(), pv.clone()),
+                            None => m.remove(&d.name),
+                        };
+                    }
+                    "initial" | "unset" | "revert" | "revert-layer" => {
+                        let reg = rules.properties.get(&d.name);
+                        let inherit = v.eq_ignore_ascii_case("unset") && reg.is_none_or(|p| p.inherits);
+                        match (inherit, parent_style.custom.get(&d.name), reg.and_then(|p| p.initial.as_ref())) {
+                            (true, Some(pv), _) => m.insert(d.name.clone(), pv.clone()),
+                            (_, _, Some(i)) => m.insert(d.name.clone(), i.clone()),
+                            _ => m.remove(&d.name),
+                        };
+                    }
+                    _ => {
+                        m.insert(d.name.clone(), d.value.clone());
+                    }
+                };
+            }
+        }
+        if let Some(o) = &sc.custom_overrides {
+            for (k, v) in o.iter() {
+                m.insert(k.clone(), v.clone());
             }
         }
         owned_custom = Some(m);
-        owned_custom.as_ref().unwrap()
-    } else {
-        &parent_style.custom
-    };
+    }
+    let custom: &BTreeMap<String, String> = owned_custom.as_ref().unwrap_or(&parent_style.custom);
 
     let mut style = ComputedStyle::inherit_from(parent_style);
     // Un-inherit nothing else: inherit_from already gave initial values for non-inherited props.
 
-    let value_of = |d: &Declaration| -> Option<String> {
-        let v = if d.value.contains("env(") { substitute_env(&d.value, sc.safe_area, sc.keyboard_h)? } else { d.value.clone() };
+    let attr_of = |n: &str| el.attr(n).map(str::to_string);
+    // `dark` picks the side of `light-dark()`; it is known once `color-scheme` is applied.
+    let value_of = |d: &Declaration, dark: bool, accent: Option<crate::color::Color>| -> Option<String> {
+        let mut v = if d.value.contains("env(") { substitute_env(&d.value, sc.safe_area, sc.keyboard_h)? } else { d.value.clone() };
         if v.contains("var(") {
-            substitute_vars(&v, &custom)
-        } else {
-            Some(v)
+            v = substitute_vars(&v, custom)?;
         }
+        // `content` keeps `attr()` for generated text; everywhere else it substitutes here.
+        if d.name != "content" && v.contains("attr(") {
+            v = crate::custom::substitute_attr(&v, &attr_of)?;
+        }
+        if v.len() > 11 && v.to_ascii_lowercase().contains("light-dark(") {
+            v = crate::custom::substitute_light_dark(&v, dark)?;
+        }
+        // The `AccentColor`/`AccentColorText` system colours follow `accent-color`.
+        if v.len() >= 11 && (v.contains("ccentColor") || v.contains("ccentcolor")) {
+            v = crate::custom::substitute_accent(&v, accent.unwrap_or(crate::style::DEFAULT_ACCENT));
+        }
+        Some(v)
     };
+
+    // Pass 0: `color-scheme`, which decides `light-dark()` in every other value.
+    for d in &ordered {
+        if d.name == "color-scheme" {
+            if let Some(v) = value_of(d, false, None) {
+                apply_declaration(&mut style, parent_style, &d.name, &v, sc);
+            }
+        }
+    }
+    let dark = style.color_scheme.is_dark(sc.dark);
 
     // Pass 1: properties others depend on (font-size → em, color → currentcolor).
     for d in &ordered {
@@ -449,17 +504,18 @@ pub fn compute_style<E: SelectorElement>(
             continue;
         }
         if crate::properties::is_early_property(&d.name) {
-            if let Some(v) = value_of(d) {
+            if let Some(v) = value_of(d, dark, None) {
                 apply_declaration(&mut style, parent_style, &d.name, &v, sc);
             }
         }
     }
+    let accent = style.accent_color;
     // Pass 2: everything else, in cascade order.
     for d in &ordered {
-        if d.name.starts_with("--") || crate::properties::is_early_property(&d.name) {
+        if d.name.starts_with("--") || d.name == "color-scheme" || crate::properties::is_early_property(&d.name) {
             continue;
         }
-        if let Some(v) = value_of(d) {
+        if let Some(v) = value_of(d, dark, accent) {
             apply_declaration(&mut style, parent_style, &d.name, &v, sc);
         }
     }
@@ -476,7 +532,41 @@ pub fn compute_style<E: SelectorElement>(
             d => d,
         };
     }
-    if let Some(m) = owned_custom {
+    if let Some(mut m) = owned_custom {
+        // Registered properties compute to typed values (`2em` → `32px`, `light-dark()` and
+        // `var()` resolved) so descendants and animations see one absolute value. A value
+        // that does not match the syntax is invalid at computed-value time: inherit or initial.
+        if registered {
+            let mut cx = crate::values::LengthContext::new(style.font_size, sc.root_font_size, sc.viewport_w, sc.viewport_h);
+            cx.container_w = sc.container_basis.0.unwrap_or(sc.viewport_w);
+            cx.container_h = sc.container_basis.1.unwrap_or(sc.viewport_h);
+            for (name, p) in &rules.properties {
+                let Some(raw) = m.get(name).cloned() else { continue };
+                if p.syntax.trim() == "*" {
+                    continue;
+                }
+                let mut v = raw.clone();
+                if v.contains("var(") {
+                    v = substitute_vars(&v, &m).unwrap_or_default();
+                }
+                if v.to_ascii_lowercase().contains("light-dark(") {
+                    v = crate::custom::substitute_light_dark(&v, dark).unwrap_or_default();
+                }
+                let computed = crate::custom::compute_registered(p, &v, &cx, style.color).or_else(|| {
+                    let fallback = if p.inherits { parent_style.custom.get(name).cloned() } else { None };
+                    fallback.or_else(|| p.initial.clone())
+                });
+                match computed {
+                    Some(c) if c != raw => {
+                        m.insert(name.clone(), c);
+                    }
+                    Some(_) => {}
+                    None => {
+                        m.remove(name);
+                    }
+                }
+            }
+        }
         style.custom = Arc::new(m);
     }
     style

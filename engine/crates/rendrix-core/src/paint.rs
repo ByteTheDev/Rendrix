@@ -473,6 +473,21 @@ impl<'a> Painter<'a> {
         }
         self.paint_content(node, &style, &b, rect, visible);
         self.paint_children(node, &style, &b, rect, origin);
+        // `resize` grip: three short diagonal rows of dots in the bottom-right corner.
+        if visible && is_real && style.resize != rendrix_css::Resize::None && self.engine.resizable(node.id as NodeId).is_some() {
+            let dark = style.color_scheme.is_dark(self.engine.dark);
+            let ink = if dark { Color::rgba(1.0, 1.0, 1.0, 0.45) } else { Color::rgba(0.0, 0.0, 0.0, 0.4) };
+            let (ex, ey) = (rect[0] + rect[2] - b.border[1] - 3.0, rect[1] + rect[3] - b.border[2] - 3.0);
+            // A 3x3 grid, keeping the six dots on or below the anti-diagonal.
+            for gx in 0..3 {
+                for gy in 0..3 {
+                    if gx + gy >= 2 {
+                        let r = [ex - (2 - gx) as f32 * 3.5 - 1.5, ey - (2 - gy) as f32 * 3.5 - 1.5, 1.5, 1.5];
+                        self.list.push(Item::Rect(RectItem { rect: r, radii: [0.75; 4], fill: Fill::Solid(ink), border: None }));
+                    }
+                }
+            }
+        }
 
         if visible && style.outline_width > 0.0 && !style.outline_color.is_transparent() {
             let o = style.outline_offset + style.outline_width / 2.0;
@@ -801,8 +816,8 @@ impl<'a> Painter<'a> {
                 // Range track and thumb.
                 if let Some(range) = engine.doc.range_state(id) {
                     let disabled = engine.doc.has_attr(id, "disabled");
-                    let accent = if disabled { Color::rgba(0.68, 0.68, 0.68, 1.0) } else { Color::rgba(0.102, 0.451, 0.91, 1.0) };
-                    let rest = Color::rgba(0.82, 0.82, 0.84, 1.0);
+                    let accent = if disabled { Color::rgba(0.68, 0.68, 0.68, 1.0) } else { node.style.accent_color.unwrap_or(rendrix_css::DEFAULT_ACCENT) };
+                    let rest = if node.style.color_scheme.is_dark(engine.dark) { Color::rgba(0.33, 0.33, 0.35, 1.0) } else { Color::rgba(0.82, 0.82, 0.84, 1.0) };
                     let axis = RangeAxis::of(&node.style, [content_x, content_y, content_w, content_h]);
                     let (thumb, near) = axis.thumb(range.fraction() as f32);
                     let track = 4.0f32.min(axis.cross);
@@ -821,7 +836,9 @@ impl<'a> Painter<'a> {
                 // Checkbox / radio marks.
                 if engine.doc.tag(id) == Some("input") && engine.doc.is_checked(id) {
                     let ty = engine.doc.get_attr(id, "type").unwrap_or("").to_ascii_lowercase();
-                    let white = Fill::Solid(Color::WHITE);
+                    // AccentColorText: white on dark accents, black on light ones.
+                    let accent = node.style.accent_color.unwrap_or(rendrix_css::DEFAULT_ACCENT);
+                    let white = Fill::Solid(if accent.contrast(Color::WHITE) >= accent.contrast(Color::BLACK) { Color::WHITE } else { Color::BLACK });
                     if ty == "checkbox" {
                         // A check built from two rotated bars.
                         let (cx, cy, s) = (content_x + content_w / 2.0, content_y + content_h / 2.0, content_w.min(content_h));

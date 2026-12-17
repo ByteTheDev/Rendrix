@@ -25,6 +25,9 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Side of the square grip at the bottom-right corner of a `resize`-able element, in CSS px.
+pub const RESIZE_GRIP: f32 = 14.0;
+
 /// Collect the inline content of every text block in a box tree (deduplicated by the
 /// caller's text system, which keys by `InlineContent::key`). Used by the first-frame
 /// prewarm so the text system can shape before Taffy asks.
@@ -826,16 +829,18 @@ impl Engine {
         let html = self.doc.document_element().unwrap_or(0);
         let body = self.doc.body();
         let html_bg = self.style_of(html).map(|s| s.background_color).unwrap_or(Color::TRANSPARENT);
+        // `color-scheme: dark` on the root darkens the canvas, as browsers do.
+        let canvas = if self.style_of(html).is_some_and(|s| s.color_scheme.is_dark(self.dark)) { Color::from_u8(18, 18, 18, 1.0) } else { Color::WHITE };
         let (bg, skip_body) = if html_bg.a > 0.0 {
             (html_bg, None)
         } else {
             match body.and_then(|b| self.style_of(b).map(|s| (b, s.background_color))) {
                 Some((b, c)) if c.a > 0.0 => (c, Some(b)),
-                _ => (Color::WHITE, None),
+                _ => (canvas, None),
             }
         };
-        // An opaque canvas colour: composite translucent backgrounds onto white.
-        let bg = if bg.a < 1.0 { Color::WHITE.lerp(Color { a: 1.0, ..bg }, bg.a) } else { bg };
+        // An opaque canvas colour: composite translucent backgrounds onto the canvas.
+        let bg = if bg.a < 1.0 { canvas.lerp(Color { a: 1.0, ..bg }, bg.a) } else { bg };
         let list = DisplayList::new(self.viewport.0, self.viewport.1, bg);
         let mut painter = paint::Painter::new(self, &self.layout_result, list, html);
         painter.set_skip_body_background(skip_body);
@@ -1040,6 +1045,62 @@ impl Engine {
         Some((b.width, b.height, cw, ch))
     }
 
+    /// The `resize` an element honours: set, and on a `<textarea>` or a box whose overflow is
+    /// not `visible` (as CSS requires).
+    pub fn resizable(&self, id: NodeId) -> Option<rendrix_css::Resize> {
+        let s = self.style_of(id)?;
+        if s.resize == rendrix_css::Resize::None || matches!(s.display, rendrix_css::Display::Inline | rendrix_css::Display::None) {
+            return None;
+        }
+        let clips = !matches!(s.overflow_x, rendrix_css::Overflow::Visible) || !matches!(s.overflow_y, rendrix_css::Overflow::Visible);
+        (clips || self.doc.tag(id) == Some("textarea")).then_some(s.resize)
+    }
+
+    /// The resizable element whose bottom-right grip is under viewport point `(x, y)`.
+    pub fn resize_grip_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        let mut cur = self.hit_test(x, y);
+        while let Some(n) = cur {
+            if self.resizable(n).is_some() {
+                if let Some(r) = self.element_rect(n) {
+                    let (rx, ry) = (r[0] + r[2], r[1] + r[3]);
+                    if x >= rx - RESIZE_GRIP && x <= rx && y >= ry - RESIZE_GRIP && y <= ry {
+                        return Some(n);
+                    }
+                }
+            }
+            cur = self.doc.parent(n).filter(|p| self.doc.element(*p).is_some());
+        }
+        None
+    }
+
+    /// Set one declaration in an element's `style` attribute, keeping the others.
+    pub fn set_inline_property(&mut self, id: NodeId, name: &str, value: &str) {
+        let Some(el) = self.doc.element(id) else { return };
+        let mut decls: Vec<rendrix_css::Declaration> = el.inline_style.iter().filter(|d| d.name != name).cloned().collect();
+        decls.push(rendrix_css::Declaration { name: name.to_string(), value: value.to_string(), important: false });
+        let text: Vec<String> = decls.iter().map(|d| format!("{}: {}{}", d.name, d.value, if d.important { " !important" } else { "" })).collect();
+        self.doc.set_attr(id, "style", &text.join("; "));
+    }
+
+    /// Resize a `resize`-able element so its border box is `w` x `h` CSS px (along the axes it
+    /// allows), writing `width`/`height` to its inline style the way a grip drag does.
+    pub fn resize_to(&mut self, id: NodeId, w: f32, h: f32) {
+        let Some(mode) = self.resizable(id) else { return };
+        let Some(style) = self.style_of(id) else { return };
+        let Some(b) = self.layout_result.boxes.get(&(id as u64)).cloned() else { return };
+        let (rw, rh) = mode.axes();
+        let content_box = !matches!(style.box_sizing, rendrix_css::BoxSizing::BorderBox);
+        let extra_w = if content_box { b.border[1] + b.border[3] + b.padding[1] + b.padding[3] } else { 0.0 };
+        let extra_h = if content_box { b.border[0] + b.border[2] + b.padding[0] + b.padding[2] } else { 0.0 };
+        let fmt = |v: f32| format!("{}px", (v * 100.0).round() / 100.0);
+        if rw {
+            self.set_inline_property(id, "width", &fmt((w.max(RESIZE_GRIP + 2.0) - extra_w).max(0.0)));
+        }
+        if rh {
+            self.set_inline_property(id, "height", &fmt((h.max(RESIZE_GRIP + 2.0) - extra_h).max(0.0)));
+        }
+    }
+
     /// Topmost element under a viewport point, honouring clips, transforms, z-order and `pointer-events`.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         for h in self.hits.iter().rev() {
@@ -1063,6 +1124,13 @@ impl Engine {
     }
 
     pub fn cursor_at(&self, x: f32, y: f32) -> Cursor {
+        if let Some(g) = self.resize_grip_at(x, y) {
+            return match self.resizable(g).map(|r| r.axes()) {
+                Some((true, false)) => Cursor::EwResize,
+                Some((false, true)) => Cursor::NsResize,
+                _ => Cursor::NwseResize,
+            };
+        }
         let Some(mut n) = self.hit_test(x, y) else { return Cursor::Default };
         loop {
             if let Some(s) = self.style_of(n) {
@@ -1249,6 +1317,15 @@ impl Engine {
             rendrix_css::Cursor::Help => "help",
             rendrix_css::Cursor::ColResize => "col-resize",
             rendrix_css::Cursor::RowResize => "row-resize",
+            rendrix_css::Cursor::EwResize => "ew-resize",
+            rendrix_css::Cursor::NsResize => "ns-resize",
+            rendrix_css::Cursor::NwseResize => "nwse-resize",
+            rendrix_css::Cursor::NeswResize => "nesw-resize",
+            rendrix_css::Cursor::ZoomIn => "zoom-in",
+            rendrix_css::Cursor::ZoomOut => "zoom-out",
+            rendrix_css::Cursor::Progress => "progress",
+            rendrix_css::Cursor::Copy => "copy",
+            rendrix_css::Cursor::None => "none",
         };
         let pointer_events = match s.pointer_events {
             rendrix_css::PointerEvents::Auto => "auto",
@@ -1396,6 +1473,7 @@ impl Engine {
             }
             "box-sizing" => box_sizing.into(),
             "color" => color(s.color),
+            "color-scheme" => s.color_scheme.as_str().into(),
             "background-color" => color(s.background_color),
             "background" => color(s.background_color),
             "background-image" => {
