@@ -2,7 +2,7 @@
 
 use crate::boxtree::ANON;
 use crate::Engine;
-use rendrix_css::animation::{mat_apply, mat_invert, mat_mul, transform_matrix, Matrix, IDENTITY};
+use rendrix_css::animation::{mat4_backfacing, mat4_flatten, mat4_homography, mat4_is_affine_2d, mat4_mul, mat4_perspective, mat4_translate, mat_apply, mat_invert, mat_mul, transform_matrix, transform_matrix4, Mat4, Matrix, IDENTITY, IDENTITY4};
 use rendrix_css::{BackgroundClip, BackgroundImage, BackgroundRepeat, BackgroundSize, BorderStyle, RadialSize, ClipPath, Color, ComputedStyle, Dim, ObjectFit, Overflow, PointerEvents, Position, Visibility, WhiteSpace};
 use rendrix_dom::NodeId;
 use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, Gradient, GradientShape, ImageItem, Item, LayerInfo, MaskInfo, RectItem, Scene3DItem, ShadowItem, TextItem};
@@ -84,6 +84,9 @@ pub(crate) struct Painter<'a> {
     root: NodeId,
     /// Painting the glyph mask for `background-clip: text`: text shadows are left out.
     text_mask: bool,
+    /// The 3D context the next children paint in, in the coordinates they are emitted in:
+    /// the parent's `perspective`, and the accumulated matrix of a `preserve-3d` parent.
+    ctx3d: Vec<Option<Mat4>>,
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -255,7 +258,7 @@ fn clamp_content(content: &Arc<InlineContent>, max_width: f32, engine: &Engine) 
 impl<'a> Painter<'a> {
     pub fn new(engine: &'a Engine, res: &'a LayoutResult, list: DisplayList, root: NodeId) -> Self {
         let (list_w, list_h) = (list.width, list.height);
-        Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root, text_mask: false }
+        Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root, text_mask: false, ctx3d: vec![None] }
     }
 
     /// Paint the constraint-validation bubble: a soft-shadowed rounded surface in the app's own
@@ -398,6 +401,8 @@ impl<'a> Painter<'a> {
         // `position: sticky` behaves as relative clamped inside the nearest scrollport.
         let rect = self.sticky_rect(node.id, &style, [x, y, b.width, b.height]);
         let is_real = node.id & ANON == 0;
+        let ctx3d = self.ctx3d.last().copied().flatten();
+        let three_d = ctx3d.is_some() || style.full_transform().iter().any(|o| o.is_3d());
 
         // Cull boxes whose whole footprint (including scrollable overflow, shadows and outlines) is
         // outside the current clip: nothing below them can be visible or hit.
@@ -407,14 +412,60 @@ impl<'a> Painter<'a> {
             let ext = [rect[0] - reach, rect[1] - reach, ew + 2.0 * reach, eh + 2.0 * reach];
             let screen = aabb(self.cur_xf(), if style.has_transform() { transformed_bounds(&style, ext, rect) } else { ext });
             let clip = self.cur_clip();
-            if screen[0] >= clip[0] + clip[2] || screen[1] >= clip[1] + clip[3] || screen[0] + screen[2] <= clip[0] || screen[1] + screen[3] <= clip[1] {
+            if !three_d && (screen[0] >= clip[0] + clip[2] || screen[1] >= clip[1] + clip[3] || screen[0] + screen[2] <= clip[0] || screen[1] + screen[3] <= clip[1]) {
                 return;
             }
         }
 
         let mut pops: Vec<Item> = Vec::new();
         let mut popped_xf = false;
-        if style.has_transform() {
+        let mut popped_3d_clip = false;
+        // Flattening properties turn a `preserve-3d` box back into a flat group.
+        let preserve = style.transform_style == rendrix_css::TransformStyle::Preserve3d
+            && style.opacity >= 1.0
+            && style.filter.is_empty()
+            && style.backdrop_filter.is_empty()
+            && style.mask_image.is_none()
+            && matches!(style.clip_path, ClipPath::None)
+            && style.mix_blend_mode == rendrix_css::BlendMode::Normal
+            && !style.isolation
+            && !style.clips_overflow();
+        // The full matrix of this box in the coordinates it is emitted in.
+        let mut f3 = IDENTITY4;
+        if three_d {
+            if style.has_transform() {
+                let own = transform_matrix4(&style.full_transform(), style.transform_origin, b.width, b.height);
+                f3 = mat4_mul(&mat4_mul(&mat4_translate(x, y, 0.0), &own), &mat4_translate(-x, -y, 0.0));
+            }
+            if let Some(c) = ctx3d {
+                f3 = mat4_mul(&c, &f3);
+            }
+            if style.backface_visibility == rendrix_css::BackfaceVisibility::Hidden && mat4_backfacing(&f3) {
+                return;
+            }
+            let flat = mat4_flatten(&f3);
+            if mat4_is_affine_2d(&f3) {
+                if flat != IDENTITY {
+                    self.list.push(Item::PushTransform(flat));
+                    pops.push(Item::PopTransform);
+                }
+            } else {
+                // A real perspective divide: draw the box flat into a layer covering what it
+                // paints (overflow, shadows, outline included) and composite it projected.
+                let reach = style.box_shadow.iter().map(|s| s.blur + s.spread.abs() + s.dx.abs().max(s.dy.abs())).fold(0.0f32, f32::max) + style.outline_width + style.outline_offset.abs() + 2.0;
+                let (ew, eh) = (b.width.max(b.content_width + b.border[3]), b.height.max(b.content_height + b.border[0]));
+                let ext = [x - reach, y - reach, ew + 2.0 * reach, eh + 2.0 * reach];
+                self.list.push(Item::PushLayer(LayerInfo { rect: ext, opacity: 1.0, projection: Some(mat4_homography(&f3)), ..Default::default() }));
+                pops.push(Item::PopLayer);
+                // Nothing inside is culled against the flat approximation.
+                self.clips.push([-1.0e7, -1.0e7, 2.0e7, 2.0e7]);
+                popped_3d_clip = true;
+            }
+            // Hit testing uses the orthographic flattening.
+            let cum = mat_mul(self.cur_xf(), flat);
+            self.xf.push(cum);
+            popped_xf = true;
+        } else if style.has_transform() {
             let m = transform_matrix(&style.full_transform(), style.transform_origin, b.width, b.height);
             let full = mat_mul(mat_mul([1.0, 0.0, 0.0, 1.0, x, y], m), [1.0, 0.0, 0.0, 1.0, -x, -y]);
             self.list.push(Item::PushTransform(full));
@@ -461,6 +512,7 @@ impl<'a> Painter<'a> {
                 filter: style.filter.clone(),
                 backdrop: style.backdrop_filter.clone(),
                 polygon: polygon.unwrap_or_default(),
+                projection: None,
             }));
             pops.push(Item::PopLayer);
         } else {
@@ -490,7 +542,64 @@ impl<'a> Painter<'a> {
             self.add_hit(node.id as NodeId, rect, &style);
         }
         self.paint_content(node, &style, &b, rect, visible);
-        self.paint_children(node, &style, &b, rect, origin);
+        // Children paint inside this box's perspective; a `preserve-3d` box also hands them
+        // its own matrix and closes its flat drawing first, so each child projects itself.
+        let persp = style.perspective.map(|d| {
+            let po = (x + style.perspective_origin.0.resolve(b.width).unwrap_or(b.width / 2.0), y + style.perspective_origin.1.resolve(b.height).unwrap_or(b.height / 2.0));
+            mat4_mul(&mat4_mul(&mat4_translate(po.0, po.1, 0.0), &mat4_perspective(d)), &mat4_translate(-po.0, -po.1, 0.0))
+        });
+        let child_ctx = if preserve {
+            let base = if three_d { f3 } else if style.has_transform() {
+                let own = transform_matrix4(&style.full_transform(), style.transform_origin, b.width, b.height);
+                mat4_mul(&mat4_mul(&mat4_translate(x, y, 0.0), &own), &mat4_translate(-x, -y, 0.0))
+            } else { IDENTITY4 };
+            Some(persp.map_or(base, |p| mat4_mul(&base, &p)))
+        } else {
+            persp
+        };
+        if preserve && child_ctx.is_some_and(|m| m != IDENTITY4) {
+            self.paint_decorations(node, &style, &b, rect, x, y, visible, is_real);
+            for p in pops.drain(..).rev() {
+                self.list.push(p);
+            }
+            if popped_3d_clip {
+                self.clips.pop();
+                popped_3d_clip = false;
+            }
+            if popped_xf {
+                self.xf.pop();
+                popped_xf = false;
+            }
+            self.ctx3d.push(child_ctx);
+            self.paint_children(node, &style, &b, rect, origin);
+            self.ctx3d.pop();
+        } else {
+            self.ctx3d.push(child_ctx);
+            self.paint_children(node, &style, &b, rect, origin);
+            self.ctx3d.pop();
+            self.paint_decorations(node, &style, &b, rect, x, y, visible, is_real);
+        }
+
+        for p in pops.into_iter().rev() {
+            self.list.push(p);
+        }
+        if pushed_clip_path {
+            self.list.push(Item::PopClip);
+            self.clips.pop();
+        }
+        if popped_3d_clip {
+            self.clips.pop();
+        }
+        if popped_xf {
+            self.xf.pop();
+        }
+    }
+
+    /// The `resize` grip and the outline, painted over the box's content.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_decorations(&mut self, node: &LayoutNode, style: &ComputedStyle, b: &BoxLayout, rect: [f32; 4], x: f32, y: f32, visible: bool, is_real: bool) {
+        let style = style.clone();
+        let b = *b;
         // `resize` grip: three short diagonal rows of dots in the bottom-right corner.
         if visible && is_real && style.resize != rendrix_css::Resize::None && self.engine.resizable(node.id as NodeId).is_some() {
             let dark = style.color_scheme.is_dark(self.engine.dark);
@@ -514,17 +623,6 @@ impl<'a> Painter<'a> {
             let s = [style.outline_style; 4];
             let border = Border { widths: [style.outline_width; 4], colors: shaded_border_colors(s, [style.outline_color; 4]), styles: s.map(border_style_code) };
             self.list.push(Item::Rect(RectItem { rect: r, radii, fill: Fill::None, border: Some(border) }));
-        }
-
-        for p in pops.into_iter().rev() {
-            self.list.push(p);
-        }
-        if pushed_clip_path {
-            self.list.push(Item::PopClip);
-            self.clips.pop();
-        }
-        if popped_xf {
-            self.xf.pop();
         }
     }
 

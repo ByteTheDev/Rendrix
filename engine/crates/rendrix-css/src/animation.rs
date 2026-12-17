@@ -83,9 +83,155 @@ pub fn mat_invert(m: Matrix) -> Option<Matrix> {
 }
 
 /// Build the matrix for a style's `transform` around its `transform-origin`, for a box of `w` × `h`.
+/// A 4x4 matrix, column-major (`m[col * 4 + row]`), as CSS `matrix3d()` writes it.
+pub type Mat4 = [f32; 16];
+pub const IDENTITY4: Mat4 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+pub fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut o = [0.0; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            o[c * 4 + r] = (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum();
+        }
+    }
+    o
+}
+
+pub fn mat4_translate(x: f32, y: f32, z: f32) -> Mat4 {
+    let mut m = IDENTITY4;
+    m[12] = x;
+    m[13] = y;
+    m[14] = z;
+    m
+}
+
+/// `perspective(d)`.
+pub fn mat4_perspective(d: f32) -> Mat4 {
+    let mut m = IDENTITY4;
+    if d > 0.0 {
+        m[11] = -1.0 / d.max(1.0);
+    }
+    m
+}
+
+/// A 2D affine matrix as a 4x4.
+pub fn mat4_from_2d(m: Matrix) -> Mat4 {
+    [m[0], m[1], 0.0, 0.0, m[2], m[3], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, m[4], m[5], 0.0, 1.0]
+}
+
+/// The plane `z = 0` through the matrix as a homography, row-major
+/// `[x', y', w] = H · [x, y, 1]`.
+pub fn mat4_homography(m: &Mat4) -> [f32; 9] {
+    [m[0], m[4], m[12], m[1], m[5], m[13], m[3], m[7], m[15]]
+}
+
+/// True when the plane `z = 0` maps affinely: no perspective divide, or only a uniform one
+/// (a `translateZ` under `perspective`), which [`mat4_flatten`] folds in.
+pub fn mat4_is_affine_2d(m: &Mat4) -> bool {
+    m[3].abs() < 1e-6 && m[7].abs() < 1e-6 && m[15] > 1e-6
+}
+
+/// The affine part of a 4x4 (orthographic flattening onto the screen).
+pub fn mat4_flatten(m: &Mat4) -> Matrix {
+    let w = if m[15].abs() > 1e-6 { m[15] } else { 1.0 };
+    [m[0] / w, m[1] / w, m[4] / w, m[5] / w, m[12] / w, m[13] / w]
+}
+
+/// Inverse of a 4x4, `None` when singular.
+pub fn mat4_inverse(m: &Mat4) -> Option<Mat4> {
+    let mut inv = [0.0f32; 16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    Some(inv.map(|v| v / det))
+}
+
+/// `backface-visibility`: the box faces away when its normal points into the screen
+/// (the inverse's z-z entry is negative, as the spec defines it).
+pub fn mat4_backfacing(m: &Mat4) -> bool {
+    mat4_inverse(m).is_some_and(|i| i[10] < 0.0)
+}
+
+fn op_matrix4(op: &TransformOp, w: f32, h: f32) -> Mat4 {
+    match *op {
+        TransformOp::Translate3d(x, y, z) => mat4_translate(x.resolve(w).unwrap_or(0.0), y.resolve(h).unwrap_or(0.0), z),
+        TransformOp::Scale3d(x, y, z) => [x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0],
+        TransformOp::Rotate3d(x, y, z, a) => {
+            let len = (x * x + y * y + z * z).sqrt();
+            if len < 1e-9 {
+                return IDENTITY4;
+            }
+            let (x, y, z) = (x / len, y / len, z / len);
+            let (s, c) = a.sin_cos();
+            let t = 1.0 - c;
+            // Column-major rotation about (x, y, z), clockwise looking down the axis like CSS.
+            [
+                t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0.0,
+                t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0.0,
+                t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ]
+        }
+        TransformOp::Perspective(d) => mat4_perspective(d),
+        TransformOp::Matrix3d(m) => m,
+        _ => mat4_from_2d(transform_matrix_raw(std::slice::from_ref(op), w, h)),
+    }
+}
+
+/// The full 4x4 for a transform list about its origin, in the box's local px.
+pub fn transform_matrix4(ops: &[TransformOp], origin: (Dim, Dim), w: f32, h: f32) -> Mat4 {
+    let mut m = IDENTITY4;
+    for op in ops {
+        m = mat4_mul(&m, &op_matrix4(op, w, h));
+    }
+    let ox = origin.0.resolve(w).unwrap_or(w / 2.0);
+    let oy = origin.1.resolve(h).unwrap_or(h / 2.0);
+    mat4_mul(&mat4_mul(&mat4_translate(ox, oy, 0.0), &m), &mat4_translate(-ox, -oy, 0.0))
+}
+
+fn transform_matrix_raw(ops: &[TransformOp], w: f32, h: f32) -> Matrix {
+    let mut m = IDENTITY;
+    for op in ops {
+        let o = match *op {
+            TransformOp::Translate(x, y) => [1.0, 0.0, 0.0, 1.0, x.resolve(w).unwrap_or(0.0), y.resolve(h).unwrap_or(0.0)],
+            TransformOp::Scale(x, y) => [x, 0.0, 0.0, y, 0.0, 0.0],
+            TransformOp::Rotate(a) => {
+                let (s, c) = a.sin_cos();
+                [c, s, -s, c, 0.0, 0.0]
+            }
+            TransformOp::Skew(x, y) => [1.0, y.tan(), x.tan(), 1.0, 0.0, 0.0],
+            TransformOp::Matrix(mm) => mm,
+            // 3D functions flatten orthographically onto the screen.
+            ref op3 => mat4_flatten(&op_matrix4(op3, w, h)),
+        };
+        m = mat_mul(m, o);
+    }
+    m
+}
+
 pub fn transform_matrix(ops: &[TransformOp], origin: (Dim, Dim), w: f32, h: f32) -> Matrix {
     if ops.is_empty() {
         return IDENTITY;
+    }
+    if ops.iter().any(|o| o.is_3d()) {
+        return mat4_flatten(&transform_matrix4(ops, origin, w, h));
     }
     let mut m = IDENTITY;
     for op in ops {
@@ -98,6 +244,7 @@ pub fn transform_matrix(ops: &[TransformOp], origin: (Dim, Dim), w: f32, h: f32)
             }
             TransformOp::Skew(x, y) => [1.0, y.tan(), x.tan(), 1.0, 0.0, 0.0],
             TransformOp::Matrix(mm) => mm,
+            ref op3 => mat4_flatten(&op_matrix4(op3, w, h)),
         };
         m = mat_mul(m, o);
     }
@@ -141,6 +288,11 @@ fn lerp_transform(a: &[TransformOp], b: &[TransformOp], t: f32) -> Vec<Transform
         TransformOp::Rotate(_) => TransformOp::Rotate(0.0),
         TransformOp::Skew(..) => TransformOp::Skew(0.0, 0.0),
         TransformOp::Matrix(_) => TransformOp::Matrix(IDENTITY),
+        TransformOp::Translate3d(..) => TransformOp::Translate3d(Dim::Px(0.0), Dim::Px(0.0), 0.0),
+        TransformOp::Scale3d(..) => TransformOp::Scale3d(1.0, 1.0, 1.0),
+        TransformOp::Rotate3d(x, y, z, _) => TransformOp::Rotate3d(*x, *y, *z, 0.0),
+        TransformOp::Perspective(_) => TransformOp::Perspective(0.0),
+        TransformOp::Matrix3d(_) => TransformOp::Matrix3d(IDENTITY4),
     };
     let len = a.len().max(b.len());
     let mut out = Vec::new();
@@ -162,6 +314,26 @@ fn lerp_transform(a: &[TransformOp], b: &[TransformOp], t: f32) -> Vec<Transform
                     m[k] = lerp(p[k], q[k], t);
                 }
                 TransformOp::Matrix(m)
+            }
+            (TransformOp::Translate3d(ax, ay, az), TransformOp::Translate3d(bx, by, bz)) => TransformOp::Translate3d(lerp_dim(ax, bx, t), lerp_dim(ay, by, t), lerp(az, bz, t)),
+            (TransformOp::Scale3d(ax, ay, az), TransformOp::Scale3d(bx, by, bz)) => TransformOp::Scale3d(lerp(ax, bx, t), lerp(ay, by, t), lerp(az, bz, t)),
+            // Same axis (or a zero angle on either side): interpolate the angle about it.
+            (TransformOp::Rotate3d(ax, ay, az, p), TransformOp::Rotate3d(bx, by, bz, q)) if (ax, ay, az) == (bx, by, bz) || p == 0.0 || q == 0.0 => {
+                let (x, y, z) = if p == 0.0 { (bx, by, bz) } else { (ax, ay, az) };
+                TransformOp::Rotate3d(x, y, z, lerp(p, q, t))
+            }
+            // Perspective interpolates its inverse distance, so `none` (0) behaves as infinity.
+            (TransformOp::Perspective(p), TransformOp::Perspective(q)) => {
+                let inv = |d: f32| if d > 0.0 { 1.0 / d } else { 0.0 };
+                let i = lerp(inv(p), inv(q), t);
+                TransformOp::Perspective(if i > 0.0 { 1.0 / i } else { 0.0 })
+            }
+            (TransformOp::Matrix3d(p), TransformOp::Matrix3d(q)) => {
+                let mut m = [0.0; 16];
+                for k in 0..16 {
+                    m[k] = lerp(p[k], q[k], t);
+                }
+                TransformOp::Matrix3d(m)
             }
             // Different function kinds at the same position are not interpolable: flip the whole list.
             _ => return if t < 0.5 { a.to_vec() } else { b.to_vec() },

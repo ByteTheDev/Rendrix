@@ -663,7 +663,37 @@ pub enum TransformOp {
     Rotate(f32),
     Skew(f32, f32),
     Matrix([f32; 6]),
+    /// `translate3d()` / `translateZ()`: x, y and a z length in px.
+    Translate3d(Dim, Dim, f32),
+    Scale3d(f32, f32, f32),
+    /// `rotate3d()` / `rotateX()` / `rotateY()`: axis (x, y, z) and radians.
+    Rotate3d(f32, f32, f32, f32),
+    /// `perspective()`: distance in px (`none`/0 is no perspective).
+    Perspective(f32),
+    /// `matrix3d()`, column-major as written in CSS.
+    Matrix3d([f32; 16]),
 }
+
+impl TransformOp {
+    /// True for functions that leave the 2D plane (or project it).
+    pub fn is_3d(&self) -> bool {
+        match self {
+            TransformOp::Translate3d(_, _, z) => *z != 0.0,
+            TransformOp::Scale3d(_, _, z) => *z != 1.0,
+            TransformOp::Rotate3d(x, y, _, a) => *a != 0.0 && (*x != 0.0 || *y != 0.0),
+            TransformOp::Perspective(d) => *d > 0.0,
+            TransformOp::Matrix3d(_) => true,
+            _ => false,
+        }
+    }
+}
+
+keyword_enum!(
+    /// `backface-visibility`.
+    BackfaceVisibility { Visible => "visible", Hidden => "hidden" } default Visible);
+keyword_enum!(
+    /// `transform-style`: `preserve-3d` keeps children in their parent's 3D space.
+    TransformStyle { Flat => "flat", Preserve3d => "preserve-3d" } default Flat);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimingFunction {
@@ -869,6 +899,14 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// `transform-style`.
+    pub transform_style: TransformStyle,
+    /// `backface-visibility`.
+    pub backface_visibility: BackfaceVisibility,
+    /// `perspective-origin`.
+    pub perspective_origin: (Dim, Dim),
+    /// `perspective`: the 3D viewing distance for this box's children.
+    pub perspective: Option<f32>,
     /// `counter-set`.
     pub counter_set: Vec<(String, i32)>,
     /// `counter-increment`.
@@ -1049,6 +1087,10 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            transform_style: TransformStyle::Flat,
+            backface_visibility: BackfaceVisibility::Visible,
+            perspective_origin: (Dim::Percent(50.0), Dim::Percent(50.0)),
+            perspective: None,
             counter_set: Vec::new(),
             counter_increment: Vec::new(),
             counter_reset: Vec::new(),
@@ -1359,5 +1401,7 @@ impl ComputedStyle {
             || !self.backdrop_filter.is_empty()
             || !matches!(self.clip_path, ClipPath::None)
             || self.mask_image.is_some()
+            || self.perspective.is_some()
+            || self.transform_style == TransformStyle::Preserve3d
     }
 }

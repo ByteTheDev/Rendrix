@@ -490,3 +490,57 @@ fn object_position_places_the_picture() {
     assert!(close(px(&img, 120, 20, 70), [255, 0, 0], 8), "contain + left: {:?}", px(&img, 120, 20, 70));
     assert_eq!(px(&img, 120, 60, 70), [255, 255, 255]);
 }
+
+#[test]
+fn transforms_3d_parse_and_flatten() {
+    let html = r#"<div id="a" style="width:100px;height:50px;transform:rotateY(60deg)"></div>
+                  <div id="b" style="width:100px;height:50px;transform:matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 10,20,0,1)"></div>
+                  <div id="c" style="perspective:500px;perspective-origin:left top;transform-style:preserve-3d;backface-visibility:hidden"></div>
+                  <div id="d" style="translate:1px 2px 3px;rotate:y 30deg;scale:1 2 3"></div>"#;
+    let mut e = engine(html, "body { margin: 0 }", 400.0, 300.0);
+    let st = |e: &Engine, id: &str| e.style_of(by_id(e, id)).unwrap();
+    let a = st(&e, "a");
+    assert!(a.transform.iter().any(|o| o.is_3d()), "{:?}", a.transform);
+    let c = st(&e, "c");
+    assert_eq!(c.perspective, Some(500.0));
+    assert_eq!(c.transform_style, rendrix_css::TransformStyle::Preserve3d);
+    assert_eq!(c.backface_visibility, rendrix_css::BackfaceVisibility::Hidden);
+    let d = st(&e, "d");
+    assert!(d.translate.iter().chain(&d.rotate).chain(&d.scale).all(|o| o.is_3d()), "{:?} {:?} {:?}", d.translate, d.rotate, d.scale);
+    // Bounds use the orthographic flattening: rotateY(60deg) halves the width about the centre.
+    let r = rect(&mut e, "a");
+    assert!(near(r[0], 25.0) && near(r[2], 50.0), "{r:?}");
+    let b = rect(&mut e, "b");
+    assert!(b[2] > 0.0);
+}
+
+#[test]
+fn perspective_projects_a_rotated_card() {
+    // A card turned about its vertical axis under perspective: the near edge is taller.
+    let html = r#"<div style="perspective:300px;width:200px;height:200px;margin:50px">
+                    <div id="card" style="width:200px;height:200px;background:#ff0000;transform:rotateY(45deg)"></div>
+                  </div>"#;
+    let e = engine(html, "body { margin: 0; background: #ffffff }", 300.0, 300.0);
+    let Some(img) = render_frame(&e) else { return };
+    let red = |c: [u8; 3]| c[0] > 200 && c[1] < 80 && c[2] < 80;
+    let col = |x: u32| (0..300).filter(|&y| red(px(&img, 300, x, y))).count();
+    // rotateY(45deg) swings the left edge toward the viewer: the card spans about x 58..207,
+    // taller than 200px near its left edge and shorter near its right: a trapezoid.
+    let (l, r) = (col(70), col(200));
+    assert!(l > 215 && (140..190).contains(&r), "left {l} right {r}");
+    assert!(!red(px(&img, 300, 230, 150)) && red(px(&img, 300, 62, 150)));
+}
+
+#[test]
+fn backface_hidden_skips_the_flipped_face() {
+    let html = r#"<div style="perspective:600px;width:100px;height:100px">
+                    <div id="flip" style="transform-style:preserve-3d;width:100px;height:100px;position:relative;transform:rotateY(180deg)">
+                      <div style="position:absolute;inset:0;background:#ff0000;backface-visibility:hidden"></div>
+                      <div style="position:absolute;inset:0;background:#0000ff;backface-visibility:hidden;transform:rotateY(180deg)"></div>
+                    </div>
+                  </div>"#;
+    let e = engine(html, "body { margin: 0; background: #ffffff }", 100.0, 100.0);
+    let Some(img) = render_frame(&e) else { return };
+    let c = px(&img, 100, 50, 50);
+    assert!(close(c, [0, 0, 255], 40), "{c:?}");
+}

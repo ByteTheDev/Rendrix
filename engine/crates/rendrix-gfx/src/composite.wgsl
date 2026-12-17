@@ -32,6 +32,13 @@ struct LayerU {
     // [m0, m1, m2, offset] for r/g/b on unpremultiplied colour, row 3.x multiplies alpha.
     cm: array<vec4<f32>, 4>,
     bcm: array<vec4<f32>, 4>,
+    // Projected layers (3D transforms with perspective): the quad's four corners as
+    // homogeneous device coordinates (x·w, y·w, w), in vertex order 0..3. `qw.x > 0`
+    // switches the vertex shader to them; uv still spans the layer texture.
+    qx: vec4<f32>,
+    qy: vec4<f32>,
+    qw: vec4<f32>,
+    quv: vec4<f32>,            // uv inset of the content inside the padded texture (x0, y0, x1, y1)
 };
 
 // `viewport.w` selects the compositing mode in fs_main:
@@ -60,8 +67,18 @@ struct VOut {
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {
     let corner = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
-    let p = u.rect.xy + corner * u.rect.zw;
     var o: VOut;
+    if (u.qw.x > 0.0) {
+        // Perspective-correct: hand the rasterizer the homogeneous w, so uv interpolates
+        // in the plane of the box rather than across the screen.
+        let x = u.qx[vi];
+        let y = u.qy[vi];
+        let w = u.qw[vi];
+        o.pos = vec4<f32>(x / u.viewport.x * 2.0 - w, w - y / u.viewport.y * 2.0, 0.0, w);
+        o.uv = mix(u.quv.xy, u.quv.zw, corner);
+        return o;
+    }
+    let p = u.rect.xy + corner * u.rect.zw;
     o.pos = vec4<f32>(p.x / u.viewport.x * 2.0 - 1.0, 1.0 - p.y / u.viewport.y * 2.0, 0.0, 1.0);
     o.uv = corner;
     return o;

@@ -164,6 +164,10 @@ pub struct LayerInfo {
     /// Force an offscreen group even with no other effect (`isolation: isolate`), so blending
     /// inside it stays inside it.
     pub isolate: bool,
+    /// A 3D transform with perspective: the content is drawn flat (in the coordinates of
+    /// `rect`) and composited as a quad through this homography, row-major
+    /// `[x', y', w] = H · [x, y, 1]`, into the parent's coordinates.
+    pub projection: Option<[f32; 9]>,
 }
 
 impl LayerInfo {
@@ -179,6 +183,7 @@ impl LayerInfo {
             || !self.polygon.is_empty()
             || self.blend != BlendMode::Normal
             || self.isolate
+            || self.projection.is_some()
     }
 }
 

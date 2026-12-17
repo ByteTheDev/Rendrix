@@ -240,6 +240,11 @@ struct LayerU {
     cm: [[f32; 4]; 4],
     /// Backdrop colour matrix (`backdrop-filter`), same layout.
     bcm: [[f32; 4]; 4],
+    /// Projected quad corners (x·w, y·w, w) for perspective layers; `qw[0] <= 0` = unused.
+    qx: [f32; 4],
+    qy: [f32; 4],
+    qw: [f32; 4],
+    quv: [f32; 4],
 }
 
 /// Per-draw-chunk GPU state. Every pass of a top-level frame is recorded into a single
@@ -2058,6 +2063,10 @@ impl Renderer {
             bcm: IDENTITY_CM,
             mask: [0.0; 4],
             mask_uv: [0.0; 4],
+            qx: [0.0; 4],
+            qy: [0.0; 4],
+            qw: [0.0; 4],
+            quv: [0.0, 0.0, 1.0, 1.0],
         };
         self.queue.write_buffer(&self.comp.u_buf, 0, bytemuck::bytes_of(&u));
         let tb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2125,6 +2134,10 @@ impl Renderer {
             bcm: IDENTITY_CM,
             mask: [0.0; 4],
             mask_uv: [0.0; 4],
+            qx: [0.0; 4],
+            qy: [0.0; 4],
+            qw: [0.0; 4],
+            quv: [0.0, 0.0, 1.0, 1.0],
         };
         let slot = self.take_comp_slot();
         self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
@@ -2159,6 +2172,136 @@ impl Renderer {
         }
     }
 
+    /// A layer under a 3D transform with perspective: its children render flat, in the
+    /// coordinates of `info.rect`, into a padded target; the target then composites as a
+    /// quad whose corners go through the homography and the ancestors' 2D transforms, with
+    /// the homogeneous `w` handed to the rasterizer for perspective-correct sampling.
+    #[allow(clippy::too_many_arguments)]
+    fn render_projected_layer(
+        &mut self,
+        info: &LayerInfo,
+        h: [f32; 9],
+        open: &[Item],
+        children: &[Item],
+        list: &DisplayList,
+        text: &mut TextSystem,
+        target: &wgpu::TextureView,
+        enc: &mut wgpu::CommandEncoder,
+        size_px: (u32, u32),
+        scale: f32,
+    ) {
+        let mut xf = [scale, 0.0, 0.0, scale, 0.0, 0.0];
+        for item in open {
+            if let Item::PushTransform(m) = item {
+                xf = mat_mul(xf, *m);
+            }
+        }
+        let r = info.rect;
+        if r[2] <= 0.0 || r[3] <= 0.0 {
+            return;
+        }
+        // Plane point -> homogeneous device point; ancestors' 2D transforms act on (px, py, pw).
+        let corner = |x: f32, y: f32| {
+            let (px, py, pw) = (h[0] * x + h[1] * y + h[2], h[3] * x + h[4] * y + h[5], h[6] * x + h[7] * y + h[8]);
+            (xf[0] * px + xf[2] * py + xf[4] * pw, xf[1] * px + xf[3] * py + xf[5] * pw, pw)
+        };
+        let cs = [corner(r[0], r[1]), corner(r[0] + r[2], r[1]), corner(r[0], r[1] + r[3]), corner(r[0] + r[2], r[1] + r[3])];
+        // A corner at or behind the eye cannot be drawn as one quad.
+        if cs.iter().any(|c| c.2 <= 1e-4) {
+            return;
+        }
+        let dev: Vec<(f32, f32)> = cs.iter().map(|c| (c.0 / c.2, c.1 / c.2)).collect();
+        let span = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        // Texture resolution follows how large the plane gets on screen (capped).
+        let k = (span(dev[0], dev[1]).max(span(dev[2], dev[3])) / r[2]).max(span(dev[0], dev[2]).max(span(dev[1], dev[3])) / r[3]).clamp(scale, scale * 3.0);
+        let pad = 2u32;
+        let lw = ((r[2] * k).ceil() as u32 + 2 * pad).min(4096);
+        let lh = ((r[3] * k).ceil() as u32 + 2 * pad).min(4096);
+        let k = ((lw - 2 * pad) as f32 / r[2]).min((lh - 2 * pad) as f32 / r[3]);
+        self.last_layers += 1;
+        let ex = pad as f32 / k;
+        let mut child_items = vec![Item::PushTransform([1.0, 0.0, 0.0, 1.0, -r[0] + ex, -r[1] + ex])];
+        child_items.extend_from_slice(children);
+        child_items.push(Item::PopTransform);
+        let child_list = DisplayList {
+            width: list.width,
+            height: list.height,
+            background: Color::from_u8(0, 0, 0, 0.0),
+            items: child_items,
+            has_3d: children.iter().any(|i| matches!(i, Item::Scene3D(_))),
+            has_layers: children.iter().any(|i| matches!(i, Item::PushLayer(_))),
+        };
+        let layer_tex = self.target(lw, lh);
+        self.clear_target(enc, &layer_tex.view, Color::from_u8(0, 0, 0, 0.0));
+        let prev = self.rendering_layer;
+        self.rendering_layer = true;
+        self.render_inner(&child_list, text, &layer_tex.view, (lw, lh), k, enc);
+        self.rendering_layer = prev;
+        // The quad covers the whole padded texture (the plane grown by the pad), so the
+        // transparent ring fades the edges under bilinear sampling.
+        let (tw, th) = (lw as f32 / k, lh as f32 / k);
+        let cs = [corner(r[0] - ex, r[1] - ex), corner(r[0] - ex + tw, r[1] - ex), corner(r[0] - ex, r[1] - ex + th), corner(r[0] - ex + tw, r[1] - ex + th)];
+        if cs.iter().any(|c| c.2 <= 1e-4) {
+            self.release_target(layer_tex);
+            return;
+        }
+        let (bx0, by0, bx1, by1) = cs.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, c| (a.0.min(c.0 / c.2), a.1.min(c.1 / c.2), a.2.max(c.0 / c.2), a.3.max(c.1 / c.2)));
+        let u = LayerU {
+            viewport: [size_px.0 as f32, size_px.1 as f32, 0.0, 0.0],
+            layer_texel: [1.0 / lw as f32, 1.0 / lh as f32, 0.0, 0.0],
+            backdrop_texel: [1.0 / size_px.0 as f32, 1.0 / size_px.1 as f32, 0.0, 0.0],
+            // The quad's device bounds: inside them the rounded-corner coverage is 1.
+            rect: [bx0 - 1.0, by0 - 1.0, bx1 - bx0 + 2.0, by1 - by0 + 2.0],
+            params: [info.opacity, 0.0, 0.0, 0.0],
+            filter: [0.0, 1.0, 0.0, 0.0],
+            fx2: [0.0, 1.0, 0.0, 0.0],
+            mask: [0.0; 4],
+            mask_uv: [0.0, 0.0, 1.0, 1.0],
+            cm: rendrix_css::filter_color_matrix(&[]),
+            bcm: rendrix_css::filter_color_matrix(&[]),
+            qx: [cs[0].0, cs[1].0, cs[2].0, cs[3].0],
+            qy: [cs[0].1, cs[1].1, cs[2].1, cs[3].1],
+            qw: [cs[0].2, cs[1].2, cs[2].2, cs[3].2],
+            quv: [0.0, 0.0, 1.0, 1.0],
+        };
+        let slot = self.take_comp_slot();
+        self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
+        let ub = self.comp.slots[slot].bind.clone();
+        let tbind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rendrix projected layer bind"),
+            layout: &self.comp.t_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&layer_tex.view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.comp.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+            ],
+        });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rendrix projected layer pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            // Ancestor clips (overflow) still cut the projected quad: their device AABB scissors it.
+            if let Some([sx, sy, sw, sh]) = open_clip_px(open, scale, size_px) {
+                pass.set_scissor_rect(sx, sy, sw, sh);
+            }
+            pass.set_pipeline(&self.comp.pipeline);
+            pass.set_bind_group(0, &ub, &[]);
+            pass.set_bind_group(1, &tbind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        self.release_target(layer_tex);
+    }
+
     /// Render one isolated layer: children into a transparent target, then composite it
     /// (optionally over the already-captured `backdrop`) into the offscreen frame.
     fn render_layer(
@@ -2174,6 +2317,10 @@ impl Renderer {
         size_px: (u32, u32),
         scale: f32,
     ) {
+        if let Some(h) = info.projection {
+            self.render_projected_layer(info, h, open, children, list, text, target, enc, size_px, scale);
+            return;
+        }
         // Ancestor transforms replayed around the layer give its device-space rect.
         let mut xf = [scale, 0.0, 0.0, scale, 0.0, 0.0];
         for item in open {
@@ -2324,6 +2471,10 @@ impl Renderer {
             mask_uv,
             cm: rendrix_css::filter_color_matrix(&info.filter),
             bcm: rendrix_css::filter_color_matrix(&info.backdrop),
+            qx: [0.0; 4],
+            qy: [0.0; 4],
+            qw: [0.0; 4],
+            quv: [0.0, 0.0, 1.0, 1.0],
         };
         let slot = self.take_comp_slot();
         self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
@@ -3127,6 +3278,34 @@ fn is_open(item: &Item) -> bool {
 
 fn is_close(item: &Item) -> bool {
     matches!(item, Item::PopTransform | Item::PopClip | Item::PopOpacity | Item::PopFilter | Item::PopBackdrop)
+}
+
+/// The device-px AABB of the clips open around a layer (`None` when nothing clips), for
+/// scissoring a projected layer's quad.
+fn open_clip_px(open: &[Item], scale: f32, size_px: (u32, u32)) -> Option<[u32; 4]> {
+    let mut xf_stack = vec![[scale, 0.0, 0.0, scale, 0.0, 0.0]];
+    let mut clip: Option<[f32; 4]> = None;
+    for item in open {
+        let xf = *xf_stack.last().unwrap();
+        match item {
+            Item::PushTransform(m) => xf_stack.push(mat_mul(xf, *m)),
+            Item::PushClip { rect, .. } | Item::PushEllipseClip { rect } => {
+                let pts = [mat_apply(xf, rect[0], rect[1]), mat_apply(xf, rect[0] + rect[2], rect[1]), mat_apply(xf, rect[0], rect[1] + rect[3]), mat_apply(xf, rect[0] + rect[2], rect[1] + rect[3])];
+                let (x0, y0, x1, y1) = pts.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, p| (a.0.min(p.0), a.1.min(p.1), a.2.max(p.0), a.3.max(p.1)));
+                clip = Some(match clip {
+                    None => [x0, y0, x1, y1],
+                    Some(c) => [c[0].max(x0), c[1].max(y0), c[2].min(x1), c[3].min(y1)],
+                });
+            }
+            _ => {}
+        }
+    }
+    let c = clip?;
+    let x0 = c[0].floor().clamp(0.0, size_px.0 as f32) as u32;
+    let y0 = c[1].floor().clamp(0.0, size_px.1 as f32) as u32;
+    let x1 = c[2].ceil().clamp(0.0, size_px.0 as f32) as u32;
+    let y1 = c[3].ceil().clamp(0.0, size_px.1 as f32) as u32;
+    Some([x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)])
 }
 
 fn closing(item: &Item) -> Option<Item> {

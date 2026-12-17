@@ -401,6 +401,10 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "transform-style" => cp!(transform_style),
+        "backface-visibility" => cp!(backface_visibility),
+        "perspective-origin" => cp!(perspective_origin),
+        "perspective" => cp!(perspective),
         "counter-set" => cp!(counter_set),
         "counter-increment" => cp!(counter_increment),
         "counter-reset" => cp!(counter_reset),
@@ -1107,7 +1111,8 @@ fn apply_inner(
             st.translate = match p.len() {
                 1 if p[0].eq_ignore_ascii_case("none") => Vec::new(),
                 1 => parse_transform(&format!("translate({})", p[0]), cx)?,
-                2 | 3 => parse_transform(&format!("translate({}, {})", p[0], p[1]), cx)?,
+                2 => parse_transform(&format!("translate({}, {})", p[0], p[1]), cx)?,
+                3 => parse_transform(&format!("translate3d({}, {}, {})", p[0], p[1], p[2]), cx)?,
                 _ => return None,
             };
         }
@@ -1118,6 +1123,8 @@ fn apply_inner(
                 [a] => parse_transform(&format!("rotate({a})"), cx)?,
                 [z, a] if z.eq_ignore_ascii_case("z") => parse_transform(&format!("rotate({a})"), cx)?,
                 [a, z] if z.eq_ignore_ascii_case("z") => parse_transform(&format!("rotate({a})"), cx)?,
+                [k, a] | [a, k] if k.eq_ignore_ascii_case("x") || k.eq_ignore_ascii_case("y") => parse_transform(&format!("rotate{k}({a})"), cx)?,
+                [x, y, z, a] => parse_transform(&format!("rotate3d({x}, {y}, {z}, {a})"), cx)?,
                 _ => return None,
             };
         }
@@ -1126,7 +1133,8 @@ fn apply_inner(
             st.scale = match p.len() {
                 1 if p[0].eq_ignore_ascii_case("none") => Vec::new(),
                 1 => parse_transform(&format!("scale({})", p[0]), cx)?,
-                2 | 3 => parse_transform(&format!("scale({}, {})", p[0], p[1]), cx)?,
+                2 => parse_transform(&format!("scale({}, {})", p[0], p[1]), cx)?,
+                3 => parse_transform(&format!("scale3d({}, {}, {})", p[0], p[1], p[2]), cx)?,
                 _ => return None,
             };
         }
@@ -1444,6 +1452,10 @@ fn apply_inner(
         }
         "list-style-position" => st.list_style_position = ListStylePosition::parse(v)?,
         "scroll-behavior" => st.scroll_behavior = ScrollBehavior::parse(v)?,
+        "perspective" => st.perspective = if v.trim().eq_ignore_ascii_case("none") { None } else { Some(parse_px(v, cx).filter(|d| *d >= 0.0)?) },
+        "perspective-origin" => st.perspective_origin = parse_bg_position(&split_ws(v), cx)?,
+        "backface-visibility" | "-webkit-backface-visibility" => st.backface_visibility = BackfaceVisibility::parse(v)?,
+        "transform-style" => st.transform_style = TransformStyle::parse(v)?,
         "object-position" => st.object_position = parse_bg_position(&split_ws(v), cx)?,
         "text-indent" => {
             let len = split_ws(v).into_iter().find(|t| !t.eq_ignore_ascii_case("hanging") && !t.eq_ignore_ascii_case("each-line"))?;
@@ -2632,6 +2644,32 @@ fn parse_transform(v: &str, cx: &LengthContext) -> Option<Vec<TransformOp>> {
             "scalex" => TransformOp::Scale(num(0)?, 1.0),
             "scaley" => TransformOp::Scale(1.0, num(0)?),
             "rotate" | "rotatez" => TransformOp::Rotate(parse_angle(args.first()?)?),
+            "rotatex" => TransformOp::Rotate3d(1.0, 0.0, 0.0, parse_angle(args.first()?)?),
+            "rotatey" => TransformOp::Rotate3d(0.0, 1.0, 0.0, parse_angle(args.first()?)?),
+            "rotate3d" => {
+                if args.len() != 4 {
+                    return None;
+                }
+                TransformOp::Rotate3d(num(0)?, num(1)?, num(2)?, parse_angle(&args[3])?)
+            }
+            "translatez" => TransformOp::Translate3d(Dim::Px(0.0), Dim::Px(0.0), parse_px(args.first()?, cx)?),
+            "translate3d" => TransformOp::Translate3d(len(0)?, len(1)?, parse_px(args.get(2)?, cx)?),
+            "scalez" => TransformOp::Scale3d(1.0, 1.0, num(0)?),
+            "scale3d" => TransformOp::Scale3d(num(0)?, num(1)?, num(2)?),
+            "perspective" => {
+                let a = args.first()?.trim();
+                TransformOp::Perspective(if a.eq_ignore_ascii_case("none") { 0.0 } else { parse_px(a, cx).filter(|d| *d >= 0.0)? })
+            }
+            "matrix3d" => {
+                if args.len() != 16 {
+                    return None;
+                }
+                let mut m = [0.0; 16];
+                for (i, a) in args.iter().enumerate() {
+                    m[i] = parse_number(a)?;
+                }
+                TransformOp::Matrix3d(m)
+            }
             "skew" => TransformOp::Skew(parse_angle(args.first()?)?, args.get(1).and_then(|a| parse_angle(a)).unwrap_or(0.0)),
             "skewx" => TransformOp::Skew(parse_angle(args.first()?)?, 0.0),
             "skewy" => TransformOp::Skew(0.0, parse_angle(args.first()?)?),

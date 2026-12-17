@@ -126,7 +126,7 @@ fn split_args(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut depth = 0i32;
-    let mut flush = |cur: &mut String, out: &mut Vec<String>| {
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
         if !cur.is_empty() {
             let t = std::mem::take(cur);
             out.push(crate::values::math_component(&t).unwrap_or(t));
