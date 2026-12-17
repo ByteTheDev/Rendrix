@@ -260,6 +260,174 @@ warning. A relative `fetch("data.json")` reads the bundled asset and needs no pe
 
 Do not keep secrets in the project folder: they are packed into the app and nothing is encrypted.
 </script>
+<script type="text/markdown" data-id="design" data-title="Designing apps" data-group="Start">
+# Designing apps
+
+Rendrix renders real CSS, so an app can look like anything. This page covers the design kit
+(`rendrix/ui`), the designed templates, a workflow for agents that checks every change visually,
+and the CSS the engine handles differently from a browser.
+
+## Start from a designed template
+
+```sh
+rendrix init my-app --template dashboard      # graphite theme
+rendrix init my-app --template notes --theme atelier
+```
+
+| Template | What it is | Theme |
+|---|---|---|
+| `dashboard` | Analytics: sidebar, KPI cards with sparklines, bar chart, live table, range switch | graphite |
+| `notes` | Writing app: notebooks and tags, searchable note list, focused editor | paper |
+| `music` | Player: generative album art, track list, shelf, transport bar | nocturne |
+| `chat` | Messaging: inbox, bubbles, attachments, composer, details pane | studio |
+| `kanban` | Board: tinted columns, labels, filters, move and add cards | brutal |
+| `console` | Developer console: services, live log stream, command line | terminal |
+| `settings` | Preferences: section nav, profile form, switches, plan, danger zone | atelier |
+
+The plain templates (`app`, `form`, `list-detail`, `3d`) have no kit; add one with `--theme`.
+Each designed template is a complete, working app. Start from the closest one and change the
+content and structure. That is faster than starting from an empty page and gives a better result.
+
+## The design kit
+
+`rendrix ui add [dir] --theme <name>` copies the kit into `ui/` and links it from `index.html`:
+
+```html
+<link rel="stylesheet" href="ui/rendrix-ui.css">     <!-- tokens + base + components -->
+<link rel="stylesheet" href="ui/themes/graphite.css"> <!-- one theme -->
+<link rel="stylesheet" href="styles.css">             <!-- your app -->
+```
+
+`rendrix ui theme <name>` switches themes, and `rendrix ui themes` lists them. Fonts are bundled
+(OFL, see `ui/fonts/OFL.txt`), so a theme looks the same on every machine.
+
+| Theme | Character | Good for |
+|---|---|---|
+| `graphite` | Near-black instrument, hairlines, one electric accent, tight type | Pro tools, dashboards, editors |
+| `paper` | Warm paper, serif display, vermilion accent, rules instead of shadows | Writing, reading, journals, portfolios |
+| `atelier` | Sage canvas, soft cards, large soft shadows, rounded | Settings, wellness, calm consumer apps |
+| `studio` | Cream canvas, extra-bold grotesque, hot coral, playful | Social, creative, friendly consumer apps |
+| `nocturne` | Violet-black with colour glows, wide display face | Media, music, games |
+| `brutal` | Off-white, 2px ink outlines, hard offset shadows that collapse on press | Boards, tools with attitude, landing screens |
+| `terminal` | Phosphor green on black, all monospace, amber warnings | Developer tools, consoles, monitors |
+
+Pick by what the app is about, not by default. A meditation app in `terminal` or a log viewer in
+`studio` reads as a mistake.
+
+## Components
+
+Plain class names, no JavaScript. The same markup looks completely different per theme.
+
+| Area | Classes |
+|---|---|
+| Layout | `stack` `stack-sm` `stack-lg` `row` `row-sm` `row-between` `wrap` `grow` `center` `grid-2` `grid-3` `grid-4` `grid-auto` `container` `scroll` |
+| Shell | `app-shell` (sidebar + main grid) `sidebar` `sidebar-section` `brand` `brand-mark` `nav-item` (`.active`, `.count`) `app-main` `topbar` `app-content` `page-header` `toolbar` |
+| Type | `display` `title` `subtitle` `eyebrow` `muted` `faint` `small` `tiny` `strong` `num` `accent` `truncate` `clamp-2` |
+| Buttons | `btn` + `btn-primary` `btn-soft` `btn-ghost` `btn-danger`, sizes `btn-sm` `btn-lg` `btn-icon` `btn-block`, `btn-group` |
+| Forms | `field` `field-label` `field-hint` `field-error` `input` `input-sm` `textarea` `input-group` `switch` `check` `radio` `seg` `tabs` / `tab` |
+| Surfaces | `card` `card-header` `card-title` `card-footer` `card-flush` `card-interactive` `panel` `inset` `well` `glass` `elevated` |
+| Data | `badge` (+ `-accent` `-success` `-warning` `-danger` `-solid`) `dot` `tag` `kbd` `avatar` (`-sm` `-lg`) `avatar-stack` `stat` `stat-label` `stat-value` `stat-delta` (`.up` `.down`) `progress` `bars` `list` `list-item` `table` `kv` |
+| Overlays | `scrim` `dialog` `dialog-title` `dialog-actions` `menu` `menu-item` `menu-sep` `toast` `toast-stack` `tooltip` `callout` (`-warning` `-danger`) `empty` `empty-mark` `skeleton` `spinner` |
+
+Markup for the components that need a particular structure:
+
+```html
+<div class="app-shell">
+  <nav class="sidebar"><div class="brand"><span class="brand-mark"></span>Beacon</div>
+    <a class="nav-item active">Overview <span class="count">12</span></a></nav>
+  <main class="app-main"><header class="topbar">…</header><div class="app-content">…</div></main>
+</div>
+
+<div class="stat"><span class="stat-label">Revenue</span><span class="stat-value">$48.2k</span>
+  <span class="stat-delta up">+12.4%</span></div>
+<div class="seg"><button class="active">7d</button><button>30d</button></div>
+<button class="switch" aria-checked="true"><span></span></button>
+<span class="check on"></span>
+<div class="progress"><span style="width: 64%"></span></div>
+<div class="bars"><span style="height: 40%"></span><span style="height: 75%"></span></div>
+```
+
+## Tokens and theme hooks
+
+Change the look with tokens in your own `styles.css`, not by overriding component rules:
+
+```css
+:root {
+  --accent: oklch(68% 0.19 35);           /* brand colour; --accent-soft/-line follow via color-mix */
+  --radius-lg: 18px;
+  --font-display: "Space Grotesk", sans-serif;
+}
+```
+
+* Scale: `--space-0`…`--space-10`, `--text-2xs`…`--text-5xl`, `--radius-xs`…`--radius-xl`, `--radius-pill`,
+  `--shadow-sm` `--shadow` `--shadow-lg`, `--control-height`, `--sidebar-width`, `--content-max`.
+* Colour: `--bg` `--surface` `--surface-2` `--surface-3` `--border` `--border-strong` `--text` `--text-2`
+  `--text-3` `--accent` `--accent-2` `--accent-text` `--accent-soft` `--accent-line` `--focus` `--success`
+  `--warning` `--danger` `--info` `--chart-1`…`--chart-5`, plus `--bg-texture` for a pattern on the canvas.
+* Type: `--font-sans` `--font-display` `--font-mono` `--label-font` `--weight-display` `--tracking-display`
+  `--tracking-label` `--label-transform`.
+* Per-component hooks, unset by default: `--card-bg` `--card-border` `--card-radius` `--card-shadow`
+  `--card-title-size` `--btn-radius` `--btn-shadow` `--btn-transform` `--btn-font` `--input-bg` `--input-radius`
+  `--nav-active-bg` `--nav-active-text` `--sidebar-bg` `--topbar-bg` `--stat-font` `--stat-weight`
+  `--stat-tracking` `--badge-radius` `--avatar-radius` `--lift-transform` `--press-transform` `--bar-fill`
+  `--progress-fill` `--switch-radius` `--toast-bg` `--dialog-radius`.
+
+A theme is one file of these variables plus `@font-face` rules. Copy one from `ui/themes/` to make your own.
+
+## Making it not look generic
+
+What makes an interface look machine-made: one blue accent, a centred card on a grey page,
+everything the same size, Inter everywhere, emoji as icons, gradient text, and lorem-ipsum-level copy.
+What avoids it:
+
+1. **Commit to a direction.** Choose a theme for what the app is, then push it further: the display
+   face at a large size, the theme's texture, its corner and shadow style used consistently.
+2. **Real content.** Real names, plausible numbers (`$48,210`, not `$1,234`), dates, states such as
+   errors, empty, and long text that truncates. Design with the data the app will show.
+3. **Hierarchy through scale.** One element per screen is large (a `display` heading, a `stat-value`, a
+   cover). Labels are small (`eyebrow`, `stat-label`). Avoid five medium-size things competing.
+4. **Density that fits the job.** Tools are dense (32px rows, 13px text); consumer apps breathe.
+   Do not put a dashboard's padding on a music player.
+5. **Colour with a job.** The accent marks the one primary action and the current selection. State
+   colours mean state. Use `color-mix(in oklab, var(--accent) 14%, transparent)` for tints instead of new hues.
+6. **Make visuals from CSS.** Gradients (linear, radial, conic, repeating) for covers and charts,
+   `bars` and `progress` for data, shapes for icons. The `music` template's album art is pure CSS.
+7. **Finish the states.** Hover, `:focus-visible`, active and disabled are styled by the kit.
+   Use them on custom elements too, and include an `empty` state.
+
+## The visual check loop
+
+Always look at what you built. A headless render takes about a second:
+
+```sh
+rendrix check                                  # types + CSS the engine would ignore
+rendrix render . -o shot.png --size 1280x800   # look at shot.png
+rendrix render . -o phone.png --size 390x844   # narrow windows too
+```
+
+For screens behind interaction, script it: `rendrix render . -o after.png --script steps.json` with
+`click`/`type`/`wait` steps (see [Headless](headless.md)). Fix what looks wrong, render again, and repeat.
+Do not report a design as finished from the code alone.
+
+## CSS the engine handles differently
+
+`rendrix check` lists ignored declarations with a fix for each. The full list is in
+[Compatibility](compatibility.md). The ones that affect design most:
+
+* **Supported, use freely:** flex, grid (`repeat`, `minmax`, `auto-fill`, areas), `position: sticky`,
+  `oklch()`/`lab()`/`color-mix()`, every gradient type with multiple background layers, `box-shadow`
+  (inset, several), `backdrop-filter`, `filter`, `clip-path`, `mask-image`, transforms, transitions, `@keyframes`,
+  `@font-face`, `@container`, `@media`, custom properties, `calc()`, `min()`/`max()`/`clamp()` with one kind
+  of unit, and logical `margin-inline`/`padding-block`/`inset-inline-start`.
+* **Not available:** `text-wrap: balance`, `drop-shadow()` (use `box-shadow`), `border-collapse` (draw row
+  rules with `border-bottom`), `resize`, `@property`, `light-dark()`, `attr()` outside `content`.
+* **`min()`/`max()`/`clamp()` mixing `%` with `px`** is dropped. Use one kind of unit, or `calc()`.
+* **Scroll columns:** a flex column that scrolls needs `min-height: 0` on itself, and its direct children
+  `flex-shrink: 0`. Otherwise children shrink to fit instead of overflowing.
+* **Negative margins with `flex-shrink: 0`** can mis-size the row (overlapping avatars): keep `flex-shrink: 1`
+  on the overlapped items and `flex-shrink: 0` on their container, as `.avatar-stack` does.
+* **Textareas and inputs** are `content-box` like in browsers; the kit sets `box-sizing: border-box` on everything.
+</script>
 <script type="text/markdown" data-id="pipeline" data-title="Build pipeline" data-group="How it works">
 # Build pipeline
 
@@ -514,10 +682,13 @@ Several of these APIs are partial or unverified on some platforms; see [Compatib
 
 | Command | Does |
 |---|---|
-| `rendrix init <dir> [--name N] [--template T]` | New project. Templates: `app`, `form`, `list-detail`, `3d`. The folder must be empty or new. |
+| `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
 | `rendrix dev [dir] [--no-hot]` | Build, open a window, rebuild on change. Runs until Ctrl+C. |
 | `rendrix build [dir] [--out file] [--no-typecheck] [--check-js]` | Write `dist/<name>.rdxapp`. |
-| `rendrix check [dir] [--check-js]` | Type-check only. |
+| `rendrix check [dir] [--check-js] [--strict]` | Type-check, then list CSS declarations the engine ignores (`file:line` and a fix). `--strict` makes those an error. |
+| `rendrix ui themes [--json]` | List the design kit's themes. |
+| `rendrix ui add [dir] --theme X` | Copy the design kit (tokens, components, theme, its fonts) into `ui/` and link it from `index.html`. |
+| `rendrix ui theme <name> [dir]` | Switch the project's theme. |
 | `rendrix run [dir] [--headless] [--screenshot png] [--script json] [--size WxH] [--scale S]` | Build and run once. |
 | `rendrix render <page.html\|dir> -o out.png\|out.pdf\|frames/` | Headless render of a page. Also `--size`, `--scale`, `--frames`, `--frame-ms`, `--script`. Default size 1280x720. No type-check. |
 | `rendrix package [dir]` | Standalone app. Options: `--out`, `--runtime`, `--target`, `--icon`, `--installer none\|nsis\|zip\|tarball`, `--sign`, `--manifest`, `--manifest-key`, `--publish-url`, `--app-version`. |
@@ -703,13 +874,14 @@ triple, but no Linux build of any architecture has been manually run with GPU-vi
 | Multi-column (`column-count`, `column-width`, `columns`, `column-span: all`) | 🟡 | The container becomes N equal `1fr` tracks (from `column-count`, or derived from `column-width` against the viewport width); children flow row-wise. No balancing, no `column-fill`, non-`all` spanners ignored, `column-rule` ❌ |
 | `writing-mode` | 🟡 | `horizontal-tb`, `vertical-rl`, `vertical-lr` (and `sideways-*`, mapped to their `vertical-*` equivalent) parse, compute, inherit and are reported by `getComputedStyle`; `inline-size`/`block-size` follow the mode's physical axis, `cqi`/`cqb` use the queried dimensions along the styled element's inline/block axes, and `cqmin`/`cqmax` use the smaller/larger queried dimensions, and `<input type="range">` draws and drags vertically. Text lays out in vertical columns: the inline axis is the physical height, so a paragraph takes its column length from the box's height and its width is its columns, and `rendrix-gfx`'s measurer transposes the runs to match. Gaps: glyphs inside a column are still drawn on the horizontal baseline (no rotated vertical runs), `text-orientation`, `sideways-*`' glyph rotation and column balancing are not modelled |
 | Text: font family/size/weight/style, line-height, letter-spacing, alignment, decoration, transform, `white-space`, wrapping | ✅ | Shaping is cosmic-text (bidi/complex scripts are not covered by tests). `text-overflow: ellipsis` ✅ (nowrap, longest-`…`-fitting prefix via binary search, multi-run preserving); `word-break` (`normal`/`break-all`/`keep-all`) and `-webkit-line-clamp` ✅ (line-limited content rewrite with a trailing `…`); `text-shadow` renders as shadow-tinted text copies beneath the text (offset exact; blur softens through reduced alpha — a box-blur approximation) |
-| Colours (hex, `rgb`, `hsl`, named, alpha), gradients (linear/radial, ≤ 4 stops), `box-shadow` (outer + inset), `opacity`, `background-image: url()`, `object-fit` | 🟡 | Shadow blur is an analytic approximation. `opacity` on a subtree creates an isolated offscreen group, so overlapping translucent siblings blend with each other before compositing (nested opacity multiplies correctly). Small images (≤512 px per edge) pack into a shared atlas and batch into one draw; large images and canvases keep dedicated textures |
+| Colours (hex, `rgb`, `hsl`, `hwb`, `lab`/`lch`, `oklab`/`oklch`, `color()`, `color-mix()`, all 148 named, alpha, `none` components), gradients, `box-shadow` (outer + inset), `opacity`, `background-image: url()`, `object-fit` | 🟡 | CSS Color 4 colours are gamut-mapped to sRGB; `color-mix()` works in every common space with hue interpolation methods. Gradients: linear, radial (shape, size, `at` position), conic and their `repeating-*` forms, with any number of stops, px or % stop positions and double-position stops. Any number of background layers, each with its own `background-size`/`-position`/`-repeat` (also in the shorthand), painted first-on-top; a root or body background propagates to the whole canvas including its images. Shadow blur is an analytic approximation. `opacity` on a subtree creates an isolated offscreen group, so overlapping translucent siblings blend with each other before compositing (nested opacity multiplies correctly). Small images (≤512 px per edge) pack into a shared atlas and batch into one draw; large images and canvases keep dedicated textures |
 | 2D `transform`, `transform-origin` | ✅ | No 3D, no `perspective` |
 | Transitions and `@keyframes` animations | ✅ | Animatable: opacity, colours, lengths, margin/padding, inset, transform, box-shadow, gap, flex-grow, font-size. Others switch discretely |
-| `calc()` | ✅ | Mixed units (`%` + px offsets, viewport units baked), `+ - * /`, parens and nesting; pure expressions fold to `Px`/`Percent` |
-| `@font-face` | ✅ | Bundled TTF, OTF, TTC and WOFF/WOFF2, every container unpacked to SFNT in-engine (WOFF2 = one Brotli table stream plus the `glyf`/`loca` transform; WOFF1 = per-table zlib). A font that is already SFNT pays only a 4-byte signature check and no copy. Gaps: WOFF2 font collections (`ttcf`), the WOFF2 `hmtx` transform (rare, not emitted by current encoders) and `unicode-range`/`format()`/`local()` hints are ignored |
+| `calc()`, `min()`, `max()`, `clamp()` | ✅/🟡 | `calc()`: mixed units (`%` + px offsets, viewport units baked), `+ - * /`, parens and nesting; pure expressions fold to `Px`/`Percent`. `min()`/`max()`/`clamp()` (also nested in `calc()`) resolve when every argument is the same kind (all absolute lengths, or all percentages); mixing `%` with px drops the declaration (🟡) and `rendrix check` reports it |
+| Logical properties | 🟡 | `margin-`, `padding-` and `inset-` with `-inline`, `-block`, `-inline-start/-end` and `-block-start/-end` map to physical sides for horizontal left-to-right text. `inline-size`/`block-size` follow `writing-mode` (row below); other logical properties (`border-inline`, …) are ❌ |
+| `@font-face` | ✅ | `url()` resolves against the stylesheet that declares it (through `@import`, `@media`, `@supports` and `@layer`), each `src` is tried in order, and the face is registered under its CSS `font-family`/`font-weight`/`font-style` even when the font's internal names differ. Bundled TTF, OTF, TTC and WOFF/WOFF2, every container unpacked to SFNT in-engine (WOFF2 = one Brotli table stream plus the `glyf`/`loca` transform; WOFF1 = per-table zlib). A font that is already SFNT pays only a 4-byte signature check and no copy. Gaps: WOFF2 font collections (`ttcf`), the WOFF2 `hmtx` transform (rare, not emitted by current encoders) and `unicode-range`/`format()`/`local()` hints are ignored |
 | `::before`/`::after` with string `content` | ✅ | `attr()`, counters, images ❌ |
-| `filter`, `backdrop-filter`, `clip-path`, `mask` | 🟡 | Effects that read pixels run through an isolated offscreen compositing layer: `filter: blur()` is a separable two-pass Gaussian (~±3.5σ, 14 taps; brightness/grayscale stay exact pointwise), `backdrop-filter` really filters the painted backdrop (also with translucent page backgrounds, without double-compositing), and `clip-path: polygon()` clips per pixel. `inset()`/`circle()`/`ellipse()` clips remain exact. `mask-image: url()` masks per pixel: the layer samples the image's alpha across the box, so a gradient or shaped mask is exact. No `mask-size`/`mask-position`/`mask-repeat`/`mask-mode` yet — the image stretches over the border box. All four establish a stacking context. Nesting (`&` + descendant + `@media`-in-rule scoping) ✅ and `@import` ✅ are implemented. `@supports` conditions are really evaluated against the property parser (`and`/`or`/`not()`, `selector()`); `@layer` ordering ✅ (normal order, reversed for `!important`); `@container` size queries ✅ against the nearest `container-type` ancestor's box (the size map is refreshed from layout and settles before the frame is painted; the `cq*` units are the row above) |
+| `filter`, `backdrop-filter`, `clip-path`, `mask` | 🟡 | Effects that read pixels run through an isolated offscreen compositing layer: `filter: blur()` is a separable two-pass Gaussian (~±3.5σ, 14 taps); `brightness`, `contrast`, `grayscale`, `saturate`, `sepia`, `invert`, `hue-rotate` and `opacity` fold into one exact colour matrix (`drop-shadow()` ❌, use `box-shadow`), `backdrop-filter` really filters the painted backdrop (also with translucent page backgrounds, without double-compositing), and `clip-path: polygon()` clips per pixel. `inset()`/`circle()`/`ellipse()` clips remain exact. `mask-image: url()` masks per pixel: the layer samples the image's alpha across the box, so a gradient or shaped mask is exact. No `mask-size`/`mask-position`/`mask-repeat`/`mask-mode` yet — the image stretches over the border box. All four establish a stacking context. Nesting (`&` + descendant + `@media`-in-rule scoping) ✅ and `@import` ✅ are implemented. `@supports` conditions are really evaluated against the property parser (`and`/`or`/`not()`, `selector()`); `@layer` ordering ✅ (normal order, reversed for `!important`); `@container` size queries ✅ against the nearest `container-type` ancestor's box (the size map is refreshed from layout and settles before the frame is painted; the `cq*` units are the row above) |
 
 ## Web platform APIs
 
@@ -1006,10 +1178,10 @@ rendrix docs --search "file permissions" --json
 
 ## A reliable loop for building an app
 
-1. `rendrix init app && cd app`
-2. Edit `src/`, then `rendrix check`.
-3. Write `steps.json` with `expect` steps, create the screenshot folder if you name one, then `rendrix run --headless --script steps.json --screenshot shot.png`.
-4. Look at the screenshot. Fix and repeat.
+1. `rendrix init app --template <closest designed template>` (see [Designing apps](design.md)), then `cd app`.
+2. Edit `src/` and `styles.css`, then `rendrix check`: type errors, and CSS the engine would ignore.
+3. `rendrix render . -o shot.png --size 1280x800` and look at the image. Fix and repeat.
+4. Write `steps.json` with `expect` steps, create the screenshot folder if you name one, then `rendrix run --headless --script steps.json --screenshot shot.png`.
 
 ## Mistakes to avoid
 
@@ -1018,6 +1190,7 @@ rendrix docs --search "file permissions" --json
 * Installing CommonJS-only packages.
 * Calling `fetch` on the network without `permissions.network`.
 * Using an API without checking [Compatibility](compatibility.md).
+* Shipping a design without rendering it, or styling from scratch when a template and theme fit. See [Designing apps](design.md).
 * Running `rendrix dev` in a step that must finish: it watches forever. Use `check`, `build` or `run --headless`.
 </script>
 <!-- docs:end -->

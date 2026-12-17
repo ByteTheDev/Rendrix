@@ -4,10 +4,13 @@
 
 | Command | Does |
 |---|---|
-| `rendrix init <dir> [--name N] [--template T]` | New project. Templates: `app`, `form`, `list-detail`, `3d`. The folder must be empty or new. |
+| `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
 | `rendrix dev [dir] [--no-hot]` | Build, open a window, rebuild on change. Runs until Ctrl+C. |
 | `rendrix build [dir] [--out file] [--no-typecheck] [--check-js]` | Write `dist/<name>.rdxapp`. |
-| `rendrix check [dir] [--check-js]` | Type-check only. |
+| `rendrix check [dir] [--check-js] [--strict]` | Type-check, then list CSS declarations the engine ignores (`file:line` and a fix). `--strict` makes those an error. |
+| `rendrix ui themes [--json]` | List the design kit's themes. |
+| `rendrix ui add [dir] --theme X` | Copy the design kit (tokens, components, theme, its fonts) into `ui/` and link it from `index.html`. |
+| `rendrix ui theme <name> [dir]` | Switch the project's theme. |
 | `rendrix run [dir] [--headless] [--screenshot png] [--script json] [--size WxH] [--scale S]` | Build and run once. |
 | `rendrix render <page.html\|dir> -o out.png\|out.pdf\|frames/` | Headless render of a page. Also `--size`, `--scale`, `--frames`, `--frame-ms`, `--script`. Default size 1280x720. No type-check. |
 | `rendrix package [dir]` | Standalone app. Options: `--out`, `--runtime`, `--target`, `--icon`, `--installer none\|nsis\|zip\|tarball`, `--sign`, `--manifest`, `--manifest-key`, `--publish-url`, `--app-version`. |

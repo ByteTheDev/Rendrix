@@ -1,0 +1,24 @@
+/* App-specific layout. Look and feel come from ui/ (tokens, components and the theme). */
+
+.notes { display: grid; grid-template-columns: 210px 300px minmax(0, 1fr); height: 100vh; overflow: hidden; }
+
+.list-pane { display: flex; flex-direction: column; min-height: 0; border-right: var(--border-width) solid var(--border); background: var(--surface-2); }
+.list-pane header { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-5) var(--space-4) var(--space-3); }
+.list-pane header .input { width: 100%; }
+.note-list { flex: 1; overflow: auto; min-height: 0; }
+.note-card { display: flex; flex-direction: column; gap: 4px; padding: var(--space-3) var(--space-4); border-bottom: var(--border-width) solid var(--border); cursor: pointer; }
+.note-card:hover { background: var(--surface); }
+.note-card.selected { background: var(--surface); box-shadow: inset 3px 0 0 var(--accent); }
+.note-card h4 { font-family: var(--font-display); font-weight: 400; font-size: var(--text-xl); letter-spacing: 0; }
+.note-card p { color: var(--text-2); font-size: var(--text-sm); line-height: 1.45; }
+
+.editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.editor-bar { display: flex; align-items: center; gap: var(--space-2); height: 52px; padding: 0 var(--space-6); border-bottom: var(--border-width) solid var(--border); flex-shrink: 0; }
+.page { flex: 1; overflow: auto; min-height: 0; }
+.page-inner { max-width: 660px; margin: 0 auto; padding: var(--space-8) var(--space-6) var(--space-9); display: flex; flex-direction: column; gap: var(--space-4); }
+.title-input { width: 100%; border: 0; background: transparent; padding: 0; height: auto; font-family: var(--font-display); font-size: 46px; line-height: 1.05; letter-spacing: -0.015em; color: var(--text); caret-color: var(--accent); }
+.title-input:focus { outline: none; }
+.body-input { width: 100%; border: 0; background: transparent; padding: 0; min-height: 420px; font-family: var(--font-sans); font-size: 17px; line-height: 1.7; color: var(--text); caret-color: var(--accent); }
+.body-input:focus { outline: none; }
+.pull { margin: var(--space-2) 0; border-left: 3px solid var(--accent); padding: var(--space-1) 0 var(--space-1) var(--space-4); font-family: var(--font-display); font-style: italic; font-size: var(--text-2xl); line-height: 1.25; color: var(--text); }
+.status { display: flex; gap: var(--space-4); padding: var(--space-2) var(--space-6); border-top: var(--border-width) solid var(--border); font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-3); flex-shrink: 0; }

@@ -11,6 +11,7 @@ export const PAGES = [
   ['install', 'Start', 'One-command install, the MCP server, and reading everything with curl.'],
   ['quickstart', 'Start', 'Build the runtime, create an app, ship it.'],
   ['project', 'Start', 'Project layout, rendrix.json, tsconfig and assets.'],
+  ['design', 'Start', 'Designed templates, the rendrix/ui kit and themes, and checking the result visually.'],
   ['pipeline', 'How it works', 'TypeScript to bundle to executable, and hot reload.'],
   ['frame-loop', 'How it works', 'Input, events, one frame, and runtime limits.'],
   ['engine', 'How it works', 'Crates, DOM, CSS, layout, text and the GPU renderer.'],
