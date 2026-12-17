@@ -1,0 +1,69 @@
+/* Theme: studio — loud, friendly and creative. Warm cream canvas, Bricolage Grotesque at
+ * extra-bold display weights, a hot coral accent with violet/lime/sky companions, pill buttons,
+ * big soft-coloured shadows and generous radii. For consumer apps, creative tools, onboarding. */
+@font-face { font-family: "Bricolage Grotesque"; src: url("../fonts/BricolageGrotesque-400.woff"); font-weight: 400; }
+@font-face { font-family: "Bricolage Grotesque"; src: url("../fonts/BricolageGrotesque-600.woff"); font-weight: 600; }
+@font-face { font-family: "Bricolage Grotesque"; src: url("../fonts/BricolageGrotesque-800.woff"); font-weight: 800; }
+@font-face { font-family: "Space Mono"; src: url("../fonts/SpaceMono-400.woff"); font-weight: 400; }
+@font-face { font-family: "Space Mono"; src: url("../fonts/SpaceMono-700.woff"); font-weight: 700; }
+
+:root, [data-theme="studio"] {
+  --font-sans: "Bricolage Grotesque", sans-serif;
+  --font-display: "Bricolage Grotesque", sans-serif;
+  --font-mono: "Space Mono", monospace;
+  --label-font: "Bricolage Grotesque", sans-serif;
+  --weight-medium: 600;
+  --weight-strong: 600;
+  --weight-display: 800;
+  --tracking-display: -0.035em;
+  --tracking-label: 0.02em;
+  --label-transform: none;
+  --text-md: 15px;
+  --text-3xl: 34px;
+  --text-4xl: 48px;
+  --text-5xl: 72px;
+
+  --bg: #fbf4ea;
+  --bg-texture: radial-gradient(circle at 92% -4%, oklch(0.86 0.1 25 / 0.55), transparent 38%), radial-gradient(circle at -6% 108%, oklch(0.88 0.09 300 / 0.5), transparent 40%);
+  --bg-texture-size: auto;
+  --surface: #ffffff;
+  --surface-2: #f6eee3;
+  --surface-3: #ecdfcf;
+  --border: #eadccb;
+  --border-strong: #d4c1aa;
+  --text: #1b1424;
+  --text-2: #5d5266;
+  --text-3: #9a8fa3;
+  --accent: oklch(0.67 0.21 28);
+  --accent-2: oklch(0.58 0.2 295);
+  --accent-text: #ffffff;
+  --success: oklch(0.62 0.16 150);
+  --warning: oklch(0.75 0.15 70);
+  --danger: oklch(0.6 0.22 20);
+  --info: oklch(0.65 0.14 235);
+  --overlay: rgb(27 20 36 / 0.4);
+  --chart-3: oklch(0.82 0.18 128);
+  --chart-4: oklch(0.72 0.13 230);
+  --chart-5: oklch(0.8 0.13 85);
+
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius: 14px;
+  --radius-lg: 22px;
+  --radius-xl: 28px;
+  --control-height: 40px;
+  --control-height-sm: 32px;
+  --control-height-lg: 50px;
+  --shadow-sm: 0 1px 2px rgb(27 20 36 / 0.06);
+  --shadow: 0 10px 30px oklch(0.6 0.1 30 / 0.18);
+  --shadow-lg: 0 30px 70px oklch(0.4 0.1 300 / 0.25);
+  --btn-radius: 999px;
+  --btn-border: #eadccb;
+  --btn-primary-shadow: 0 8px 20px oklch(0.67 0.21 28 / 0.35);
+  --card-border: transparent;
+  --card-shadow: 0 2px 0 #eadccb, 0 12px 30px rgb(27 20 36 / 0.05);
+  --lift-transform: translateY(-4px) rotate(-0.4deg);
+  --sidebar-bg: transparent;
+  --nav-active-bg: #1b1424;
+  --nav-active-text: #ffffff;
+}

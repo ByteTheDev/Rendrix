@@ -1,0 +1,63 @@
+/* Theme: atelier — calm, organic and soft. Sage-mist canvas, warm off-white cards with large
+ * soft shadows, deep-sage accent with a terracotta companion, DM Serif Display for headings
+ * and DM Sans for text. For wellness, journaling, habits, planners, personal productivity. */
+@font-face { font-family: "DM Sans"; src: url("../fonts/DMSans-400.woff"); font-weight: 400; }
+@font-face { font-family: "DM Sans"; src: url("../fonts/DMSans-500.woff"); font-weight: 500; }
+@font-face { font-family: "DM Sans"; src: url("../fonts/DMSans-600.woff"); font-weight: 600; }
+@font-face { font-family: "DM Serif Display"; src: url("../fonts/DMSerifDisplay-400.woff"); font-weight: 400; }
+@font-face { font-family: "Geist Mono"; src: url("../fonts/GeistMono-400.woff"); font-weight: 400; }
+@font-face { font-family: "Geist Mono"; src: url("../fonts/GeistMono-500.woff"); font-weight: 500; }
+
+:root, [data-theme="atelier"] {
+  --font-sans: "DM Sans", sans-serif;
+  --font-display: "DM Serif Display", serif;
+  --card-title-size: var(--text-xl);
+  --font-mono: "Geist Mono", monospace;
+  --label-font: "DM Sans", sans-serif;
+  --weight-display: 400;
+  --tracking-display: -0.005em;
+  --tracking-label: 0.08em;
+  --text-2xl: 26px;
+  --text-3xl: 34px;
+  --text-4xl: 46px;
+  --text-5xl: 64px;
+
+  --bg: #e9ece4;
+  --bg-texture: radial-gradient(ellipse 70% 60% at 85% 0%, rgb(255 255 255 / 0.7), transparent 70%);
+  --bg-texture-size: auto;
+  --surface: #fafaf6;
+  --surface-2: #f0f1ea;
+  --surface-3: #e2e5da;
+  --border: #dcdfd3;
+  --border-strong: #c2c7b6;
+  --text: #232820;
+  --text-2: #636b5c;
+  --text-3: #959c8c;
+  --accent: oklch(0.5 0.07 155);
+  --accent-2: oklch(0.65 0.11 45);
+  --accent-text: #fafaf6;
+  --success: oklch(0.55 0.1 150);
+  --warning: oklch(0.7 0.12 75);
+  --danger: oklch(0.58 0.15 30);
+  --overlay: rgb(35 40 32 / 0.3);
+  --chart-3: oklch(0.7 0.07 230);
+  --chart-4: oklch(0.78 0.1 90);
+  --chart-5: oklch(0.6 0.08 340);
+
+  --radius-xs: 6px;
+  --radius-sm: 9px;
+  --radius: 12px;
+  --radius-lg: 18px;
+  --radius-xl: 26px;
+  --control-height: 38px;
+  --shadow-sm: 0 1px 2px rgb(35 40 32 / 0.05);
+  --shadow: 0 12px 32px rgb(35 40 32 / 0.08);
+  --shadow-lg: 0 30px 80px rgb(35 40 32 / 0.16);
+  --btn-border: transparent;
+  --btn-bg: #f0f1ea;
+  --btn-shadow: none;
+  --card-border: transparent;
+  --card-shadow: 0 1px 2px rgb(35 40 32 / 0.04), 0 10px 30px rgb(35 40 32 / 0.06);
+  --sidebar-bg: transparent;
+  --nav-active-bg: #fafaf6;
+}

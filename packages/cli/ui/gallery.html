@@ -1,0 +1,103 @@
+<!doctype html>
+<!--
+  Rendrix UI gallery: every component in one realistic screen. Render it in any theme:
+    rendrix render ui/gallery.html -o gallery.png --size 1280x820
+  (swap the theme <link> below). It doubles as a copy-paste catalogue of the markup.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Rendrix UI gallery</title>
+    <link rel="stylesheet" href="rendrix-ui.css" />
+    <link rel="stylesheet" href="themes/graphite.css" />
+    <style>
+      .chart { position: relative; height: 150px; }
+    </style>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand"><span class="brand-mark"></span>Northwind</div>
+        <div class="nav-item active">Overview <span class="count">12</span></div>
+        <div class="nav-item">Projects <span class="count">48</span></div>
+        <div class="nav-item">Inbox <span class="count">3</span></div>
+        <div class="nav-item">Reports</div>
+        <div class="sidebar-section label">Teams</div>
+        <div class="nav-item"><span class="dot dot-accent"></span>Design</div>
+        <div class="nav-item"><span class="dot dot-success"></span>Platform</div>
+        <div class="nav-item"><span class="dot dot-warning"></span>Growth</div>
+        <div class="grow"></div>
+        <div class="card" style="padding: 12px">
+          <div class="row-between"><span class="small strong">Storage</span><span class="tiny num muted">72%</span></div>
+          <div class="progress" style="margin-top: 8px"><span style="width: 72%"></span></div>
+        </div>
+      </aside>
+      <main class="app-main">
+        <header class="topbar">
+          <div class="input-group" style="width: 280px"><span>⌕</span><input class="input" placeholder="Search projects, people…" /><span class="kbd">⌘K</span></div>
+          <div class="grow"></div>
+          <div class="seg"><button class="active">Week</button><button>Month</button><button>Year</button></div>
+          <button class="btn btn-ghost btn-icon">☰</button>
+          <div class="avatar-stack"><span class="avatar avatar-sm">AL</span><span class="avatar avatar-sm">MK</span><span class="avatar avatar-sm">+4</span></div>
+        </header>
+        <div class="app-content">
+          <div class="page-header">
+            <div class="stack-sm">
+              <span class="eyebrow">Quarter 3 · Live</span>
+              <h1>Revenue overview</h1>
+              <p class="subtitle">Every signal from the last ninety days, in one place.</p>
+            </div>
+            <div class="row">
+              <button class="btn">Export</button>
+              <button class="btn btn-primary">New report</button>
+            </div>
+          </div>
+
+          <div class="grid-4" style="margin-bottom: 16px">
+            <div class="card stat"><span class="stat-label">Revenue</span><span class="stat-value">$84.2k</span><span class="stat-delta up">▲ 12.4% vs Q2</span></div>
+            <div class="card stat"><span class="stat-label">Active users</span><span class="stat-value">9,431</span><span class="stat-delta up">▲ 3.1%</span></div>
+            <div class="card stat"><span class="stat-label">Churn</span><span class="stat-value">1.8%</span><span class="stat-delta down">▼ 0.4 pts</span></div>
+            <div class="card stat"><span class="stat-label">NPS</span><span class="stat-value">62</span><span class="stat-delta">— flat</span></div>
+          </div>
+
+          <div class="grid-3" style="grid-template-columns: 2fr 1fr; margin-bottom: 16px">
+            <div class="card">
+              <div class="card-header">
+                <h3>Weekly volume</h3>
+                <div class="tabs" style="border: 0; gap: 16px"><button class="tab active">Orders</button><button class="tab">Refunds</button></div>
+              </div>
+              <div class="bars" style="height: 140px">
+                <span style="height: 34%"></span><span style="height: 52%"></span><span style="height: 41%"></span><span style="height: 66%"></span><span style="height: 58%"></span><span style="height: 79%"></span><span style="height: 71%"></span><span style="height: 88%"></span><span style="height: 63%"></span><span style="height: 92%"></span><span style="height: 84%"></span><span class="dim" style="height: 70%"></span>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header"><h3>Settings</h3><span class="badge badge-accent">Beta</span></div>
+              <div class="setting"><div class="setting-text"><span class="setting-title">Live sync</span><span class="setting-desc">Stream changes as they land</span></div><button class="switch" aria-checked="true"><span></span></button></div>
+              <div class="setting"><div class="setting-text"><span class="setting-title">Digest email</span><span class="setting-desc">Every Monday at 9:00</span></div><button class="switch"><span></span></button></div>
+            </div>
+          </div>
+
+          <div class="grid-3" style="grid-template-columns: 2fr 1fr">
+            <div class="card card-flush">
+              <table class="table">
+                <thead><tr><th>Customer</th><th>Status</th><th>Plan</th><th class="num">MRR</th></tr></thead>
+                <tbody>
+                  <tr><td><div class="row-sm"><span class="avatar avatar-sm">AC</span>Acme Corp</div></td><td><span class="badge badge-success"><span class="dot dot-success"></span>Active</span></td><td class="muted">Scale</td><td class="num">$4,200</td></tr>
+                  <tr><td><div class="row-sm"><span class="avatar avatar-sm">GL</span>Globex</div></td><td><span class="badge badge-warning"><span class="dot dot-warning"></span>Past due</span></td><td class="muted">Team</td><td class="num">$1,180</td></tr>
+                  <tr><td><div class="row-sm"><span class="avatar avatar-sm">IN</span>Initech</div></td><td><span class="badge badge-danger"><span class="dot dot-danger"></span>Churned</span></td><td class="muted">Starter</td><td class="num">$0</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="card stack">
+              <div class="field"><label class="field-label">Workspace name</label><input class="input" value="Northwind Labs" /><span class="field-hint">Shown on invoices and shared links.</span></div>
+              <div class="row-sm"><span class="check on"></span><span class="small">Require two-factor sign-in</span></div>
+              <div class="row-sm"><span class="tag">design</span><span class="tag">q3</span><span class="badge">draft</span></div>
+              <div class="row"><button class="btn btn-soft btn-sm">Invite</button><button class="btn btn-ghost btn-sm">Cancel</button><div class="grow"></div><button class="btn btn-primary btn-sm">Save</button></div>
+            </div>
+          </div>
+          <div class="toast" style="margin-top: 16px; width: max-content"><span class="dot dot-success"></span>Report exported to Downloads<span class="grow"></span><span class="kbd">esc</span></div>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>

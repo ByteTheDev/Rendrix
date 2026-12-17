@@ -477,6 +477,8 @@ function scanRefs(kind, text) {
     for (const m of text.matchAll(/(?:src|href)\s*=\s*"([^"]+)"|(?:src|href)\s*=\s*'([^']+)'/gi)) push(m[1] ?? m[2]);
   } else if (kind === 'css') {
     for (const m of text.matchAll(/url\(\s*"([^"]+)"\s*\)|url\(\s*'([^']+)'\s*\)|url\(\s*([^"'()\s][^()\s]*)\s*\)/gi)) push(m[1] ?? m[2] ?? m[3]);
+    // `@import "file.css"` / `@import 'file.css'` (the `url()` form is covered above).
+    for (const m of text.matchAll(/@import\s+(?:"([^"]+)"|'([^']+)')/gi)) push(m[1] ?? m[2]);
   } else {
     for (const m of text.matchAll(/(?:import\s+(?:[^'"]*?\s+from\s+)?|export\s+[^'"]*?\s+from\s+|import\()\s*["']([^"']+)["']/g)) push(m[1]);
   }

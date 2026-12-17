@@ -1,0 +1,63 @@
+/* Theme: graphite — a precise dark instrument for pro tools, dashboards and editors.
+ * Near-black graphite surfaces, hairline borders, one acid-chartreuse accent used sparingly,
+ * Geist for UI and Geist Mono for every number. Quiet, dense, fast-looking. */
+@font-face { font-family: "Geist"; src: url("../fonts/Geist-400.woff"); font-weight: 400; }
+@font-face { font-family: "Geist"; src: url("../fonts/Geist-500.woff"); font-weight: 500; }
+@font-face { font-family: "Geist"; src: url("../fonts/Geist-600.woff"); font-weight: 600; }
+@font-face { font-family: "Geist"; src: url("../fonts/Geist-700.woff"); font-weight: 700; }
+@font-face { font-family: "Geist Mono"; src: url("../fonts/GeistMono-400.woff"); font-weight: 400; }
+@font-face { font-family: "Geist Mono"; src: url("../fonts/GeistMono-500.woff"); font-weight: 500; }
+
+:root, [data-theme="graphite"] {
+  --font-sans: "Geist", sans-serif;
+  --font-display: "Geist", sans-serif;
+  --font-mono: "Geist Mono", monospace;
+  --label-font: "Geist Mono", monospace;
+  --weight-display: 600;
+  --tracking-display: -0.025em;
+  --tracking-label: 0.04em;
+
+  --bg: #0c0d0f;
+  --bg-texture: radial-gradient(ellipse 80% 50% at 50% -10%, rgb(255 255 255 / 0.04), transparent 70%);
+  --bg-texture-size: auto;
+  --surface: #131417;
+  --surface-2: #1a1b1f;
+  --surface-3: #24262b;
+  --border: #23252a;
+  --border-strong: #34363d;
+  --text: #ececef;
+  --text-2: #a0a2ab;
+  --text-3: #686a73;
+  --accent: oklch(0.89 0.19 122);
+  --accent-2: oklch(0.72 0.13 250);
+  --accent-text: #0c0d0f;
+  --accent-soft: color-mix(in oklab, var(--accent) 12%, transparent);
+  --focus: color-mix(in oklab, var(--accent) 45%, transparent);
+  --success: oklch(0.78 0.15 155);
+  --warning: oklch(0.82 0.14 80);
+  --danger: oklch(0.68 0.19 25);
+  --info: oklch(0.72 0.13 250);
+  --overlay: rgb(0 0 0 / 0.6);
+  --chart-3: oklch(0.7 0.12 200);
+  --chart-4: oklch(0.75 0.12 60);
+  --chart-5: oklch(0.65 0.15 320);
+
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius: 7px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --control-height: 32px;
+  --shadow-sm: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+  --shadow-lg: 0 24px 64px rgb(0 0 0 / 0.6);
+  --card-shadow: none;
+  --btn-bg: #1a1b1f;
+  --sidebar-bg: #0f1012;
+  --nav-active-bg: #1d1f23;
+  --stat-font: "Geist Mono", monospace;
+  --stat-weight: 500;
+  --stat-tracking: -0.04em;
+  --toast-bg: #ececef;
+  --toast-text: #0c0d0f;
+}
