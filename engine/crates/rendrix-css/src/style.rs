@@ -20,6 +20,110 @@ macro_rules! keyword_enum {
 }
 
 keyword_enum!(
+    /// `scroll-behavior`: `smooth` eases programmatic scrolls of this box.
+    ScrollBehavior { Auto => "auto", Smooth => "smooth" } default Auto);
+keyword_enum!(
+    /// `appearance`: `none` drops native control drawing (check marks, slider tracks).
+    Appearance { Auto => "auto", None => "none", MenulistButton => "menulist-button", Textfield => "textfield", Button => "button", Checkbox => "checkbox", Radio => "radio" } default Auto);
+keyword_enum!(
+    /// `list-style-position`: `outside` hangs the marker left of the item; `inside` flows it with the text.
+    ListStylePosition { Outside => "outside", Inside => "inside" } default Outside);
+keyword_enum!(
+    /// `scrollbar-width`: the overlay scrollbar's thickness, or `none` to hide it.
+    ScrollbarWidth { Auto => "auto", Thin => "thin", None => "none" } default Auto);
+keyword_enum!(
+    /// `background-attachment`: `fixed` positions the background against the viewport.
+    BackgroundAttachment { Scroll => "scroll", Fixed => "fixed", Local => "local" } default Scroll);
+
+/// `list-style-type`: the marker an `li` draws.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
+pub enum ListStyleType {
+    None,
+    #[default]
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    DecimalLeadingZero,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+    LowerGreek,
+    /// A literal string marker (`list-style-type: "→ "`).
+    String(String),
+}
+
+impl ListStyleType {
+    pub fn parse(v: &str) -> Option<ListStyleType> {
+        let t = v.trim();
+        if (t.starts_with('"') && t.ends_with('"') || t.starts_with('\'') && t.ends_with('\'')) && t.len() >= 2 {
+            return Some(ListStyleType::String(t[1..t.len() - 1].to_string()));
+        }
+        Some(match t.to_ascii_lowercase().as_str() {
+            "none" => ListStyleType::None,
+            "disc" | "disclosure-closed" | "disclosure-open" => ListStyleType::Disc,
+            "circle" => ListStyleType::Circle,
+            "square" => ListStyleType::Square,
+            "decimal" => ListStyleType::Decimal,
+            "decimal-leading-zero" => ListStyleType::DecimalLeadingZero,
+            "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
+            "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
+            "lower-roman" => ListStyleType::LowerRoman,
+            "upper-roman" => ListStyleType::UpperRoman,
+            "lower-greek" => ListStyleType::LowerGreek,
+            _ => return None,
+        })
+    }
+
+    /// The marker text for the item at 1-based ordinal `n`, including its trailing separator.
+    pub fn marker(&self, n: i32) -> Option<String> {
+        fn alpha(mut n: i32, base: &[char]) -> String {
+            if n <= 0 {
+                return n.to_string();
+            }
+            let mut out = Vec::new();
+            while n > 0 {
+                n -= 1;
+                out.push(base[(n % base.len() as i32) as usize]);
+                n /= base.len() as i32;
+            }
+            out.iter().rev().collect()
+        }
+        fn roman(n: i32) -> String {
+            if !(1..4000).contains(&n) {
+                return n.to_string();
+            }
+            let table = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")];
+            let (mut n, mut s) = (n, String::new());
+            for (v, r) in table {
+                while n >= v {
+                    s.push_str(r);
+                    n -= v;
+                }
+            }
+            s
+        }
+        let latin: Vec<char> = ('a'..='z').collect();
+        let greek: Vec<char> = "αβγδεζηθικλμνξοπρστυφχψω".chars().collect();
+        Some(match self {
+            ListStyleType::None => return None,
+            ListStyleType::Disc => "\u{2022} ".into(),
+            ListStyleType::Circle => "\u{25E6} ".into(),
+            ListStyleType::Square => "\u{25AA} ".into(),
+            ListStyleType::Decimal => format!("{n}. "),
+            ListStyleType::DecimalLeadingZero => format!("{n:02}. "),
+            ListStyleType::LowerAlpha => format!("{}. ", alpha(n, &latin)),
+            ListStyleType::UpperAlpha => format!("{}. ", alpha(n, &latin).to_uppercase()),
+            ListStyleType::LowerRoman => format!("{}. ", roman(n)),
+            ListStyleType::UpperRoman => format!("{}. ", roman(n).to_uppercase()),
+            ListStyleType::LowerGreek => format!("{}. ", alpha(n, &greek)),
+            ListStyleType::String(s) => s.clone(),
+        })
+    }
+}
+
+keyword_enum!(
     /// `border-collapse`: `collapse` merges the borders of adjacent table cells.
     BorderCollapse { Separate => "separate", Collapse => "collapse" } default Separate);
 /// `color-scheme`: `normal` and `light` render light; `dark` renders dark; `light dark`
@@ -88,6 +192,47 @@ impl Resize {
     }
 }
 keyword_enum!(
+    /// `mix-blend-mode` / `background-blend-mode`, plus two compositing operators the
+    /// painter uses internally (`source-in` for `background-clip: text`, `destination-out`
+    /// for `-webkit-text-stroke`), which the properties do not accept.
+    BlendMode {
+        Normal => "normal", Multiply => "multiply", Screen => "screen", Overlay => "overlay",
+        Darken => "darken", Lighten => "lighten", ColorDodge => "color-dodge", ColorBurn => "color-burn",
+        HardLight => "hard-light", SoftLight => "soft-light", Difference => "difference", Exclusion => "exclusion",
+        Hue => "hue", Saturation => "saturation", Color => "color", Luminosity => "luminosity",
+        PlusLighter => "plus-lighter", SourceIn => "source-in", DestinationOut => "destination-out"
+    } default Normal);
+impl BlendMode {
+    /// A mode CSS accepts for `mix-blend-mode`/`background-blend-mode`.
+    pub fn parse_css(v: &str) -> Option<BlendMode> {
+        BlendMode::parse(v).filter(|m| !matches!(m, BlendMode::SourceIn | BlendMode::DestinationOut))
+    }
+    /// The blend reads the pixels already painted beneath the layer.
+    pub fn reads_backdrop(self) -> bool {
+        !matches!(self, BlendMode::Normal | BlendMode::SourceIn | BlendMode::DestinationOut)
+    }
+    /// Shader code (1..=16) for backdrop-reading modes; 0 otherwise.
+    pub fn code(self) -> u32 {
+        if self.reads_backdrop() { self as u32 } else { 0 }
+    }
+}
+keyword_enum!(
+    /// `background-clip`: the box a background layer is painted within, or `text` for the
+    /// glyphs of the element's text.
+    BackgroundClip { BorderBox => "border-box", PaddingBox => "padding-box", ContentBox => "content-box", Text => "text" } default BorderBox);
+keyword_enum!(
+    /// `vertical-align` keywords (lengths and percentages are treated as `baseline`).
+    VerticalAlign {
+        Baseline => "baseline", Top => "top", Middle => "middle", Bottom => "bottom",
+        TextTop => "text-top", TextBottom => "text-bottom", Sub => "sub", Super => "super"
+    } default Baseline);
+keyword_enum!(
+    /// `overflow-wrap`: `anywhere` lets long words break at min-content too.
+    OverflowWrap { Normal => "normal", BreakWord => "break-word", Anywhere => "anywhere" } default Normal);
+keyword_enum!(
+    /// `hyphens`.
+    Hyphens { None => "none", Manual => "manual", Auto => "auto" } default Manual);
+keyword_enum!(
     /// `text-wrap-style`: how wrapped lines are balanced.
     TextWrapStyle { Auto => "auto", Balance => "balance", Pretty => "pretty", Stable => "stable" } default Auto);
 
@@ -137,6 +282,7 @@ keyword_enum!(TextTransform {
 } default None);
 keyword_enum!(BorderStyle {
     None => "none", Hidden => "hidden", Solid => "solid", Dashed => "dashed", Dotted => "dotted", Double => "double",
+    Groove => "groove", Ridge => "ridge", Inset => "inset", Outset => "outset", Auto => "auto",
 } default None);
 keyword_enum!(ObjectFit {
     Fill => "fill", Contain => "contain", Cover => "cover", None => "none", ScaleDown => "scale-down",
@@ -158,12 +304,43 @@ keyword_enum!(UserSelect { Auto => "auto", None => "none", Text => "text", All =
 keyword_enum!(Float { None => "none", Left => "left", Right => "right" } default None);
 keyword_enum!(Clear { None => "none", Left => "left", Right => "right", Both => "both" } default None);
 
+/// OpenType feature settings, one list per property so each cascades on its own.
+/// Applied in order: ligatures, numeric, caps, kerning, then `font-feature-settings`.
+#[derive(Debug, Clone, PartialEq, Default, Hash)]
+pub struct FontFeatureSet {
+    pub ligatures: Vec<([u8; 4], u32)>,
+    pub numeric: Vec<([u8; 4], u32)>,
+    pub caps: Vec<([u8; 4], u32)>,
+    pub kerning: Vec<([u8; 4], u32)>,
+    pub settings: Vec<([u8; 4], u32)>,
+}
+
+impl FontFeatureSet {
+    pub fn is_empty(&self) -> bool {
+        self.ligatures.is_empty() && self.numeric.is_empty() && self.caps.is_empty() && self.kerning.is_empty() && self.settings.is_empty()
+    }
+    /// Every feature in application order (later entries win).
+    pub fn all(&self) -> impl Iterator<Item = &([u8; 4], u32)> {
+        self.ligatures.iter().chain(&self.numeric).chain(&self.caps).chain(&self.kerning).chain(&self.settings)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TextDecoration {
     pub underline: bool,
     pub line_through: bool,
     pub overline: bool,
+    /// `text-decoration-color`; `None` is `currentcolor`.
+    pub color: Option<Color>,
+    /// `text-decoration-style`.
+    pub style: DecorationStyle,
+    /// `text-decoration-thickness`: `None` is `auto`; a percentage is of the font size.
+    pub thickness: Option<Dim>,
 }
+
+keyword_enum!(
+    /// `text-decoration-style`.
+    DecorationStyle { Solid => "solid", Double => "double", Dotted => "dotted", Dashed => "dashed", Wavy => "wavy" } default Solid);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LineHeight {
@@ -400,6 +577,48 @@ pub enum RadialSize {
     Explicit(Dim, Dim),
 }
 
+keyword_enum!(
+    /// `border-image-repeat`: how edge (and middle) slices fill their regions.
+    BorderImageRepeat { Stretch => "stretch", Repeat => "repeat", Round => "round", Space => "space" } default Stretch);
+
+/// A `border-image-slice` / `-width` / `-outset` component.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BorderImageValue {
+    /// A bare number: image pixels for slices, multiples of `border-width` for widths and outsets.
+    Number(f32),
+    /// A length or percentage.
+    Dim(Dim),
+    /// `auto` (widths only): the slice's own size.
+    Auto,
+}
+
+/// `border-image`: a nine-slice image drawn in place of the border's styles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorderImage {
+    pub source: Option<BackgroundImage>,
+    /// top, right, bottom, left.
+    pub slice: [BorderImageValue; 4],
+    /// `fill`: the middle slice paints over the background too.
+    pub fill: bool,
+    pub width: [BorderImageValue; 4],
+    pub outset: [BorderImageValue; 4],
+    /// (horizontal, vertical).
+    pub repeat: [BorderImageRepeat; 2],
+}
+
+impl Default for BorderImage {
+    fn default() -> Self {
+        BorderImage {
+            source: None,
+            slice: [BorderImageValue::Dim(Dim::Percent(100.0)); 4],
+            fill: false,
+            width: [BorderImageValue::Number(1.0); 4],
+            outset: [BorderImageValue::Number(0.0); 4],
+            repeat: [BorderImageRepeat::Stretch; 2],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundImage {
     /// Angle in radians, CSS convention (0 = to top, clockwise). `corner` is set for the
@@ -634,6 +853,50 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// `border-image` and its longhands.
+    pub border_image: BorderImage,
+    /// The `L` of `width: fit-content(L)`: shrink-to-fit capped at `L` (never below min-content).
+    pub fit_content_limit: Option<Dim>,
+    /// `background-attachment`, one per layer.
+    pub background_attachment: Vec<BackgroundAttachment>,
+    /// `scrollbar-color`: (thumb, track).
+    pub scrollbar_color: Option<(Color, Color)>,
+    /// `scrollbar-width`.
+    pub scrollbar_width: ScrollbarWidth,
+    /// `appearance` (`-webkit-appearance`).
+    pub appearance: Appearance,
+    /// `scroll-behavior`.
+    pub scroll_behavior: ScrollBehavior,
+    /// `list-style-position`.
+    pub list_style_position: ListStylePosition,
+    /// `list-style-type`.
+    pub list_style_type: ListStyleType,
+    /// `hyphens`: `none` drops soft hyphens; `manual`/`auto` break at them. Inherited.
+    pub hyphens: Hyphens,
+    /// `overflow-wrap` / `word-wrap`. Inherited.
+    pub overflow_wrap: OverflowWrap,
+    /// `vertical-align`: placement of table-cell content and of inline-level boxes in their line.
+    pub vertical_align: VerticalAlign,
+    /// `outline-style`; `none` hides the outline.
+    pub outline_style: BorderStyle,
+    /// OpenType features from `font-feature-settings`, `font-variant-*` and `font-kerning`. Inherited.
+    pub font_features: FontFeatureSet,
+    /// `-webkit-text-stroke-color`; `None` is `currentcolor`. Inherited.
+    pub text_stroke_color: Option<Color>,
+    /// `-webkit-text-stroke-width` in px. Inherited.
+    pub text_stroke_width: f32,
+    /// `text-underline-offset`: distance of the underline below the baseline (`auto` = None; % of font size). Inherited.
+    pub text_underline_offset: Option<Dim>,
+    /// `-webkit-text-fill-color`: paints glyphs instead of `color` (decorations keep `color`). Inherited.
+    pub text_fill_color: Option<Color>,
+    /// `background-clip`, one per background layer (repeating); empty = `border-box`.
+    pub background_clip: Vec<BackgroundClip>,
+    /// `background-blend-mode`, one per background layer (repeating).
+    pub background_blend_mode: Vec<BlendMode>,
+    /// `isolation: isolate`: the element forms its own blending group.
+    pub isolation: bool,
+    /// `mix-blend-mode`: how the element's group blends with what is beneath it.
+    pub mix_blend_mode: BlendMode,
     /// `resize`: which axes the user can drag the bottom-right grip along.
     pub resize: Resize,
     /// `accent-color` for checkboxes, radios and range sliders; `None` is `auto`. Inherited.
@@ -754,6 +1017,28 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            border_image: BorderImage::default(),
+            fit_content_limit: None,
+            background_attachment: Vec::new(),
+            scrollbar_color: None,
+            scrollbar_width: ScrollbarWidth::Auto,
+            appearance: Appearance::Auto,
+            scroll_behavior: ScrollBehavior::Auto,
+            list_style_position: ListStylePosition::Outside,
+            list_style_type: ListStyleType::Disc,
+            hyphens: Hyphens::Manual,
+            overflow_wrap: OverflowWrap::Normal,
+            vertical_align: VerticalAlign::Baseline,
+            outline_style: BorderStyle::None,
+            font_features: FontFeatureSet::default(),
+            text_stroke_color: None,
+            text_stroke_width: 0.0,
+            text_underline_offset: None,
+            text_fill_color: None,
+            background_clip: Vec::new(),
+            background_blend_mode: Vec::new(),
+            isolation: false,
+            mix_blend_mode: BlendMode::Normal,
             resize: Resize::None,
             accent_color: None,
             color_scheme: ColorScheme::Normal,
@@ -792,6 +1077,16 @@ impl ComputedStyle {
             text_wrap_style: parent.text_wrap_style,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
+            scrollbar_color: parent.scrollbar_color.clone(),
+            list_style_position: parent.list_style_position.clone(),
+            list_style_type: parent.list_style_type.clone(),
+            hyphens: parent.hyphens.clone(),
+            overflow_wrap: parent.overflow_wrap.clone(),
+            font_features: parent.font_features.clone(),
+            text_stroke_color: parent.text_stroke_color.clone(),
+            text_stroke_width: parent.text_stroke_width.clone(),
+            text_underline_offset: parent.text_underline_offset.clone(),
+            text_fill_color: parent.text_fill_color.clone(),
             accent_color: parent.accent_color.clone(),
             color_scheme: parent.color_scheme.clone(),
             line_clamp: parent.line_clamp,
@@ -887,6 +1182,8 @@ impl ComputedStyle {
             && self.container_type == other.container_type
             && self.text_overflow_ellipsis == other.text_overflow_ellipsis
             && self.list_style_none == other.list_style_none
+            && self.list_style_type == other.list_style_type
+            && self.list_style_position == other.list_style_position
             // `visibility` preserves space, so it never affects layout.
             // Everything else (colours, backgrounds, shadows, transforms, opacity,
             // filters, clip-path, outlines, cursors, …) is paint-only.

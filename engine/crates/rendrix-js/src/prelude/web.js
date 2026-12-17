@@ -1650,9 +1650,9 @@ Object.defineProperties(global, {
   screen: { get: () => ({ width: N('viewport')[0], height: N('viewport')[1], availWidth: N('viewport')[0], availHeight: N('viewport')[1], colorDepth: 24, pixelDepth: 24 }), configurable: true },
   visualViewport: { get: () => ({ width: N('viewport')[0], height: N('viewport')[1], scale: 1, offsetLeft: 0, offsetTop: 0 }), configurable: true },
 });
-define('scrollTo', (x, y) => { if (typeof x === 'object') { y = x.top; x = x.left; } N('set_scroll', root()[ID], x, y); });
+define('scrollTo', (x, y) => { let b = 'auto'; if (x && typeof x === 'object') { b = x.behavior || 'auto'; y = x.top; x = x.left; } N('set_scroll', root()[ID], x, y, b); });
 define('scroll', global.scrollTo);
-define('scrollBy', (x, y) => { if (typeof x === 'object') { y = x.top; x = x.left; } const [cx, cy] = N('get_scroll', root()[ID]); N('set_scroll', root()[ID], cx + (x || 0), cy + (y || 0)); });
+define('scrollBy', (x, y) => { let b = 'auto'; if (x && typeof x === 'object') { b = x.behavior || 'auto'; y = x.top; x = x.left; } const [cx, cy] = N('get_scroll', root()[ID], true); N('set_scroll', root()[ID], cx + (x || 0), cy + (y || 0), b); });
 define('close', () => N('window_close'));
 define('focus', () => {}); define('blur', () => {});
 // Multi-window (A1): `open` asks the shell to create a window and returns a lightweight handle.

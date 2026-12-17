@@ -30,22 +30,36 @@ test('supported CSS produces no findings', () => {
   assert.deepEqual(lintCss(css), []);
 });
 
+test('modern CSS the engine now handles lints clean', () => {
+  const css = `
+    @property --angle { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+    .a { appearance: none; accent-color: oklch(60% 0.2 250); color-scheme: light dark; color: light-dark(#111, #eee); }
+    .b { width: calc(min(100%, 300px) - 2px); grid-template-columns: min(50%, 200px) 1fr; rotate: 0; }
+    .c { width: attr(data-w px, 10px); z-index: round(up, 2.4); height: calc(10px * sin(30deg)); }
+    .d { background: linear-gradient(red, blue); background-clip: text; -webkit-text-fill-color: transparent; mix-blend-mode: multiply; isolation: isolate; }
+    .e { text-decoration: underline wavy; text-decoration-thickness: 2px; text-underline-offset: 3px; -webkit-text-stroke: 1px red; }
+    .f { font-variant-numeric: tabular-nums; font-feature-settings: "ss01"; overflow-wrap: anywhere; hyphens: manual; vertical-align: middle; }
+    .g { resize: both; scroll-behavior: smooth; scrollbar-width: thin; scrollbar-color: #888 transparent; list-style: square inside; }
+    .h { border-image: linear-gradient(red, blue) 1; background-attachment: fixed; width: fit-content(300px); background-image: image-set(url(a.png) 1x); }
+    .i { will-change: transform; contain: paint; content-visibility: auto; transition-behavior: allow-discrete; outline-style: dashed; }`;
+  assert.deepEqual(messages(css).filter(m => !/"rotate"/.test(m)), []);
+});
+
 test('unsupported properties, values and at-rules are reported with line numbers', () => {
-  const f = lintCss('.a {\n  appearance: none;\n  colour: red;\n}\n.b { width: attr(data-w) }\n@property --x { syntax: "*"; }\n.c { width: calc(min(100%, 300px) - 2px); }\n.d { grid-template-columns: min(50%, 200px) 1fr }');
-  assert.deepEqual(f.map(x => x.line), [2, 3, 5, 6, 7, 8]);
-  assert.match(f[0].message, /appearance/);
-  assert.match(f[2].message, /attr\(\)/);
-  assert.match(f[3].message, /@property/);
-  assert.match(f[4].message, /min\(\) mixing/);
-  assert.match(f[5].message, /grid tracks/);
+  const f = lintCss('.a {\n  anchor-name: --x;\n  colour: red;\n}\n.b { top: anchor(--x bottom) }\n@scope (.card) { .x { color: red } }\n.c { perspective: 400px; }');
+  assert.deepEqual(f.map(x => x.line), [2, 3, 5, 6, 7]);
+  assert.match(f[0].message, /anchor positioning/);
+  assert.match(f[2].message, /anchor positioning/);
+  assert.match(f[3].message, /@scope/);
+  assert.match(f[4].message, /rendrix-scene/);
 });
 
 test('comments and strings do not confuse the linter', () => {
-  assert.deepEqual(messages('/* resize: none; */ .a { content: "x; resize: both" }'), []);
+  assert.deepEqual(messages('/* zoom: 2; */ .a { content: "x; zoom: 2" }'), []);
 });
 
 test('lintHtml checks <style> blocks and style attributes with page line numbers', () => {
-  const html = '<html>\n<head>\n<style>\n.a { resize: both }\n</style>\n</head>\n<body>\n<div style="colour: red; color: blue"></div>\n</body></html>';
+  const html = '<html>\n<head>\n<style>\n.a { zoom: 2 }\n</style>\n</head>\n<body>\n<div style="colour: red; color: blue"></div>\n</body></html>';
   const f = lintHtml(html);
   assert.deepEqual(f.map(x => x.line), [4, 8]);
 });
@@ -53,11 +67,11 @@ test('lintHtml checks <style> blocks and style attributes with page line numbers
 test('lintProjectCss walks css and html, skipping dist and dot-dirs', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-lint-'));
   try {
-    await writeFile(path.join(dir, 'styles.css'), '.a { resize: both }');
+    await writeFile(path.join(dir, 'styles.css'), '.a { zoom: 2 }');
     await writeFile(path.join(dir, 'index.html'), '<style>.b { colour: red }</style>');
     for (const d of ['dist', '.rendrix']) {
       await (await import('node:fs/promises')).mkdir(path.join(dir, d));
-      await writeFile(path.join(dir, d, 'x.css'), '.c { resize: both }');
+      await writeFile(path.join(dir, d, 'x.css'), '.c { zoom: 2 }');
     }
     const f = await lintProjectCss(dir);
     assert.deepEqual(f.map(x => x.file).sort(), ['index.html', 'styles.css']);

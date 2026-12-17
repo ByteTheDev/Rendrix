@@ -128,12 +128,15 @@ impl InlineContent {
             s.letter_spacing.to_bits().hash(&mut h);
             s.word_spacing.to_bits().hash(&mut h);
             (s.text_transform as u8).hash(&mut h);
+            s.font_features.hash(&mut h);
+            (s.hyphens as u8).hash(&mut h);
             hash_line_height(&s.line_height, &mut h);
         }
         let c = &self.container;
         (c.white_space as u8).hash(&mut h);
         (c.word_break as u8).hash(&mut h);
         (c.text_wrap_style as u8).hash(&mut h);
+        (c.overflow_wrap as u8).hash(&mut h);
         c.line_clamp.hash(&mut h);
         (c.text_align as u8).hash(&mut h);
         c.text_overflow_ellipsis.hash(&mut h);

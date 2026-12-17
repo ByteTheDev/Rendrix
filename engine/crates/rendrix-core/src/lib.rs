@@ -160,6 +160,8 @@ pub struct Engine {
     scrolls: Vec<ScrollInfo>,
     rects: HashMap<NodeId, [f32; 4]>,
     scroll: RefCell<HashMap<NodeId, (f32, f32)>>,
+    /// Smooth scrolls in flight: (from, to, start time).
+    scroll_anim: HashMap<NodeId, ((f32, f32), (f32, f32), f64)>,
     input_scroll: RefCell<HashMap<NodeId, f32>>,
     caret_epoch: f64,
     last_caret_visible: bool,
@@ -256,6 +258,7 @@ impl Engine {
             scrolls: Vec::new(),
             rects: HashMap::new(),
             scroll: RefCell::new(HashMap::new()),
+            scroll_anim: HashMap::new(),
             input_scroll: RefCell::new(HashMap::new()),
             caret_epoch: 0.0,
             last_caret_visible: false,
@@ -420,8 +423,58 @@ impl Engine {
     }
 
     pub fn set_scroll(&mut self, id: NodeId, x: f32, y: f32) {
+        self.scroll_anim.remove(&id);
         self.scroll.borrow_mut().insert(id, (x.max(0.0), y.max(0.0)));
         self.force_repaint = true;
+    }
+
+    /// Duration of a smooth scroll, in seconds.
+    const SMOOTH_SCROLL: f64 = 0.3;
+
+    /// Scroll `id` to (x, y) with an eased animation (`behavior: 'smooth'`).
+    pub fn smooth_scroll_to(&mut self, id: NodeId, x: f32, y: f32) {
+        let from = self.get_scroll(id);
+        let max = self.scrolls.iter().find(|s| s.node == id).map(|s| (s.max_x, s.max_y)).unwrap_or((0.0, 0.0));
+        let to = (x.clamp(0.0, max.0), y.clamp(0.0, max.1));
+        if from == to {
+            self.scroll_anim.remove(&id);
+            return;
+        }
+        self.scroll.borrow_mut().insert(id, from);
+        self.scroll_anim.insert(id, (from, to, self.now));
+        self.force_repaint = true;
+    }
+
+    /// Where `id` is headed: the end of a running smooth scroll, else its current offset.
+    pub fn scroll_target(&self, id: NodeId) -> (f32, f32) {
+        self.scroll_anim.get(&id).map(|a| a.1).unwrap_or_else(|| self.get_scroll(id))
+    }
+
+    /// True when `scroll-behavior: smooth` applies to programmatic scrolls of `id`.
+    pub fn prefers_smooth_scroll(&self, id: NodeId) -> bool {
+        self.style_of(id).is_some_and(|s| s.scroll_behavior == rendrix_css::ScrollBehavior::Smooth)
+    }
+
+    /// Advances smooth scrolls; true while any is still running.
+    fn tick_scroll(&mut self, now: f64) -> bool {
+        if self.scroll_anim.is_empty() {
+            return false;
+        }
+        let mut done = Vec::new();
+        for (id, (from, to, start)) in &self.scroll_anim {
+            let t = ((now - start) / Self::SMOOTH_SCROLL).clamp(0.0, 1.0) as f32;
+            // Ease-in-out cubic.
+            let e = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
+            self.scroll.borrow_mut().insert(*id, (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e));
+            if t >= 1.0 {
+                done.push(*id);
+            }
+        }
+        for id in done {
+            self.scroll_anim.remove(&id);
+        }
+        self.force_repaint = true;
+        !self.scroll_anim.is_empty()
     }
 
     pub fn get_scroll(&self, id: NodeId) -> (f32, f32) {
@@ -569,7 +622,8 @@ impl Engine {
             }
         }
         self.stats.last_style_micros = t0.elapsed().as_micros() as u64;
-        let animating = self.tick_motion(now) || !self.anim.is_empty();
+        let scrolling = self.tick_scroll(now);
+        let animating = self.tick_motion(now) || !self.anim.is_empty() || scrolling;
 
         // Caret blink toggles need a repaint without any DOM change.
         let caret_state = self.focused_text_control().is_some() && self.caret_visible();
@@ -1164,6 +1218,7 @@ impl Engine {
             let nx = (cx + dx).clamp(0.0, s.max_x);
             let ny = (cy + dy).clamp(0.0, s.max_y);
             if (nx, ny) != (cx, cy) {
+                self.scroll_anim.remove(&s.node);
                 self.scroll.borrow_mut().insert(s.node, (nx, ny));
                 self.force_repaint = true;
                 return true;
@@ -1389,6 +1444,11 @@ impl Engine {
             rendrix_css::BorderStyle::Dashed => "dashed",
             rendrix_css::BorderStyle::Dotted => "dotted",
             rendrix_css::BorderStyle::Double => "double",
+            rendrix_css::BorderStyle::Groove => "groove",
+            rendrix_css::BorderStyle::Ridge => "ridge",
+            rendrix_css::BorderStyle::Inset => "inset",
+            rendrix_css::BorderStyle::Outset => "outset",
+            rendrix_css::BorderStyle::Auto => "auto",
         };
         let object_fit = match s.object_fit {
             rendrix_css::ObjectFit::Fill => "fill",
@@ -1676,15 +1736,13 @@ impl Engine {
             "border-bottom-right-radius" => dim(s.border_radius[2]),
             "border-bottom-left-radius" => dim(s.border_radius[3]),
             "outline-width" => px(s.outline_width),
-            "outline-style" => {
-                if s.outline_width <= 0.0 { "none".into() } else { "solid".into() }
-            }
+            "outline-style" => border_style(s.outline_style).into(),
             "outline-color" => color(s.outline_color),
             "outline-offset" => px(s.outline_offset),
             "outline" => format!(
                 "{} {} {}",
                 px(s.outline_width),
-                if s.outline_width <= 0.0 { "none" } else { "solid" },
+                border_style(s.outline_style),
                 color(s.outline_color),
             ),
             "z-index" => s.z_index.map(|z| z.to_string()).unwrap_or_else(|| "auto".into()),

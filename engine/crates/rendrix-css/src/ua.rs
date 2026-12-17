@@ -62,7 +62,10 @@ input[type="button"], input[type="submit"], input[type="reset"] { width: auto; }
 input[type="checkbox"], input[type="radio"] { min-height: 0; }
 input[type="radio"] { border-radius: 50%; }
 input[type="range"], input[type="range"]:disabled { width: auto; height: auto; inline-size: 129px; block-size: 16px; min-height: 0; padding: 0; margin: 2px; border: 0; background-color: transparent; cursor: default; }
-ul, ol, menu { list-style: disc; }
+ul, menu { list-style-type: disc; }
+ol { list-style-type: decimal; }
+ul ul, ol ul, menu ul, ul menu { list-style-type: circle; }
+ul ul ul, ul ol ul, ol ul ul, ol ol ul { list-style-type: square; }
 label { cursor: default; }
 [dir="rtl" i] { direction: rtl; }
 [dir="ltr" i] { direction: ltr; }

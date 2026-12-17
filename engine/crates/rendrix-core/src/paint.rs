@@ -3,7 +3,7 @@
 use crate::boxtree::ANON;
 use crate::Engine;
 use rendrix_css::animation::{mat_apply, mat_invert, mat_mul, transform_matrix, Matrix, IDENTITY};
-use rendrix_css::{BackgroundImage, BackgroundRepeat, BackgroundSize, BorderStyle, RadialSize, ClipPath, Color, ComputedStyle, Dim, ObjectFit, Overflow, PointerEvents, Position, Visibility, WhiteSpace};
+use rendrix_css::{BackgroundClip, BackgroundImage, BackgroundRepeat, BackgroundSize, BorderStyle, RadialSize, ClipPath, Color, ComputedStyle, Dim, ObjectFit, Overflow, PointerEvents, Position, Visibility, WhiteSpace};
 use rendrix_dom::NodeId;
 use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, Gradient, GradientShape, ImageItem, Item, LayerInfo, MaskInfo, RectItem, Scene3DItem, ShadowItem, TextItem};
 use rendrix_layout::{BoxLayout, InlineContent, InlineRun, LayoutKind, LayoutNode, LayoutResult};
@@ -73,6 +73,8 @@ pub(crate) struct Painter<'a> {
     clips: Vec<[f32; 4]>,
     skip_body_bg: Option<NodeId>,
     root: NodeId,
+    /// Painting the glyph mask for `background-clip: text`: text shadows are left out.
+    text_mask: bool,
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -244,7 +246,7 @@ fn clamp_content(content: &Arc<InlineContent>, max_width: f32, engine: &Engine) 
 impl<'a> Painter<'a> {
     pub fn new(engine: &'a Engine, res: &'a LayoutResult, list: DisplayList, root: NodeId) -> Self {
         let (list_w, list_h) = (list.width, list.height);
-        Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root }
+        Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root, text_mask: false }
     }
 
     /// Paint the constraint-validation bubble: a soft-shadowed rounded surface in the app's own
@@ -436,9 +438,13 @@ impl<'a> Painter<'a> {
             || style.opacity < 1.0
             || !style.backdrop_filter.is_empty()
             || style.filter.iter().any(|o| !o.is_instance_foldable())
-            || polygon.is_some();
+            || polygon.is_some()
+            || style.mix_blend_mode != rendrix_css::BlendMode::Normal
+            || style.isolation;
         if needs_layer {
             self.list.push(Item::PushLayer(LayerInfo {
+                blend: style.mix_blend_mode,
+                isolate: style.isolation,
                 rect,
                 mask,
                 radius: resolve_radii(&style, b.width, b.height)[0],
@@ -467,6 +473,9 @@ impl<'a> Painter<'a> {
         }
         if visible {
             self.paint_self(node, &style, &b, rect);
+            if style.background_clip.contains(&rendrix_css::BackgroundClip::Text) {
+                self.paint_text_clipped_background(node, &style, &b, rect, origin);
+            }
         }
         if is_real {
             self.add_hit(node.id as NodeId, rect, &style);
@@ -489,11 +498,13 @@ impl<'a> Painter<'a> {
             }
         }
 
-        if visible && style.outline_width > 0.0 && !style.outline_color.is_transparent() {
+        if visible && style.outline_width > 0.0 && !style.outline_color.is_transparent() && !matches!(style.outline_style, BorderStyle::None | BorderStyle::Hidden) {
             let o = style.outline_offset + style.outline_width / 2.0;
             let r = [x - o - style.outline_width / 2.0, y - o - style.outline_width / 2.0, b.width + 2.0 * o + style.outline_width, b.height + 2.0 * o + style.outline_width];
             let radii = resolve_radii(&style, b.width, b.height).map(|v| v + o + style.outline_width / 2.0);
-            self.list.push(Item::Rect(RectItem { rect: r, radii, fill: Fill::None, border: Some(Border::solid([style.outline_width; 4], style.outline_color)) }));
+            let s = [style.outline_style; 4];
+            let border = Border { widths: [style.outline_width; 4], colors: shaded_border_colors(s, [style.outline_color; 4]), styles: s.map(border_style_code) };
+            self.list.push(Item::Rect(RectItem { rect: r, radii, fill: Fill::None, border: Some(border) }));
         }
 
         for p in pops.into_iter().rev() {
@@ -527,25 +538,30 @@ impl<'a> Painter<'a> {
         // Canvas background propagation: the root/body background is painted by the viewport.
         let propagated = id == self.root as u64 || Some(id as NodeId) == self.skip_body_bg;
         let has_border = style.border_width.iter().any(|w| *w > 0.0) && style.border_style.iter().any(|s| !matches!(s, BorderStyle::None | BorderStyle::Hidden));
-        let border = if has_border {
-            let style_code = |s: BorderStyle| match s {
-                BorderStyle::Dashed => 1u8,
-                BorderStyle::Dotted => 2,
-                BorderStyle::Double => 3,
-                _ => 0,
-            };
+        // A ready `border-image` replaces the border's styles (a failed one falls back to them).
+        let border_image = self.border_image_ready(style);
+        let border = if has_border && !border_image {
             Some(Border {
                 widths: style.border_width,
-                colors: style.border_color,
-                styles: style.border_style.map(style_code),
+                colors: shaded_border_colors(style.border_style, style.border_color),
+                styles: style.border_style.map(border_style_code),
             })
         } else {
             None
         };
+        let colour_clip = layer_of(&style.background_clip, style.background_images.len().max(1) - 1, BackgroundClip::BorderBox);
         if !propagated {
-            let fill = if Self::color_visible(style.background_color) { Fill::Solid(style.background_color) } else { Fill::None };
-            if !matches!(fill, Fill::None) || border.is_some() {
-                self.list.push(Item::Rect(RectItem { rect, radii, fill, border }));
+            let fill = if Self::color_visible(style.background_color) && colour_clip != BackgroundClip::Text { Fill::Solid(style.background_color) } else { Fill::None };
+            if colour_clip == BackgroundClip::BorderBox || matches!(fill, Fill::None) {
+                if !matches!(fill, Fill::None) || border.is_some() {
+                    self.list.push(Item::Rect(RectItem { rect, radii, fill, border }));
+                }
+            } else {
+                let (inner, inner_radii) = clip_box(colour_clip, style, rect, radii);
+                self.list.push(Item::Rect(RectItem { rect: inner, radii: inner_radii, fill, border: None }));
+                if border.is_some() {
+                    self.list.push(Item::Rect(RectItem { rect, radii, fill: Fill::None, border }));
+                }
             }
         } else if border.is_some() {
             self.list.push(Item::Rect(RectItem { rect, radii, fill: Fill::None, border }));
@@ -564,11 +580,44 @@ impl<'a> Painter<'a> {
             ([px, py, pw, ph], radii)
         };
         // CSS paints the first layer on top, so draw the list back to front.
+        // `background-blend-mode` blends each layer with the ones beneath it (and the colour)
+        // inside an isolated group, so the element's backdrop is left out.
+        let blending = style.background_blend_mode.iter().any(|m| *m != rendrix_css::BlendMode::Normal) && !style.background_images.is_empty();
+        if blending {
+            self.list.push(Item::PushLayer(LayerInfo { rect, opacity: 1.0, isolate: true, ..Default::default() }));
+        }
         for (li, img) in style.background_images.iter().enumerate().rev() {
-            match img {
-                BackgroundImage::Url(url) => self.paint_background_image(url, style, li, area, img_radii),
-                _ => self.paint_gradient_layer(img, style, li, area, img_radii),
+            let clip = layer_of(&style.background_clip, li, BackgroundClip::BorderBox);
+            if clip == BackgroundClip::Text {
+                continue;
             }
+            let mode = layer_of(&style.background_blend_mode, li, rendrix_css::BlendMode::Normal);
+            if blending && mode != rendrix_css::BlendMode::Normal {
+                self.list.push(Item::PushLayer(LayerInfo { rect, opacity: 1.0, blend: mode, ..Default::default() }));
+            }
+            let (la, lr) = if clip == BackgroundClip::ContentBox && !propagated { clip_box(clip, style, rect, radii) } else { (area, img_radii) };
+            // `background-attachment: fixed`: the layer is sized and positioned against the
+            // viewport, then clipped to the box, so it stays put while the page scrolls.
+            let fixed = layer_of(&style.background_attachment, li, rendrix_css::BackgroundAttachment::Scroll) == rendrix_css::BackgroundAttachment::Fixed;
+            let (la, lr) = if fixed {
+                self.list.push(Item::PushClip { rect: la, radius: lr[0].max(0.0) });
+                ([0.0, 0.0, self.list.width, self.list.height], [0.0; 4])
+            } else {
+                (la, lr)
+            };
+            match img {
+                BackgroundImage::Url(url) => self.paint_background_image(url, style, li, la, lr),
+                _ => self.paint_gradient_layer(img, style, li, la, lr),
+            }
+            if fixed {
+                self.list.push(Item::PopClip);
+            }
+            if blending && mode != rendrix_css::BlendMode::Normal {
+                self.list.push(Item::PopLayer);
+            }
+        }
+        if blending {
+            self.list.push(Item::PopLayer);
         }
         for sh in style.box_shadow.iter().filter(|s| s.inset) {
             if Self::color_visible(sh.color) {
@@ -582,6 +631,224 @@ impl<'a> Painter<'a> {
                     hole: [inner[0] + sh.dx + sh.spread, inner[1] + sh.dy + sh.spread, inner[2] - 2.0 * sh.spread, inner[3] - 2.0 * sh.spread],
                 }));
             }
+        }
+        if border_image {
+            self.paint_border_image(style, rect);
+        }
+    }
+
+    /// True when the box has a `border-image` source that can paint now.
+    fn border_image_ready(&self, style: &ComputedStyle) -> bool {
+        match &style.border_image.source {
+            None => false,
+            Some(BackgroundImage::Url(u)) => self.engine.image_entry(u).is_some_and(|i| i.width > 0 && i.height > 0),
+            Some(_) => true,
+        }
+    }
+
+    /// `border-image`: the source cut into nine slices by `border-image-slice`, drawn into the
+    /// border area (grown by `border-image-outset`, sized by `border-image-width`). Edges and
+    /// the middle stretch, repeat, round or space per `border-image-repeat`; the middle draws
+    /// only with `fill`. Gradients paint across the whole area, masked to the same regions.
+    fn paint_border_image(&mut self, style: &ComputedStyle, rect: [f32; 4]) {
+        use rendrix_css::{BorderImageRepeat as R, BorderImageValue as V};
+        let bi = &style.border_image;
+        let Some(src) = &bi.source else { return };
+        let bw = style.border_width;
+        let outset: [f32; 4] = std::array::from_fn(|i| match bi.outset[i] {
+            V::Number(n) => n * bw[i],
+            V::Dim(d) => d.resolve(0.0).unwrap_or(0.0),
+            V::Auto => 0.0,
+        });
+        let outer = [rect[0] - outset[3], rect[1] - outset[0], rect[2] + outset[1] + outset[3], rect[3] + outset[0] + outset[2]];
+        if outer[2] <= 0.0 || outer[3] <= 0.0 {
+            return;
+        }
+        let (image, iw, ih) = match src {
+            BackgroundImage::Url(u) => match self.engine.image_entry(u) {
+                Some(e) => (Some(e.id), e.width as f32, e.height as f32),
+                None => return,
+            },
+            _ => (None, outer[2], outer[3]),
+        };
+        // Slices in source pixels: top/bottom against the height, left/right against the width.
+        let along = |i: usize| if i % 2 == 0 { ih } else { iw };
+        let slice: [f32; 4] = std::array::from_fn(|i| {
+            let v = match bi.slice[i] {
+                V::Number(n) => n,
+                V::Dim(d) => d.resolve(along(i)).unwrap_or(0.0),
+                V::Auto => 0.0,
+            };
+            v.clamp(0.0, along(i))
+        });
+        let mut width: [f32; 4] = std::array::from_fn(|i| match bi.width[i] {
+            V::Number(n) => n * bw[i],
+            V::Dim(d) => d.resolve(if i % 2 == 0 { outer[3] } else { outer[2] }).unwrap_or(0.0),
+            V::Auto => slice[i],
+        });
+        // Opposite widths that overlap scale down together.
+        let f = (outer[2] / (width[1] + width[3]).max(1e-3)).min(outer[3] / (width[0] + width[2]).max(1e-3)).min(1.0);
+        width = width.map(|w| w * f);
+        let sx = [0.0, slice[3], (iw - slice[1]).max(slice[3]), iw];
+        let sy = [0.0, slice[0], (ih - slice[2]).max(slice[0]), ih];
+        let dx = [outer[0], outer[0] + width[3], outer[0] + outer[2] - width[1], outer[0] + outer[2]];
+        let dy = [outer[1], outer[1] + width[0], outer[1] + outer[3] - width[2], outer[1] + outer[3]];
+        // Tile positions and size along one axis for a region of length `len` filled with a
+        // tile of natural length `tile`.
+        let tiles = |mode: R, start: f32, len: f32, tile: f32| -> Vec<(f32, f32)> {
+            if len <= 0.0 {
+                return vec![];
+            }
+            if tile <= 0.0 || mode == R::Stretch {
+                return vec![(start, len)];
+            }
+            match mode {
+                R::Round => {
+                    let n = (len / tile).round().max(1.0);
+                    (0..n as usize).map(|k| (start + k as f32 * len / n, len / n)).collect()
+                }
+                R::Space => {
+                    let n = (len / tile).floor();
+                    if n < 1.0 {
+                        return vec![];
+                    }
+                    let gap = (len - n * tile) / (n + 1.0);
+                    (0..n as usize).map(|k| (start + gap + k as f32 * (tile + gap), tile)).collect()
+                }
+                _ => {
+                    // Repeat: centred, clipped at both ends.
+                    let n = (len / tile).ceil() as i32 | 1;
+                    let first = start + (len - n as f32 * tile) / 2.0;
+                    (0..n).map(|k| (first + k as f32 * tile, tile)).collect()
+                }
+            }
+        };
+        for j in 0..3 {
+            for i in 0..3 {
+                if i == 1 && j == 1 && !bi.fill {
+                    continue;
+                }
+                let d = [dx[i], dy[j], dx[i + 1] - dx[i], dy[j + 1] - dy[j]];
+                let sr = [sx[i], sy[j], sx[i + 1] - sx[i], sy[j + 1] - sy[j]];
+                if d[2] <= 0.0 || d[3] <= 0.0 || sr[2] <= 0.0 || sr[3] <= 0.0 {
+                    continue;
+                }
+                self.list.push(Item::PushClip { rect: d, radius: 0.0 });
+                match image {
+                    Some(img) => {
+                        // Edge tiles keep the source's aspect at the edge's thickness; the middle
+                        // takes its scale from the top and left edges.
+                        let scale_x = if j == 1 && i != 1 { d[2] / sr[2] } else if i == 1 && j != 1 { d[3] / sr[3] } else if width[0] > 0.0 && slice[0] > 0.0 { width[0] / slice[0] } else { d[3] / sr[3] };
+                        let scale_y = if i == 1 && j != 1 { d[3] / sr[3] } else if j == 1 && i != 1 { d[2] / sr[2] } else if width[3] > 0.0 && slice[3] > 0.0 { width[3] / slice[3] } else { d[2] / sr[2] };
+                        let xs = if i == 1 { tiles(bi.repeat[0], d[0], d[2], sr[2] * scale_x) } else { vec![(d[0], d[2])] };
+                        let ys = if j == 1 { tiles(bi.repeat[1], d[1], d[3], sr[3] * scale_y) } else { vec![(d[1], d[3])] };
+                        let uv = [sr[0] / iw, sr[1] / ih, sr[2] / iw, sr[3] / ih];
+                        for &(y, h) in &ys {
+                            for &(x, w) in &xs {
+                                self.list.push(Item::Image(ImageItem { image: img, rect: [x, y, w, h], radii: [0.0; 4], uv }));
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(g) = resolve_gradient(src, outer) {
+                            self.list.push(Item::Rect(RectItem { rect: outer, radii: [0.0; 4], fill: Fill::Gradient(g), border: None }));
+                        }
+                    }
+                }
+                self.list.push(Item::PopClip);
+            }
+        }
+    }
+
+    /// `background-clip: text`: the background layers that clip to text, painted through a
+    /// mask of the element's glyphs (its own text and its descendants'). The mask is the
+    /// normal paint of the content with everything but text dropped and the text made opaque;
+    /// the background composites onto it with `source-in`.
+    fn paint_text_clipped_background(&mut self, node: &LayoutNode, style: &ComputedStyle, b: &BoxLayout, rect: [f32; 4], origin: (f32, f32)) {
+        let radii = resolve_radii(style, b.width, b.height);
+        let (hits, scrolls) = (self.hits.len(), self.scrolls.len());
+        self.list.push(Item::PushLayer(LayerInfo { rect, opacity: 1.0, isolate: true, ..Default::default() }));
+        let start = self.list.items.len();
+        let was = std::mem::replace(&mut self.text_mask, true);
+        self.paint_content(node, style, b, rect, true);
+        self.paint_children(node, style, b, rect, origin);
+        self.text_mask = was;
+        self.hits.truncate(hits);
+        self.scrolls.truncate(scrolls);
+        let painted = self.list.items.split_off(start);
+        for item in painted {
+            match item {
+                Item::Text(t) => self.list.push(Item::Text(TextItem { content: Arc::new(opaque_text(&t.content)), ..t })),
+                Item::PushClip { .. } | Item::PushEllipseClip { .. } | Item::PopClip | Item::PushTransform(_) | Item::PopTransform => self.list.push(item),
+                _ => {}
+            }
+        }
+        self.list.push(Item::PushLayer(LayerInfo { rect, opacity: 1.0, blend: rendrix_css::BlendMode::SourceIn, ..Default::default() }));
+        let n = style.background_images.len();
+        if layer_of(&style.background_clip, n.max(1) - 1, BackgroundClip::BorderBox) == BackgroundClip::Text && Self::color_visible(style.background_color) {
+            self.list.push(Item::Rect(RectItem { rect, radii, fill: Fill::Solid(style.background_color), border: None }));
+        }
+        for (li, img) in style.background_images.iter().enumerate().rev() {
+            if layer_of(&style.background_clip, li, BackgroundClip::BorderBox) != BackgroundClip::Text {
+                continue;
+            }
+            match img {
+                BackgroundImage::Url(url) => self.paint_background_image(url, style, li, rect, radii),
+                _ => self.paint_gradient_layer(img, style, li, rect, radii),
+            }
+        }
+        self.list.push(Item::PopLayer);
+        self.list.push(Item::PopLayer);
+    }
+
+    /// `-webkit-text-stroke`: copies of the glyphs in the stroke colour, offset around a
+    /// circle of the stroke width, beneath the fill. With a transparent fill the glyph
+    /// interiors are erased again (`destination-out`), leaving outlined text.
+    fn paint_text_stroke(&mut self, style: &ComputedStyle, content: &Arc<InlineContent>, x: f32, y: f32, width: f32, rect: [f32; 4]) {
+        let w = style.text_stroke_width;
+        let stroke = style.text_stroke_color.unwrap_or(style.color);
+        if stroke.a <= 0.0 {
+            return;
+        }
+        let tinted = |c: Color| {
+            let runs = content
+                .runs
+                .iter()
+                .map(|r| {
+                    let mut s = (*r.style).clone();
+                    s.color = c;
+                    s.text_fill_color = None;
+                    s.text_decoration.underline = false;
+                    s.text_decoration.overline = false;
+                    s.text_decoration.line_through = false;
+                    InlineRun { text: r.text.clone(), style: Arc::new(s), node: r.node, is_break: r.is_break }
+                })
+                .collect();
+            let mut out = InlineContent::new(runs, content.container.clone());
+            out.float_wrap = content.float_wrap.clone();
+            Arc::new(out)
+        };
+        let fill = style.text_fill_color.unwrap_or(style.color);
+        let hollow = fill.a < 1.0;
+        let pad = w * 2.0 + style.font_size;
+        let area = [rect[0] - pad, rect[1] - pad, rect[2] + 2.0 * pad, rect[3] + 2.0 * pad];
+        if hollow {
+            self.list.push(Item::PushLayer(LayerInfo { rect: area, opacity: 1.0, isolate: true, ..Default::default() }));
+        }
+        let ring = tinted(stroke);
+        let steps = if w <= 1.5 { 8 } else { 16 };
+        // A real stroke is centred on the outline. Over an opaque fill only the outer half
+        // shows; hollow text loses the inner half to the erase, so reach the full width out.
+        let r = if hollow { w } else { w * 0.5 };
+        for k in 0..steps {
+            let a = std::f32::consts::TAU * k as f32 / steps as f32;
+            self.list.push(Item::Text(TextItem { content: ring.clone(), x: x + r * a.cos(), y: y + r * a.sin(), width }));
+        }
+        if hollow {
+            self.list.push(Item::PushLayer(LayerInfo { rect: area, opacity: 1.0, blend: rendrix_css::BlendMode::DestinationOut, ..Default::default() }));
+            self.list.push(Item::Text(TextItem { content: tinted(Color::WHITE), x, y, width }));
+            self.list.push(Item::PopLayer);
+            self.list.push(Item::PopLayer);
         }
     }
 
@@ -672,7 +939,7 @@ impl<'a> Painter<'a> {
                     // `text-shadow` renders as shadow-tinted copies beneath the text
                     // (blur softens through reduced alpha — a box-blur approximation).
                     for sh in style.text_shadow.iter().rev() {
-                        if sh.color.a <= 0.0 {
+                        if sh.color.a <= 0.0 || self.text_mask {
                             continue;
                         }
                         let dim = if sh.blur > 0.0 { 1.0 / (1.0 + sh.blur / 8.0) } else { 1.0 };
@@ -686,11 +953,15 @@ impl<'a> Painter<'a> {
                             .map(|r| {
                                 let mut s = (*r.style).clone();
                                 s.color = col;
+                                s.text_fill_color = None;
                                 InlineRun { text: r.text.clone(), style: Arc::new(s), node: r.node, is_break: r.is_break }
                             })
                             .collect::<Vec<_>>();
                         let shadow = Arc::new(InlineContent::new(runs, display_content.container.clone()));
                         self.list.push(Item::Text(TextItem { content: shadow, x: tx + sh.dx, y: content_y + sh.dy, width }));
+                    }
+                    if style.text_stroke_width > 0.0 && !self.text_mask {
+                        self.paint_text_stroke(style, &display_content, tx, content_y, width, rect);
                     }
                     self.list.push(Item::Text(TextItem { content: display_content.clone(), x: tx, y: content_y, width }));
                 }
@@ -814,7 +1085,7 @@ impl<'a> Painter<'a> {
                 }
                 let id = node.id as NodeId;
                 // Range track and thumb.
-                if let Some(range) = engine.doc.range_state(id) {
+                if let Some(range) = engine.doc.range_state(id).filter(|_| node.style.appearance != rendrix_css::Appearance::None) {
                     let disabled = engine.doc.has_attr(id, "disabled");
                     let accent = if disabled { Color::rgba(0.68, 0.68, 0.68, 1.0) } else { node.style.accent_color.unwrap_or(rendrix_css::DEFAULT_ACCENT) };
                     let rest = if node.style.color_scheme.is_dark(engine.dark) { Color::rgba(0.33, 0.33, 0.35, 1.0) } else { Color::rgba(0.82, 0.82, 0.84, 1.0) };
@@ -834,7 +1105,7 @@ impl<'a> Painter<'a> {
                     return;
                 }
                 // Checkbox / radio marks.
-                if engine.doc.tag(id) == Some("input") && engine.doc.is_checked(id) {
+                if engine.doc.tag(id) == Some("input") && engine.doc.is_checked(id) && node.style.appearance != rendrix_css::Appearance::None {
                     let ty = engine.doc.get_attr(id, "type").unwrap_or("").to_ascii_lowercase();
                     // AccentColorText: white on dark accents, black on light ones.
                     let accent = node.style.accent_color.unwrap_or(rendrix_css::DEFAULT_ACCENT);
@@ -910,7 +1181,7 @@ impl<'a> Painter<'a> {
         if pushed_clip {
             // Overlay scrollbar thumb.
             let scrollable_y = matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto);
-            if scrollable_y {
+            if scrollable_y && style.scrollbar_width != rendrix_css::ScrollbarWidth::None {
                 let inner = [rect[0] + b.border[3], rect[1] + b.border[0], rect[2] - b.border[1] - b.border[3], rect[3] - b.border[0] - b.border[2]];
                 let max_y = (b.content_height - inner[3]).max(0.0);
                 if max_y > 0.5 {
@@ -918,7 +1189,14 @@ impl<'a> Painter<'a> {
                     let track = inner[3] - 4.0;
                     let thumb = (inner[3] / b.content_height * track).clamp(24.0, track);
                     let ty = inner[1] + 2.0 + (sy / max_y) * (track - thumb);
-                    self.list.push(Item::Rect(RectItem { rect: [inner[0] + inner[2] - 8.0, ty, 6.0, thumb], radii: [3.0; 4], fill: Fill::Solid(Color::rgba(0.5, 0.5, 0.5, 0.55)), border: None }));
+                    // `scrollbar-width: thin` narrows the bar; `scrollbar-color` sets thumb and track.
+                    let w = if style.scrollbar_width == rendrix_css::ScrollbarWidth::Thin { 4.0 } else { 6.0 };
+                    let (thumb_c, track_c) = style.scrollbar_color.unwrap_or((Color::rgba(0.5, 0.5, 0.5, 0.55), Color::TRANSPARENT));
+                    let x = inner[0] + inner[2] - w - 2.0;
+                    if track_c.a > 0.0 {
+                        self.list.push(Item::Rect(RectItem { rect: [x, inner[1] + 2.0, w, track], radii: [w / 2.0; 4], fill: Fill::Solid(track_c), border: None }));
+                    }
+                    self.list.push(Item::Rect(RectItem { rect: [x, ty, w, thumb], radii: [w / 2.0; 4], fill: Fill::Solid(thumb_c), border: None }));
                 }
             }
             self.list.push(Item::PopClip);
@@ -980,6 +1258,60 @@ fn transformed_bounds(style: &ComputedStyle, ext: [f32; 4], rect: [f32; 4]) -> [
 }
 
 /// Layer `i`'s entry of a per-layer background list (CSS repeats the list as needed).
+/// Renderer code for a border style: 1 dashed, 2 dotted, 3 double, 0 solid (everything else).
+fn border_style_code(s: BorderStyle) -> u8 {
+    match s {
+        BorderStyle::Dashed => 1,
+        BorderStyle::Dotted => 2,
+        BorderStyle::Double => 3,
+        _ => 0,
+    }
+}
+
+/// `inset`/`outset`/`groove`/`ridge` as two-tone solid sides: the top and left darker for
+/// `inset`/`groove`, the bottom and right darker for `outset`/`ridge`.
+fn shaded_border_colors(styles: [BorderStyle; 4], colors: [Color; 4]) -> [Color; 4] {
+    let shade = |c: Color, k: f32| Color { r: c.r * k, g: c.g * k, b: c.b * k, a: c.a };
+    let mut out = colors;
+    for side in 0..4 {
+        let top_left = side == 0 || side == 3;
+        let dark = match styles[side] {
+            BorderStyle::Inset | BorderStyle::Groove => top_left,
+            BorderStyle::Outset | BorderStyle::Ridge => !top_left,
+            _ => continue,
+        };
+        out[side] = if dark { shade(colors[side], 0.55) } else { colors[side].lerp(Color { a: colors[side].a, ..Color::WHITE }, 0.25) };
+    }
+    out
+}
+
+/// The padding or content box of a border box (`background-clip`), with radii shrunk to match.
+fn clip_box(clip: BackgroundClip, style: &ComputedStyle, rect: [f32; 4], radii: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    let bw = style.border_width;
+    let pad = |i: usize, basis: f32| if clip == BackgroundClip::ContentBox { style.padding[i].resolve(basis).unwrap_or(0.0) } else { 0.0 };
+    let (t, r, bt, l) = (bw[0] + pad(0, rect[2]), bw[1] + pad(1, rect[2]), bw[2] + pad(2, rect[2]), bw[3] + pad(3, rect[2]));
+    let inner = [rect[0] + l, rect[1] + t, (rect[2] - l - r).max(0.0), (rect[3] - t - bt).max(0.0)];
+    let shrink = t.max(r).max(bt).max(l);
+    (inner, radii.map(|v| (v - shrink).max(0.0)))
+}
+
+/// The same text with every glyph opaque white: a coverage mask.
+fn opaque_text(content: &InlineContent) -> InlineContent {
+    let runs = content
+        .runs
+        .iter()
+        .map(|r| {
+            let mut s = (*r.style).clone();
+            s.color = Color::WHITE;
+            s.text_fill_color = None;
+            InlineRun { text: r.text.clone(), style: Arc::new(s), node: r.node, is_break: r.is_break }
+        })
+        .collect();
+    let mut out = InlineContent::new(runs, content.container.clone());
+    out.float_wrap = content.float_wrap.clone();
+    out
+}
+
 fn layer_of<T: Copy>(list: &[T], i: usize, default: T) -> T {
     if list.is_empty() {
         default

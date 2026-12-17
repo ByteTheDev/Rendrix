@@ -7,7 +7,7 @@
 
 use crate::table::{self, TableSlots};
 use crate::Engine;
-use rendrix_css::{Align, BorderCollapse, ComputedStyle, Dim, Display, GridLine, RepeatCount, TableLayout, TextAlign, TrackItem, TrackSize, WhiteSpace};
+use rendrix_css::{Align, BorderCollapse, Direction, ListStylePosition, Position, ComputedStyle, Dim, Display, GridLine, RepeatCount, TableLayout, TextAlign, TrackItem, TrackSize, WhiteSpace};
 use rendrix_dom::{NodeId, NodeKind};
 use rendrix_layout::{InlineContent, InlineRun, LayoutKind, LayoutNode};
 use std::collections::{HashMap, HashSet};
@@ -168,10 +168,22 @@ impl<'a> Builder<'a> {
         // A single-column cell's width belongs to its column (see `table::tracks`).
         let sized = style.display == Display::TableCell && style.width != Dim::Auto && slots.cells.get(&id).is_some_and(|c| c.columns == 1);
         let collapse = if style.display == Display::TableCell { self.collapsed_margins(table, id, style, &slots) } else { None };
-        if !slots.spanned && !sized && collapse.is_none() {
+        // `vertical-align: middle/bottom` on a cell: the cell still fills its row; its content
+        // is centred or bottom-aligned inside it, as a column flex container.
+        let valign = match style.vertical_align {
+            rendrix_css::VerticalAlign::Middle if style.display == Display::TableCell => Some(Align::Center),
+            rendrix_css::VerticalAlign::Bottom if style.display == Display::TableCell => Some(Align::FlexEnd),
+            _ => None,
+        };
+        if !slots.spanned && !sized && collapse.is_none() && valign.is_none() {
             return None;
         }
         let mut s = (**style).clone();
+        if let Some(a) = valign {
+            s.display = Display::Flex;
+            s.flex_direction = rendrix_css::FlexDirection::Column;
+            s.justify_content = a;
+        }
         if let Some(m) = collapse {
             s.margin = m.map(|v| Dim::Px(-v));
         }
@@ -496,17 +508,35 @@ impl<'a> Builder<'a> {
         // List marker.
         if doc.tag(parent) == Some("li") && !parent_style.list_style_none {
             if let Some(list) = doc.parent(parent) {
-                let marker = match doc.tag(list) {
+                let ordinal = match doc.tag(list) {
                     Some("ol") => {
                         let start: i32 = doc.get_attr(list, "start").and_then(|s| s.parse().ok()).unwrap_or(1);
                         let idx = doc.child_elements(list).take_while(|c| *c != parent).filter(|c| doc.tag(*c) == Some("li")).count() as i32;
-                        Some(format!("{}. ", start + idx))
+                        let reversed = doc.has_attr(list, "reversed");
+                        let value: Option<i32> = doc.get_attr(parent, "value").and_then(|s| s.parse().ok());
+                        Some(value.unwrap_or(if reversed { start - idx } else { start + idx }))
                     }
-                    Some("ul") | Some("menu") => Some("\u{2022} ".to_string()),
+                    Some("ul") | Some("menu") => Some(doc.child_elements(list).take_while(|c| *c != parent).filter(|c| doc.tag(*c) == Some("li")).count() as i32 + 1),
                     _ => None,
                 };
-                if let Some(m) = marker {
-                    items.push(Item::Run(InlineRun { text: m, style: parent_style.clone(), node: parent as u64, is_break: false }));
+                if let Some(m) = ordinal.and_then(|n| parent_style.list_style_type.marker(n)) {
+                    if parent_style.list_style_position == ListStylePosition::Inside || flex {
+                        items.push(Item::Run(InlineRun { text: m, style: parent_style.clone(), node: parent as u64, is_break: false }));
+                    } else {
+                        // An outside marker hangs in the item's start gutter, top-aligned with its first line.
+                        let mut ms = ComputedStyle::inherit_from(parent_style);
+                        ms.display = Display::Block;
+                        ms.position = Position::Absolute;
+                        ms.white_space = WhiteSpace::Pre;
+                        ms.text_align = TextAlign::Right;
+                        let rtl = parent_style.direction == Direction::Rtl;
+                        let auto = Dim::Auto;
+                        ms.inset = [parent_style.padding[0], if rtl { auto } else { Dim::Percent(100.0) }, auto, if rtl { Dim::Percent(100.0) } else { auto }];
+                        let ms = Arc::new(ms);
+                        let run = InlineRun { text: m, style: ms.clone(), node: parent as u64, is_break: false };
+                        let content = Arc::new(InlineContent::new(vec![run], ms.clone()));
+                        items.push(Item::Block(LayoutNode { id: anon_id(parent as u64, 252), style: ms, kind: LayoutKind::Text(content), children: vec![] }));
+                    }
                 }
             }
         }
@@ -558,7 +588,20 @@ impl<'a> Builder<'a> {
                     if inline_flow {
                         self.collect(c, &cs, false, items);
                     } else if matches!(cs.display, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid) {
-                        if let Some(n) = self.build_box_cached(c) {
+                        if let Some(mut n) = self.build_box_cached(c) {
+                            // Atomic inlines sit in a centred flex row; `vertical-align` picks
+                            // their own cross-axis placement in it.
+                            let align = match cs.vertical_align {
+                                rendrix_css::VerticalAlign::Top | rendrix_css::VerticalAlign::TextTop => Some(Align::FlexStart),
+                                rendrix_css::VerticalAlign::Bottom | rendrix_css::VerticalAlign::TextBottom => Some(Align::FlexEnd),
+                                rendrix_css::VerticalAlign::Middle => Some(Align::Center),
+                                _ => None,
+                            };
+                            if let Some(a) = align {
+                                let mut s = (*n.style).clone();
+                                s.align_self = a;
+                                n.style = Arc::new(s);
+                            }
                             items.push(Item::Atomic(n));
                         }
                     } else if let Some(n) = self.build_box_cached(c) {

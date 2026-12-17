@@ -187,7 +187,7 @@ pub fn parse_length(s: &str, cx: &LengthContext) -> Option<Dim> {
 }
 
 /// Parse a `width`/`height`/`min-*`/`max-*` value: a length, `auto`, or the `fit-content`
-/// keyword (the `fit-content(<length>)` function form is not supported).
+/// keyword (`width` handles the `fit-content(<length>)` function form itself).
 pub fn parse_size(s: &str, cx: &LengthContext) -> Option<Dim> {
     if s.trim().eq_ignore_ascii_case("fit-content") {
         return Some(Dim::FitContent);

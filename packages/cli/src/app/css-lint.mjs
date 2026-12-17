@@ -13,85 +13,49 @@ const SUPPORTED = new Set(JSON.parse(readFileSync(path.join(here, 'css-support.j
 
 /** Advice for unsupported properties people (and agents) reach for most. */
 const PROPERTY_HINTS = {
-  'font-variant-numeric': 'use a font whose digits are already tabular, e.g. font-family: var(--font-mono).',
-  'font-feature-settings': 'OpenType features are not applied; pick a font cut that has the glyphs you want.',
-  'font-variant': 'not available.',
-  'font-display': 'only meaningful inside @font-face, where it is accepted and ignored.',
-  appearance: 'form controls already draw from their own CSS; remove it.',
-  '-webkit-appearance': 'form controls already draw from their own CSS; remove it.',
-  '-moz-appearance': 'form controls already draw from their own CSS; remove it.',
-  'outline-style': 'use the outline shorthand: outline: 2px solid <color>.',
-  'text-decoration-color': 'underlines use currentColor; wrap the text in a span with that color.',
-  'text-decoration-thickness': 'not available.',
-  'text-underline-offset': 'not available; draw the line with border-bottom and padding-bottom instead.',
-  'accent-color': 'style the control yourself (see .check / .switch in rendrix/ui).',
-  'scroll-behavior': 'not available; scrolling is immediate.',
-  'mix-blend-mode': 'blend modes are not available; use opacity or a color-mix() colour.',
-  'background-blend-mode': 'blend modes are not available; pre-mix the colours with color-mix().',
-  isolation: 'not needed: there are no blend modes.',
-  'background-clip': 'gradient text (background-clip: text) is not available; use a solid color.',
-  '-webkit-background-clip': 'gradient text is not available; use a solid color.',
-  '-webkit-text-fill-color': 'use color.',
-  'text-stroke': 'not available.',
-  '-webkit-text-stroke': 'not available.',
-  'will-change': 'not needed; remove it.',
-  'contain': 'not needed; remove it.',
-  'content-visibility': 'not needed; remove it.',
-  resize: 'textareas do not resize by dragging.',
-  'hyphens': 'not available.',
-  'overflow-wrap': 'use word-break: break-word.',
-  'word-wrap': 'use word-break: break-word.',
-  'vertical-align': 'align inline content with flexbox (align-items) instead.',
-  'list-style-position': 'not available.',
-  'transition-behavior': 'not available.',
-  'background-attachment': 'backgrounds scroll with their box.',
-  'border-image': 'not available; use a gradient background with padding as the "border".',
-  'scrollbar-width': 'scrollbars are drawn by the engine; not configurable.',
-  'scrollbar-color': 'scrollbars are drawn by the engine; not configurable.',
+  'shape-outside': 'floats wrap as rectangles; not available.',
+  'initial-letter': 'not available; wrap the first letter in a span with a larger font-size and float: left.',
+  perspective: '3D transforms are flattened; use rendrix-scene for real 3D.',
+  'backface-visibility': '3D transforms are flattened; use rendrix-scene for real 3D.',
+  'transform-style': '3D transforms are flattened; use rendrix-scene for real 3D.',
+  'anchor-name': 'anchor positioning is not available; position the popover from script (getBoundingClientRect).',
+  'position-anchor': 'anchor positioning is not available; position the popover from script (getBoundingClientRect).',
+  'position-area': 'anchor positioning is not available; position the popover from script (getBoundingClientRect).',
+  'view-transition-name': 'view transitions are not available; animate with transitions or @keyframes.',
+  'scroll-snap-type': 'scroll snapping is not available.',
+  'scroll-snap-align': 'scroll snapping is not available.',
+  'animation-timeline': 'scroll-driven animations are not available; drive them from a scroll listener.',
+  'scroll-timeline': 'scroll-driven animations are not available; drive them from a scroll listener.',
+  'view-timeline': 'scroll-driven animations are not available; drive them from a scroll listener.',
+  zoom: 'use transform: scale() or change font-size.',
+  'field-sizing': 'not available; size the control with width/height.',
+  'interpolate-size': 'not available; transition max-height or grid-template-rows (0fr → 1fr) instead.',
+  'font-variation-settings': 'variable-font axes are not applied; use font-weight / font-stretch.',
+  'box-decoration-break': 'not available.',
+  'offset-path': 'motion paths are not available; animate transform instead.',
+  'text-box-trim': 'not available; tune line-height and padding.',
+  'text-box': 'not available; tune line-height and padding.',
+  'mask-size': 'mask-image covers the box; set its size inside the gradient instead.',
+  'mask-position': 'mask-image covers the box; set its position inside the gradient instead.',
+  'mask-repeat': 'mask-image covers the box once.',
 };
 
 const FONT_FACE_DESCRIPTORS = new Set(['font-family', 'src', 'font-weight', 'font-style', 'font-display', 'unicode-range', 'font-stretch', 'ascent-override', 'descent-override', 'line-gap-override', 'size-adjust']);
 // Properties that change nothing a person could see in a Rendrix window (rendering hints,
 // browser chrome, print). Ignored silently so the lint only flags declarations that matter.
 const NO_VISIBLE_EFFECT = new Set([
-  '-webkit-font-smoothing', '-moz-osx-font-smoothing', 'font-smooth', 'text-rendering', 'color-scheme',
-  'will-change', 'contain', 'speak', 'print-color-adjust', '-webkit-print-color-adjust',
-  '-webkit-tap-highlight-color', 'overscroll-behavior', '-webkit-text-size-adjust',
+  'speak', 'image-rendering', 'font-optical-sizing', 'font-synthesis', 'font-size-adjust', 'unicode-bidi',
+  'widows', 'orphans', 'math-style', 'caret-shape', 'margin-trim', 'text-justify', 'line-break', 'print-color-adjust', '-webkit-print-color-adjust',
+  '-webkit-text-size-adjust',
   'text-size-adjust', 'forced-color-adjust', 'page-break-inside', 'break-inside',
 ]);
-const SUPPORTED_AT_RULES = new Set(['media', 'supports', 'layer', 'container', 'keyframes', '-webkit-keyframes', 'font-face', 'import', 'charset']);
+const SUPPORTED_AT_RULES = new Set(['media', 'supports', 'layer', 'container', 'keyframes', '-webkit-keyframes', 'font-face', 'import', 'charset', 'property']);
 const SUPPORTED_PSEUDO_ELEMENTS = new Set(['before', 'after', 'placeholder', 'selection']);
 
 /** Value-level gaps: a regex over the declaration value, with the advice. */
 const VALUE_CHECKS = [
-  { re: /\battr\(/, msg: 'attr() is not available outside content; set the value from script.' },
-  { re: /\b(-webkit-)?image-set\(/, msg: 'image-set() is not available; use url().' },
-  { re: /\bcross-fade\(/, msg: 'cross-fade() is not available.' },
-  { re: /\b(light-dark)\(/, msg: 'light-dark() is not available; use @media (prefers-color-scheme: dark).' },
-  { re: /\bfit-content\(/, msg: 'the fit-content() function is not available; use the fit-content keyword.' },
-  { re: /\b(sin|cos|tan|round|mod|rem|abs|sign|pow|sqrt|hypot|exp|log)\(/, msg: 'CSS math functions other than calc(), min(), max() and clamp() are not available.' },
+  { re: /\b(anchor|anchor-size)\(/, msg: 'anchor positioning is not available; position it from script.' },
 ];
-
-/** min()/max()/clamp() mixing % with absolute lengths resolve at layout time, but only as the
- *  whole value of a box property: not nested inside calc() or another function, not in grid tracks. */
-function mixedMinMax(value, name) {
-  const out = [];
-  const re = /\b(min|max|clamp)\(/g;
-  let m;
-  while ((m = re.exec(value))) {
-    let depth = 0, i = m.index + m[0].length - 1, end = -1;
-    for (; i < value.length; i++) {
-      if (value[i] === '(') depth++;
-      else if (value[i] === ')' && --depth === 0) { end = i; break; }
-    }
-    const inner = end > 0 ? value.slice(m.index + m[0].length, end) : '';
-    const hasPct = /\d%/.test(inner);
-    const hasAbs = /\d(px|r?em|vw|vh|vmin|vmax|svh|dvh|lvh|ch|ex|pt|cm|mm|in|cq[iwhb])\b/.test(inner);
-    const nested = (value.slice(0, m.index).match(/\(/g) ?? []).length > (value.slice(0, m.index).match(/\)/g) ?? []).length;
-    if (hasPct && hasAbs && (nested || /^grid-/.test(name))) out.push(m[0].slice(0, -1));
-  }
-  return out;
-}
 
 /** Blank out comments but keep newlines, so offsets still map to lines. */
 function stripComments(css) {
@@ -141,9 +105,6 @@ export function lintCss(source, lineOffset = 0) {
     for (const c of VALUE_CHECKS) {
       if (c.prop && !c.prop.test(name)) continue;
       if (c.re.test(value)) report(where, `${name}: ${c.msg}`);
-    }
-    for (const fn of mixedMinMax(value, name)) {
-      report(where, `${name}: ${fn}() mixing percentages with absolute lengths works only as the whole value (not inside calc() or grid tracks); the declaration is dropped. Split it, e.g. width: 100%; max-width: 640px.`);
     }
   };
 

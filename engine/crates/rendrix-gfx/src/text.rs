@@ -385,6 +385,17 @@ impl TextSystem {
     }
 }
 
+/// The text a run shapes: `text-transform` applied, soft hyphens dropped under `hyphens: none`.
+fn run_text(r: &rendrix_layout::InlineRun) -> String {
+    if r.is_break {
+        "\n".to_string()
+    } else if r.style.hyphens == rendrix_css::Hyphens::None && r.text.contains('\u{ad}') {
+        transform_text(&r.text.replace('\u{ad}', ""), r.style.text_transform)
+    } else {
+        transform_text(&r.text, r.style.text_transform)
+    }
+}
+
 fn transform_text(s: &str, t: TextTransform) -> String {
     match t {
         TextTransform::None => s.to_string(),
@@ -413,7 +424,7 @@ fn content_text(content: &InlineContent) -> String {
     content
         .runs
         .iter()
-        .map(|r| if r.is_break { "\n".to_string() } else { transform_text(&r.text, r.style.text_transform) })
+        .map(run_text)
         .collect()
 }
 
@@ -610,7 +621,7 @@ fn shape_paragraph(fonts: &mut FontSystem, installed: &HashSet<String>, content:
     let texts: Vec<String> = content
         .runs
         .iter()
-        .map(|r| if r.is_break { "\n".to_string() } else { transform_text(&r.text, r.style.text_transform) })
+        .map(run_text)
         .collect();
     let families: Vec<Family> = content.runs.iter().map(|r| resolve_family_with(installed, &r.style.font_family)).collect();
     let spans: Vec<(&str, Attrs)> = content
@@ -631,6 +642,13 @@ fn shape_paragraph(fonts: &mut FontSystem, installed: &HashSet<String>, content:
                 .metrics(Metrics::new(s.font_size.max(1.0), s.line_height.resolve(s.font_size).max(1.0)));
             if s.letter_spacing != 0.0 {
                 a = a.letter_spacing(s.letter_spacing / s.font_size.max(1.0));
+            }
+            if !s.font_features.is_empty() {
+                let mut f = cosmic_text::FontFeatures::new();
+                for (tag, v) in s.font_features.all() {
+                    f.set(cosmic_text::FeatureTag::new(tag), *v);
+                }
+                a = a.font_features(f);
             }
             (texts[i].as_str(), a)
         })
@@ -1583,7 +1601,7 @@ impl TextMeasurer for TextSystem {
         // (so it does not overflow its box), but that must not shrink intrinsic sizes: auto grid
         // and table columns and fit-content boxes start from min-content.
         let wraps = !matches!(content.container.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre);
-        if max_width == Some(0.0) && wraps && content.container.word_break != WordBreak::BreakAll && !content.container.writing_mode.is_vertical() {
+        if max_width == Some(0.0) && wraps && content.container.word_break != WordBreak::BreakAll && content.container.overflow_wrap != rendrix_css::OverflowWrap::Anywhere && !content.container.writing_mode.is_vertical() {
             let natural = self.paragraph(content, None);
             let longest = longest_word(&natural);
             let p = self.paragraph(content, Some(longest.ceil()));

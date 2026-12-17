@@ -144,3 +144,287 @@ fn accent_color_and_dark_form_controls() {
     let e = engine("<p>x</p>", ":root { color-scheme: dark }", 200.0, 100.0);
     assert_eq!(e.display_list().background, rendrix_css::Color::from_u8(18, 18, 18, 1.0), "a dark root darkens the canvas");
 }
+
+fn render_frame(e: &Engine) -> Option<Vec<u8>> {
+    let ctx = rendrix_gfx::GpuContext::headless().ok()?;
+    let mut r = rendrix_gfx::Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
+    for up in e.take_image_uploads() {
+        r.upload_image_as(up.id, &up.rgba, up.width, up.height);
+    }
+    let list = e.display_list().clone();
+    let (w, h) = (list.width as u32, list.height as u32);
+    let mut t = rendrix_gfx::TextSystem::new();
+    Some(r.render_to_rgba(&list, &mut t, (w, h), 1.0))
+}
+
+fn px(img: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * w + x) * 4) as usize;
+    [img[i], img[i + 1], img[i + 2]]
+}
+
+fn close(a: [u8; 3], b: [u8; 3], tol: i32) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| (*x as i32 - *y as i32).abs() <= tol)
+}
+
+#[test]
+fn mix_blend_mode_blends_with_the_backdrop() {
+    let html = r#"<div style="position:absolute;left:0;top:0;width:100px;height:40px;background:rgb(200,100,50)"></div>
+        <div style="position:absolute;left:0;top:0;width:50px;height:40px;background:rgb(128,128,128);mix-blend-mode:multiply"></div>
+        <div style="position:absolute;left:50px;top:0;width:50px;height:40px;background:rgb(255,255,255);mix-blend-mode:difference"></div>
+        <div style="position:absolute;left:0;top:50px;width:100px;height:40px;background:rgb(0,0,255);isolation:isolate"><div style="width:100px;height:40px;background:rgb(255,0,0);mix-blend-mode:screen"></div></div>"#;
+    let mut e = engine(html, "body { margin: 0; background: white }", 120.0, 100.0);
+    e.update(0.0);
+    let Some(img) = render_frame(&e) else { return };
+    assert!(close(px(&img, 120, 20, 20), [100, 50, 25], 2), "multiply: {:?}", px(&img, 120, 20, 20));
+    assert!(close(px(&img, 120, 70, 20), [55, 155, 205], 2), "difference: {:?}", px(&img, 120, 70, 20));
+    assert!(close(px(&img, 120, 50, 70), [255, 0, 255], 2), "screen inside an isolated group: {:?}", px(&img, 120, 50, 70));
+    assert!(close(px(&img, 120, 110, 20), [255, 255, 255], 0), "outside");
+}
+
+#[test]
+fn background_clip_text_paints_a_gradient_through_the_glyphs() {
+    let html = r#"<div id="t" style="font: bold 60px sans-serif; line-height: 70px; width: 300px; background: linear-gradient(90deg, rgb(255,0,0), rgb(0,0,255)); background-clip: text; -webkit-background-clip: text; color: transparent">WWW</div>"#;
+    let mut e = engine(html, "body { margin: 0; background: white }", 320.0, 80.0);
+    e.update(0.0);
+    let Some(img) = render_frame(&e) else { return };
+    // Somewhere in the left glyphs there is red-ish ink and in the right ones blue-ish ink;
+    // the gaps between glyphs and the box beyond the text stay white.
+    let (mut reds, mut blues, mut ink) = (0, 0, 0);
+    for y in 0..80u32 {
+        for x in 0..320u32 {
+            let p = px(&img, 320, x, y);
+            if p != [255, 255, 255] {
+                ink += 1;
+                if p[0] > 150 && p[2] < 120 && x < 100 {
+                    reds += 1;
+                }
+                if p[2] > 150 && p[0] < 150 && x > 120 {
+                    blues += 1;
+                }
+            }
+        }
+    }
+    assert!(reds > 50 && blues > 50, "gradient through the glyphs: reds {reds}, blues {blues}");
+    assert!(ink < 320 * 70 / 2, "only the glyphs are painted, not the box: {ink}");
+    assert_eq!(px(&img, 320, 310, 40), [255, 255, 255]);
+}
+
+#[test]
+fn background_clip_boxes_and_blend_modes_parse() {
+    let html = r#"<div id="a" style="width:40px;height:40px;padding:10px;border:5px solid black;background:red content-box;"></div>"#;
+    let e = engine(html, "body { margin: 0; background: white }", 120.0, 100.0);
+    let s = e.style_of(by_id(&e, "a")).unwrap();
+    assert_eq!(s.background_clip, vec![rendrix_css::BackgroundClip::ContentBox]);
+    let Some(img) = render_frame(&e) else { return };
+    assert_eq!(px(&img, 120, 10, 10), [255, 255, 255], "padding area left unpainted");
+    assert_eq!(px(&img, 120, 30, 30), [255, 0, 0], "content box painted");
+}
+
+fn ink(img: &[u8], w: u32, h: u32, pred: impl Fn([u8; 3]) -> bool) -> usize {
+    (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| pred(px(img, w, x, y))).count()
+}
+
+#[test]
+fn text_stroke_outlines_glyphs() {
+    let page = |extra: &str| format!(r#"<div style="font: bold 80px sans-serif; line-height: 90px; {extra}">HI</div>"#);
+    let css = "body { margin: 0; background: white }";
+    let mut filled = engine(&page("color: black"), css, 200.0, 100.0);
+    filled.update(0.0);
+    let Some(a) = render_frame(&filled) else { return };
+    let mut hollow = engine(&page("color: transparent; -webkit-text-stroke: 3px rgb(255, 0, 0)"), css, 200.0, 100.0);
+    hollow.update(0.0);
+    let b = render_frame(&hollow).unwrap();
+    let solid = ink(&a, 200, 100, |p| p[0] < 128);
+    let red = ink(&b, 200, 100, |p| p[0] > 200 && p[1] < 100);
+    let dark = ink(&b, 200, 100, |p| p[0] < 128);
+    assert!(red > 200, "the outline is drawn in the stroke colour: {red}");
+    assert!(red < solid, "hollow: the glyph interiors are erased ({red} red vs {solid} solid)");
+    assert_eq!(dark, 0, "no fill");
+    let mut both = engine(&page("color: black; -webkit-text-stroke: 2px rgb(255, 0, 0)"), css, 200.0, 100.0);
+    both.update(0.0);
+    let c = render_frame(&both).unwrap();
+    assert!(ink(&c, 200, 100, |p| p[0] < 60 && p[1] < 60) > solid / 2, "an opaque fill stays on top of the stroke");
+}
+
+#[test]
+fn text_decoration_longhands() {
+    let html = r#"<div id="u" style="font: 20px sans-serif; line-height: 30px; text-decoration: underline wavy rgb(255, 0, 0) 3px; text-underline-offset: 6px">Hello world</div>
+                  <div id="v" style="font: 20px sans-serif; line-height: 30px; text-decoration-line: line-through; text-decoration-color: rgb(0, 0, 255); text-decoration-thickness: 10%; text-decoration-style: double">Hello</div>"#;
+    let mut e = engine(html, "body { margin: 0; background: white }", 200.0, 70.0);
+    let s = e.style_of(by_id(&e, "u")).unwrap();
+    assert!(s.text_decoration.underline);
+    assert_eq!(s.text_decoration.style, rendrix_css::DecorationStyle::Wavy);
+    assert_eq!(s.text_decoration.color, Some(rendrix_css::Color::from_u8(255, 0, 0, 1.0)));
+    assert_eq!(s.text_decoration.thickness, Some(rendrix_css::Dim::Px(3.0)));
+    assert_eq!(s.text_underline_offset, Some(rendrix_css::Dim::Px(6.0)));
+    let v = e.style_of(by_id(&e, "v")).unwrap();
+    assert!(v.text_decoration.line_through && v.text_decoration.style == rendrix_css::DecorationStyle::Double);
+    e.update(0.0);
+    let Some(img) = render_frame(&e) else { return };
+    assert!(ink(&img, 200, 70, |p| p[0] > 200 && p[1] < 80 && p[2] < 80) > 50, "a red wavy underline");
+    assert!(ink(&img, 200, 70, |p| p[2] > 200 && p[0] < 80) > 20, "a blue double line-through");
+}
+
+#[test]
+fn vertical_align_in_cells_and_lines() {
+    let html = r#"<table style="border-spacing:0"><tr><td id="tall" style="height:100px;padding:0">x</td>
+        <td id="mid" style="vertical-align:middle;padding:0"><span id="m">mid</span></td>
+        <td id="bot" style="vertical-align:bottom;padding:0"><span id="b">bot</span></td>
+        <td id="top" style="vertical-align:top;padding:0"><span id="t">top</span></td></tr></table>
+        <div style="line-height:20px"><img id="i1" style="display:inline-block;width:10px;height:10px;vertical-align:top"><span style="display:inline-block;width:10px;height:60px"></span><img id="i2" style="display:inline-block;width:10px;height:10px;vertical-align:bottom"></div>"#;
+    let mut e = engine(html, "body { margin: 0; font: 16px sans-serif }", 400.0, 300.0);
+    let (mid, m) = (rect(&mut e, "mid"), rect(&mut e, "m"));
+    assert!(near(mid[3], 100.0), "the cell fills the row: {mid:?}");
+    assert!(near(m[1] + m[3] / 2.0, mid[1] + 50.0), "middle: {m:?} in {mid:?}");
+    let (bot, b) = (rect(&mut e, "bot"), rect(&mut e, "b"));
+    assert!(near(b[1] + b[3], bot[1] + bot[3]), "bottom: {b:?} in {bot:?}");
+    let (top, t) = (rect(&mut e, "top"), rect(&mut e, "t"));
+    assert!(near(t[1], top[1]), "top: {t:?} in {top:?}");
+    let (i1, i2) = (rect(&mut e, "i1"), rect(&mut e, "i2"));
+    assert!(i2[1] - i1[1] > 40.0, "top and bottom inline boxes sit at opposite ends of the line: {i1:?} {i2:?}");
+}
+
+#[test]
+fn small_property_gaps_parse() {
+    let html = r#"<div id="a" style="outline: 2px dashed red; font-variant-numeric: tabular-nums slashed-zero; font-feature-settings: 'ss01', 'liga' off; overflow-wrap: anywhere; hyphens: none; border: 3px inset gray"></div>
+                  <div id="b" style="outline: 2px red; word-wrap: break-word; font-variant: small-caps; font-kerning: none"></div>"#;
+    let e = engine(html, "body { margin: 0 }", 400.0, 300.0);
+    let a = e.style_of(by_id(&e, "a")).unwrap();
+    assert_eq!(a.outline_style, rendrix_css::BorderStyle::Dashed);
+    assert_eq!(a.font_features.numeric, vec![(*b"tnum", 1), (*b"zero", 1)]);
+    assert_eq!(a.font_features.settings, vec![(*b"ss01", 1), (*b"liga", 0)]);
+    assert_eq!(a.overflow_wrap, rendrix_css::OverflowWrap::Anywhere);
+    assert_eq!(a.hyphens, rendrix_css::Hyphens::None);
+    assert_eq!(a.border_style[0], rendrix_css::BorderStyle::Inset);
+    let b = e.style_of(by_id(&e, "b")).unwrap();
+    assert_eq!(b.outline_style, rendrix_css::BorderStyle::None, "no style keyword: no outline");
+    assert_eq!(b.overflow_wrap, rendrix_css::OverflowWrap::BreakWord);
+    assert_eq!(b.font_features.caps, vec![(*b"smcp", 1)]);
+    assert_eq!(b.font_features.kerning, vec![(*b"kern", 0)]);
+    assert_eq!(e.computed_value(by_id(&e, "a"), "outline-style"), "dashed");
+}
+
+#[test]
+fn list_markers_types_and_positions() {
+    let html = r#"<ol id="o" style="list-style-type: upper-roman"><li id="a">x</li><li>y</li><li id="c">z</li></ol>
+                  <ul style="list-style: square inside"><li id="i">x</li></ul>
+                  <ol start="3" reversed style="list-style-type: lower-alpha"><li id="r">a</li></ol>"#;
+    let e = engine(html, "body { margin: 0 }", 400.0, 300.0);
+    let a = e.style_of(by_id(&e, "a")).unwrap();
+    assert_eq!(a.list_style_type, rendrix_css::ListStyleType::UpperRoman, "inherited from the list");
+    assert_eq!(a.list_style_type.marker(4).as_deref(), Some("IV. "));
+    assert_eq!(rendrix_css::ListStyleType::LowerAlpha.marker(28).as_deref(), Some("ab. "));
+    assert_eq!(rendrix_css::ListStyleType::parse("'→ '"), Some(rendrix_css::ListStyleType::String("→ ".into())));
+    let i = e.style_of(by_id(&e, "i")).unwrap();
+    assert_eq!(i.list_style_type, rendrix_css::ListStyleType::Square);
+    assert_eq!(i.list_style_position, rendrix_css::ListStylePosition::Inside);
+    assert!(e.style_of(by_id(&e, "r")).unwrap().list_style_type == rendrix_css::ListStyleType::LowerAlpha);
+}
+
+#[test]
+fn outside_markers_hang_in_the_gutter() {
+    let html = r#"<ul style="margin:0;padding-left:40px;font:20px sans-serif;line-height:24px"><li>xx</li></ul>
+                  <ul style="margin:0;padding-left:40px;font:20px sans-serif;line-height:24px;list-style-position:inside"><li>xx</li></ul>"#;
+    let e = engine(html, "body { margin: 0; background: white } li { color: black }", 200.0, 60.0);
+    let Some(img) = render_frame(&e) else { return };
+    let ink_in = |x0: u32, x1: u32, y0: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| px(&img, 200, x, y)[0] < 128).count();
+    assert!(ink_in(0, 40, 0, 24) > 4, "outside marker sits left of the content box");
+    assert_eq!(ink_in(0, 40, 24, 48), 0, "inside marker is in the content box");
+    assert!(ink_in(40, 60, 24, 48) > 4, "inside marker starts the line");
+}
+
+#[test]
+fn smooth_scroll_eases_to_the_target() {
+    let html = r#"<div id="s" style="height:100px;overflow:auto;scroll-behavior:smooth"><div style="height:1000px"></div></div>"#;
+    let mut e = engine(html, "body { margin: 0 }", 200.0, 200.0);
+    let s = by_id(&e, "s");
+    assert!(e.prefers_smooth_scroll(s));
+    e.smooth_scroll_to(s, 0.0, 300.0);
+    assert_eq!(e.scroll_target(s), (0.0, 300.0));
+    let mid = e.update(0.15);
+    assert!(mid.animating, "still scrolling");
+    let y = e.get_scroll(s).1;
+    assert!(y > 50.0 && y < 250.0, "half way: {y}");
+    e.update(0.5);
+    assert_eq!(e.get_scroll(s).1, 300.0);
+    // An instant scroll cancels a running smooth one.
+    e.smooth_scroll_to(s, 0.0, 0.0);
+    e.set_scroll(s, 0.0, 120.0);
+    e.update(1.0);
+    assert_eq!(e.get_scroll(s).1, 120.0);
+}
+
+#[test]
+fn appearance_scrollbars_and_attachment() {
+    let html = r#"<input id="c" type="checkbox" checked style="appearance:none;-webkit-appearance:none;width:30px;height:30px;margin:0;border:0;background:white">
+                  <div id="s" style="height:50px;overflow:auto;scrollbar-width:thin;scrollbar-color:red blue"><div style="height:500px"></div></div>
+                  <div id="b" style="background: url(a.png) fixed, linear-gradient(red, blue)"></div>
+                  <div id="h" style="will-change: transform; contain: layout paint; content-visibility: auto; transition-behavior: allow-discrete"></div>"#;
+    let e = engine(html, "body { margin: 0; background: white }", 200.0, 200.0);
+    let s = e.style_of(by_id(&e, "s")).unwrap();
+    assert_eq!(s.scrollbar_width, rendrix_css::ScrollbarWidth::Thin);
+    assert_eq!(s.scrollbar_color, Some((rendrix_css::Color::from_u8(255, 0, 0, 1.0), rendrix_css::Color::from_u8(0, 0, 255, 1.0))));
+    let b = e.style_of(by_id(&e, "b")).unwrap();
+    assert_eq!(b.background_attachment, vec![rendrix_css::BackgroundAttachment::Fixed, rendrix_css::BackgroundAttachment::Scroll]);
+    assert_eq!(e.style_of(by_id(&e, "c")).unwrap().appearance, rendrix_css::Appearance::None);
+    let Some(img) = render_frame(&e) else { return };
+    assert_eq!(px(&img, 200, 15, 15), [255, 255, 255], "appearance:none draws no check mark");
+}
+
+#[test]
+fn fit_content_function_caps_shrink_to_fit() {
+    let html = r#"<div style="width:600px">
+        <div id="a" style="width:fit-content(150px);font:20px sans-serif">some words that run on well past the cap</div>
+        <div id="b" style="width:fit-content(400px);font:20px sans-serif">short</div>
+        <div id="c" style="width:fit-content(50%);font:20px sans-serif">some words that run on well past the cap</div>
+    </div>"#;
+    let mut e = engine(html, "body { margin: 0 }", 800.0, 600.0);
+    let a = rect(&mut e, "a");
+    assert!(near(a[2], 150.0), "capped at L: {a:?}");
+    let b = rect(&mut e, "b");
+    assert!(b[2] < 100.0, "shrinks to max-content under L: {b:?}");
+    let c = rect(&mut e, "c");
+    assert!(near(c[2], 300.0), "percent of the available width: {c:?}");
+}
+
+#[test]
+fn image_set_and_cross_fade_pick_an_image() {
+    let html = r#"<div id="a" style="background-image: image-set('a@2x.png' 2x, url(a.png) 1x)"></div>
+                  <div id="b" style="background-image: -webkit-image-set(url(x.avif) type('image/avif') 1x, url(x.png) type('image/png') 1x)"></div>
+                  <div id="c" style="background-image: cross-fade(url(p.png) 30%, url(q.png) 70%)"></div>"#;
+    let e = engine(html, "", 200.0, 200.0);
+    let url = |id: &str| match &e.style_of(by_id(&e, id)).unwrap().background_images[..] {
+        [rendrix_css::BackgroundImage::Url(u)] => u.clone(),
+        other => panic!("{id}: {other:?}"),
+    };
+    assert_eq!(url("a"), "a.png");
+    assert_eq!(url("b"), "x.png");
+    assert_eq!(url("c"), "q.png");
+}
+
+#[test]
+fn border_image_nine_slices_and_gradients() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="#ff0000"/><rect x="10" y="10" width="10" height="10" fill="#0000ff"/></svg>"##;
+    let mut assets = MapAssets::default();
+    assets.0.insert("b.svg".into(), svg.as_bytes().to_vec());
+    let html = r#"<div id="a" style="position:absolute;left:0;top:0;width:60px;height:60px;border:10px solid black;border-image:url(b.svg) 10 fill"></div>
+        <div id="g" style="position:absolute;left:100px;top:0;width:60px;height:60px;border:10px solid black;border-image:linear-gradient(90deg, rgb(255,0,0), rgb(0,0,255)) 1"></div>
+        <div id="p" style="border-image-source:url(x.png);border-image-slice:30% fill;border-image-width:2 auto;border-image-outset:4px;border-image-repeat:round space"></div>"#;
+    let src = format!("<html><head><style>body {{ margin: 0; background: white }}</style></head><body>{html}</body></html>");
+    let mut e = Engine::with_document(Document::parse(&src), Box::new(assets));
+    e.set_viewport(200.0, 100.0, 1.0);
+    e.update(0.0);
+    let p = e.style_of(by_id(&e, "p")).unwrap();
+    let bi = &p.border_image;
+    assert!(bi.fill);
+    assert_eq!(bi.slice[0], rendrix_css::BorderImageValue::Dim(rendrix_css::Dim::Percent(30.0)));
+    assert_eq!(bi.width[1], rendrix_css::BorderImageValue::Auto);
+    assert_eq!(bi.repeat, [rendrix_css::BorderImageRepeat::Round, rendrix_css::BorderImageRepeat::Space]);
+    let Some(img) = render_frame(&e) else { return };
+    assert!(close(px(&img, 200, 5, 40), [255, 0, 0], 8), "left edge from the image: {:?}", px(&img, 200, 5, 40));
+    assert!(close(px(&img, 200, 40, 40), [0, 0, 255], 8), "middle slice with fill: {:?}", px(&img, 200, 40, 40));
+    let l = px(&img, 200, 104, 40);
+    let r = px(&img, 200, 175, 40);
+    assert!(l[0] > 200 && l[2] < 60 && r[2] > 200 && r[0] < 60, "gradient border: {l:?} {r:?}");
+    assert_eq!(px(&img, 200, 140, 40), [255, 255, 255], "no fill: the middle stays clear");
+}

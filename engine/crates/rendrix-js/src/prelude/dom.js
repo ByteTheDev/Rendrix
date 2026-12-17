@@ -512,15 +512,25 @@ class Element extends Node {
   set scrollTop(v) { N('set_scroll', this[ID], undefined, +v || 0); }
   get scrollLeft() { return N('get_scroll', this[ID])[0]; }
   set scrollLeft(v) { N('set_scroll', this[ID], +v || 0, undefined); }
-  scrollTo(x, y) { if (typeof x === 'object') { y = x.top; x = x.left; } N('set_scroll', this[ID], x, y); }
-  scrollBy(x, y) { if (typeof x === 'object') { y = x.top; x = x.left; } const [cx, cy] = N('get_scroll', this[ID]); N('set_scroll', this[ID], cx + (x || 0), cy + (y || 0)); }
-  scrollIntoView() {
+  scrollTo(x, y) { let b = 'auto'; if (x && typeof x === 'object') { b = x.behavior || 'auto'; y = x.top; x = x.left; } N('set_scroll', this[ID], x, y, b); }
+  scroll(x, y) { this.scrollTo(x, y); }
+  scrollBy(x, y) { let b = 'auto'; if (x && typeof x === 'object') { b = x.behavior || 'auto'; y = x.top; x = x.left; } const [cx, cy] = N('get_scroll', this[ID], true); N('set_scroll', this[ID], cx + (x || 0), cy + (y || 0), b); }
+  scrollIntoView(opts) {
+    const b = opts && typeof opts === 'object' ? (opts.behavior || 'auto') : 'auto';
+    const blockMode = opts && typeof opts === 'object' ? (opts.block || 'start') : (opts === false ? 'end' : 'start');
     let p = this.parentElement; const r = this.getBoundingClientRect();
     while (p) {
       const m = N('scroll_metrics', p[ID]);
-      if (m && m[1] > m[3] + 0.5 && /auto|scroll/.test(N('computed', p[ID], 'overflow-y'))) {
-        const pr = p.getBoundingClientRect(); const cur = p.scrollTop;
-        if (r.top < pr.top) p.scrollTop = cur - (pr.top - r.top); else if (r.bottom > pr.bottom) p.scrollTop = cur + (r.bottom - pr.bottom);
+      const isRoot = p === document.documentElement;
+      if (m && (isRoot || (m[1] > m[3] + 0.5 && /auto|scroll/.test(N('computed', p[ID], 'overflow-y'))))) {
+        const pr = isRoot ? { top: 0, bottom: window.innerHeight, height: window.innerHeight } : p.getBoundingClientRect();
+        const cur = N('get_scroll', p[ID], true)[1];
+        let y = cur;
+        if (blockMode === 'center') y = cur + (r.top + r.height / 2) - (pr.top + pr.height / 2);
+        else if (blockMode === 'end') y = cur + (r.bottom - pr.bottom);
+        else if (blockMode === 'nearest') { if (r.top < pr.top) y = cur - (pr.top - r.top); else if (r.bottom > pr.bottom) y = cur + (r.bottom - pr.bottom); }
+        else y = cur + (r.top - pr.top);
+        N('set_scroll', p[ID], undefined, y, b);
         break;
       }
       p = p.parentElement;

@@ -1,7 +1,7 @@
 //! The display list: what to draw, in paint order, independent of how the GPU draws it.
 
 use rendrix_css::animation::Matrix;
-use rendrix_css::{Color, FilterOp};
+use rendrix_css::{BlendMode, Color, FilterOp};
 use rendrix_layout::InlineContent;
 use std::sync::Arc;
 
@@ -140,7 +140,7 @@ pub struct MaskInfo {
     pub rect: [f32; 4],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LayerInfo {
     /// Border box in logical pixels. The offscreen target is sized from its device-space AABB.
     pub rect: [f32; 4],
@@ -158,6 +158,12 @@ pub struct LayerInfo {
     /// Per-pixel clip polygon, points in logical pixels relative to `rect.xy`.
     /// Empty means no polygon clip.
     pub polygon: Vec<[f32; 2]>,
+    /// How the composited layer combines with what is beneath it (`mix-blend-mode`, and the
+    /// `source-in`/`destination-out` operators behind `background-clip: text` and text strokes).
+    pub blend: BlendMode,
+    /// Force an offscreen group even with no other effect (`isolation: isolate`), so blending
+    /// inside it stays inside it.
+    pub isolate: bool,
 }
 
 impl LayerInfo {
@@ -171,6 +177,8 @@ impl LayerInfo {
             || !self.backdrop.is_empty()
             || self.filter.iter().any(|op| !op.is_instance_foldable())
             || !self.polygon.is_empty()
+            || self.blend != BlendMode::Normal
+            || self.isolate
     }
 }
 

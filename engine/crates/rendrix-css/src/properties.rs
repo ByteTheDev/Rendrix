@@ -98,6 +98,26 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "text-wrap-mode"
             | "border-collapse"
             | "border-spacing"
+            | "scrollbar-color"
+            | "list-style-position"
+            | "-webkit-hyphens"
+            | "hyphens"
+            | "word-wrap"
+            | "overflow-wrap"
+            | "font-variant"
+            | "font-kerning"
+            | "font-variant-caps"
+            | "font-variant-ligatures"
+            | "font-variant-numeric"
+            | "font-feature-settings"
+            | "-webkit-text-stroke-color"
+            | "-webkit-text-stroke"
+            | "text-stroke"
+            | "text-stroke-width"
+            | "text-stroke-color"
+            | "-webkit-text-stroke-width"
+            | "text-underline-offset"
+            | "-webkit-text-fill-color"
             | "accent-color"
             | "color-scheme"
             | "text-shadow"
@@ -242,7 +262,7 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "cursor" => cp!(cursor),
         "user-select" => cp!(user_select),
         "touch-action" => cp!(touch_action),
-        "width" => cp!(width),
+        "width" => cp!(width, fit_content_limit),
         "height" => cp!(height),
         "min-width" => cp!(min_width),
         "min-height" => cp!(min_height),
@@ -278,7 +298,7 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "background-size" => cp!(background_size),
         "background-repeat" => cp!(background_repeat),
         "background-position" => cp!(background_position),
-        "background" => cp!(background_color, background_images, background_size, background_repeat, background_position),
+        "background" => cp!(background_color, background_images, background_size, background_repeat, background_position, background_clip, background_attachment),
         "box-shadow" => cp!(box_shadow),
         "transform" => cp!(transform),
         "transform-origin" => cp!(transform_origin),
@@ -310,11 +330,47 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
             }
             true
         }
-        "text-decoration" | "text-decoration-line" => cp!(text_decoration),
+        "text-decoration" | "text-decoration-line" | "text-decoration-color" | "text-decoration-style" | "text-decoration-thickness" => cp!(text_decoration),
         "text-transform" => cp!(text_transform),
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "border-image-repeat" => cp!(border_image),
+        "border-image-outset" => cp!(border_image),
+        "border-image-width" => cp!(border_image),
+        "border-image-slice" => cp!(border_image),
+        "border-image-source" => cp!(border_image),
+        "border-image" => cp!(border_image),
+        "will-change" | "contain" | "content-visibility" | "transition-behavior" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "scrollbar-gutter" | "print-color-adjust" | "-webkit-print-color-adjust" | "forced-color-adjust" | "-webkit-tap-highlight-color" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "text-rendering" | "font-smooth" => true,
+        "background-attachment" => cp!(background_attachment),
+        "scrollbar-color" => cp!(scrollbar_color),
+        "scrollbar-width" => cp!(scrollbar_width),
+        "-webkit-appearance" => cp!(appearance),
+        "appearance" => cp!(appearance),
+        "scroll-behavior" => cp!(scroll_behavior),
+        "list-style-position" => cp!(list_style_position),
+        "-webkit-hyphens" => cp!(hyphens),
+        "hyphens" => cp!(hyphens),
+        "word-wrap" => cp!(overflow_wrap),
+        "overflow-wrap" => cp!(overflow_wrap),
+        "vertical-align" => cp!(vertical_align),
+        "outline" => cp!(outline_width, outline_color, outline_style),
+        "outline-width" => cp!(outline_width),
+        "outline-style" => cp!(outline_style),
+        "outline-color" => cp!(outline_color),
+        "outline-offset" => cp!(outline_offset),
+        "font-feature-settings" | "font-variant-numeric" | "font-variant-ligatures" | "font-variant-caps" | "font-kerning" | "font-variant" => cp!(font_features),
+        "-webkit-text-stroke-color" => cp!(text_stroke_color),
+        "-webkit-text-stroke-width" | "text-stroke-width" => cp!(text_stroke_width),
+        "-webkit-text-stroke" | "text-stroke" => cp!(text_stroke_width, text_stroke_color),
+        "text-stroke-color" => cp!(text_stroke_color),
+        "text-underline-offset" => cp!(text_underline_offset),
+        "-webkit-text-fill-color" => cp!(text_fill_color),
+        "-webkit-background-clip" => cp!(background_clip),
+        "background-clip" => cp!(background_clip),
+        "background-blend-mode" => cp!(background_blend_mode),
+        "isolation" => cp!(isolation),
+        "mix-blend-mode" => cp!(mix_blend_mode),
         "resize" => cp!(resize),
         "accent-color" => cp!(accent_color),
         "color-scheme" => cp!(color_scheme),
@@ -333,7 +389,8 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "clip-path" => cp!(clip_path),
         "mask-image" | "mask" => cp!(mask_image),
         "caret-color" => cp!(caret_color),
-        "list-style" | "list-style-type" => cp!(list_style_none),
+        "list-style" => cp!(list_style_none, list_style_type, list_style_position),
+        "list-style-type" => cp!(list_style_none, list_style_type),
         "transition" => cp!(transitions),
         "animation" => cp!(animations),
         "grid-template-columns" => cp!(grid_template_columns),
@@ -392,6 +449,67 @@ fn parse_border_width(s: &str, cx: &LengthContext) -> Option<f32> {
 /// defaults; `calc(1 / 3)`, `round(2.6)` and `sin(30deg)` need no context at all.
 fn math_cx() -> LengthContext {
     LengthContext::new(16.0, 16.0, 0.0, 0.0)
+}
+
+fn parse_variant_numeric(v: &str) -> Option<Vec<([u8; 4], u32)>> {
+    let mut out = Vec::new();
+    for t in split_ws(v) {
+        out.push(match t.to_ascii_lowercase().as_str() {
+            "normal" => continue,
+            "lining-nums" => (*b"lnum", 1),
+            "oldstyle-nums" => (*b"onum", 1),
+            "proportional-nums" => (*b"pnum", 1),
+            "tabular-nums" => (*b"tnum", 1),
+            "diagonal-fractions" => (*b"frac", 1),
+            "stacked-fractions" => (*b"afrc", 1),
+            "ordinal" => (*b"ordn", 1),
+            "slashed-zero" => (*b"zero", 1),
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+fn parse_variant_ligatures(v: &str) -> Option<Vec<([u8; 4], u32)>> {
+    let mut out = Vec::new();
+    for t in split_ws(v) {
+        match t.to_ascii_lowercase().as_str() {
+            "normal" => {}
+            "none" => out.extend([(*b"liga", 0), (*b"clig", 0), (*b"dlig", 0), (*b"hlig", 0), (*b"calt", 0)]),
+            "common-ligatures" => out.extend([(*b"liga", 1), (*b"clig", 1)]),
+            "no-common-ligatures" => out.extend([(*b"liga", 0), (*b"clig", 0)]),
+            "discretionary-ligatures" => out.push((*b"dlig", 1)),
+            "no-discretionary-ligatures" => out.push((*b"dlig", 0)),
+            "historical-ligatures" => out.push((*b"hlig", 1)),
+            "no-historical-ligatures" => out.push((*b"hlig", 0)),
+            "contextual" => out.push((*b"calt", 1)),
+            "no-contextual" => out.push((*b"calt", 0)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn parse_variant_caps(v: &str) -> Option<Vec<([u8; 4], u32)>> {
+    Some(match v.trim().to_ascii_lowercase().as_str() {
+        "normal" => Vec::new(),
+        "small-caps" => vec![(*b"smcp", 1)],
+        "all-small-caps" => vec![(*b"smcp", 1), (*b"c2sc", 1)],
+        "petite-caps" => vec![(*b"pcap", 1)],
+        "all-petite-caps" => vec![(*b"pcap", 1), (*b"c2pc", 1)],
+        "unicase" => vec![(*b"unic", 1)],
+        "titling-caps" => vec![(*b"titl", 1)],
+        _ => return None,
+    })
+}
+
+/// A `text-decoration-thickness` length or percentage (of the font size).
+fn parse_decoration_thickness(v: &str, cx: &LengthContext) -> Option<Dim> {
+    match parse_length(v, cx)? {
+        d @ Dim::Px(p) if p >= 0.0 => Some(d),
+        d @ Dim::Percent(p) if p >= 0.0 => Some(d),
+        _ => None,
+    }
 }
 
 fn parse_number(s: &str) -> Option<f32> {
@@ -526,8 +644,18 @@ fn apply_inner(
         }
         "user-select" => st.user_select = UserSelect::parse(v)?,
         "touch-action" => st.touch_action = parse_touch_action(v)?,
-        "width" => st.width = non_negative(parse_size(v, cx)?)?,
-        "height" => st.height = non_negative(parse_size(v, cx)?)?,
+        "width" => {
+            // `fit-content(L)`: shrink-to-fit with `L` in place of the available width.
+            if let Some(inner) = strip_func(v.trim(), "fit-content") {
+                let l = non_negative(parse_length(inner, cx)?)?;
+                st.width = Dim::FitContent;
+                st.fit_content_limit = Some(l);
+            } else {
+                st.width = non_negative(parse_size(v, cx)?)?;
+                st.fit_content_limit = None;
+            }
+        }
+        "height" => st.height = if strip_func(v.trim(), "fit-content").is_some() { Dim::FitContent } else { non_negative(parse_size(v, cx)?)? },
         "min-width" => st.min_width = non_negative(parse_length(v, cx)?)?,
         "min-height" => st.min_height = non_negative(parse_length(v, cx)?)?,
         "max-width" => st.max_width = if v.eq_ignore_ascii_case("none") { Dim::Auto } else { non_negative(parse_length(v, cx)?)? },
@@ -626,10 +754,10 @@ fn apply_inner(
         }
         "outline" => {
             let (mut w, mut c) = (None, None);
-            let mut visible = true;
+            let mut style = BorderStyle::None;
             for tok in split_ws(v) {
                 if let Some(s) = BorderStyle::parse(&tok) {
-                    visible = !matches!(s, BorderStyle::None | BorderStyle::Hidden);
+                    style = s;
                 } else if let Some(x) = parse_border_width(&tok, cx) {
                     w = Some(x);
                 } else if let Some(x) = Color::parse(&tok, st.color) {
@@ -638,10 +766,13 @@ fn apply_inner(
                     return None;
                 }
             }
-            st.outline_width = if visible { w.unwrap_or(3.0) } else { 0.0 };
+            // Like browsers, `outline: 2px red` (no style) draws nothing.
+            st.outline_style = style;
+            st.outline_width = if matches!(style, BorderStyle::None | BorderStyle::Hidden) { 0.0 } else { w.unwrap_or(3.0) };
             st.outline_color = c.unwrap_or(st.color);
         }
         "outline-width" => st.outline_width = parse_border_width(v, cx)?,
+        "outline-style" => st.outline_style = BorderStyle::parse(v).filter(|s| *s != BorderStyle::Hidden)?,
         "outline-color" => st.outline_color = Color::parse(v, st.color)?,
         "outline-offset" => st.outline_offset = parse_px(v, cx)?,
 
@@ -806,7 +937,12 @@ fn apply_inner(
             let mut sizes = Vec::new();
             let mut repeats = Vec::new();
             let mut positions = Vec::new();
+            let mut clips = Vec::new();
+            let mut attachments = Vec::new();
             for (li, layer) in layers.iter().enumerate() {
+                // One box keyword sets origin and clip; with two the second is the clip.
+                let mut clip = BackgroundClip::BorderBox;
+                let mut attach = BackgroundAttachment::Scroll;
                 // `pos / size` may be written without spaces (`0 0/16px 16px`).
                 let mut spaced = String::new();
                 let mut depth = 0i32;
@@ -857,8 +993,10 @@ fn apply_inner(
                         repeat_toks.push(lower);
                     } else if matches!(lower.as_str(), "center" | "top" | "bottom" | "left" | "right") || parse_length(tok, cx).is_some() {
                         pos_toks.push(tok.clone());
-                    } else if matches!(lower.as_str(), "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box" | "text") {
-                        // Attachment / origin / clip keywords: accepted, not modelled.
+                    } else if let Some(c) = BackgroundClip::parse(&lower) {
+                        clip = c;
+                    } else if let Some(a) = BackgroundAttachment::parse(&lower) {
+                        attach = a;
                     } else if let Some(c) = Color::parse(tok, st.color) {
                         if li == layers.len() - 1 {
                             color = c;
@@ -870,8 +1008,10 @@ fn apply_inner(
                     }
                     i += 1;
                 }
+                clips.push(clip);
                 if let Some(img) = image {
                     images.push(img);
+                    attachments.push(attach);
                     sizes.push(size);
                     repeats.push(if repeat_toks.is_empty() { BackgroundRepeat::Repeat } else { parse_bg_repeat(&repeat_toks.join(" "))? });
                     positions.push(if pos_toks.is_empty() { (Dim::Percent(0.0), Dim::Percent(0.0)) } else { parse_bg_position(&pos_toks, cx)? });
@@ -879,6 +1019,8 @@ fn apply_inner(
             }
             st.background_color = color;
             st.background_images = images;
+            st.background_attachment = if attachments.iter().all(|a| *a == BackgroundAttachment::Scroll) { Vec::new() } else { attachments };
+            st.background_clip = if clips.iter().all(|c| *c == BackgroundClip::BorderBox) { Vec::new() } else { clips };
             st.background_size = if sizes.is_empty() { vec![BackgroundSize::Auto] } else { sizes };
             st.background_repeat = if repeats.is_empty() { vec![BackgroundRepeat::Repeat] } else { repeats };
             st.background_position = if positions.is_empty() { vec![(Dim::Percent(0.0), Dim::Percent(0.0))] } else { positions };
@@ -987,26 +1129,145 @@ fn apply_inner(
             return apply_inner(st, parent, physical, v, cx, pcx);
         }
         "text-decoration" | "text-decoration-line" => {
-            let mut d = TextDecoration::default();
+            // The shorthand resets colour, style and thickness; the longhand keeps them.
+            let mut d = if name == "text-decoration" { TextDecoration::default() } else { TextDecoration { underline: false, line_through: false, overline: false, ..st.text_decoration } };
             for t in split_ws(v) {
-                match t.to_ascii_lowercase().as_str() {
+                let lower = t.to_ascii_lowercase();
+                match lower.as_str() {
                     "underline" => d.underline = true,
                     "line-through" => d.line_through = true,
                     "overline" => d.overline = true,
                     "none" => {}
-                    // style / color / thickness parts of the shorthand are accepted but unused.
-                    "solid" | "dotted" | "dashed" | "wavy" | "double" => {}
-                    t if Color::parse(t, st.color).is_some() || parse_length(t, cx).is_some() => {}
-                    _ => return None,
+                    "blink" | "spelling-error" | "grammar-error" => {}
+                    _ if name == "text-decoration-line" => return None,
+                    "auto" | "from-font" => d.thickness = None,
+                    s if DecorationStyle::parse(s).is_some() => d.style = DecorationStyle::parse(s)?,
+                    _ => {
+                        if let Some(th) = parse_decoration_thickness(&t, cx) {
+                            d.thickness = Some(th);
+                        } else {
+                            d.color = Some(Color::parse(&t, st.color)?);
+                        }
+                    }
                 }
             }
             st.text_decoration = d;
         }
+        "-webkit-text-stroke-width" | "text-stroke-width" => st.text_stroke_width = parse_border_width(v, cx)?,
+        "-webkit-text-stroke-color" | "text-stroke-color" => st.text_stroke_color = if v.eq_ignore_ascii_case("currentcolor") { None } else { Some(Color::parse(v, st.color)?) },
+        "-webkit-text-stroke" | "text-stroke" => {
+            let (mut w, mut c) = (0.0, None);
+            for t in split_ws(v) {
+                if let Some(x) = parse_border_width(&t, cx) {
+                    w = x;
+                } else if !t.eq_ignore_ascii_case("currentcolor") {
+                    c = Some(Color::parse(&t, st.color)?);
+                }
+            }
+            st.text_stroke_width = w;
+            st.text_stroke_color = c;
+        }
+        "font-feature-settings" => {
+            let mut out = Vec::new();
+            if !v.eq_ignore_ascii_case("normal") {
+                for part in split_commas(v) {
+                    let toks = split_ws(&part);
+                    let tag = toks.first()?.trim_matches(|c| c == '"' || c == '\'');
+                    let b = tag.as_bytes();
+                    if b.len() != 4 || !b.iter().all(|c| (0x20..=0x7e).contains(c)) {
+                        return None;
+                    }
+                    let val = match toks.get(1).map(|t| t.to_ascii_lowercase()) {
+                        None => 1,
+                        Some(t) if t == "on" => 1,
+                        Some(t) if t == "off" => 0,
+                        Some(t) => t.parse::<u32>().ok()?,
+                    };
+                    out.push(([b[0], b[1], b[2], b[3]], val));
+                }
+            }
+            st.font_features.settings = out;
+        }
+        "font-variant-numeric" => st.font_features.numeric = parse_variant_numeric(v)?,
+        "font-variant-ligatures" => st.font_features.ligatures = parse_variant_ligatures(v)?,
+        "font-variant-caps" => st.font_features.caps = parse_variant_caps(v)?,
+        "font-kerning" => {
+            st.font_features.kerning = match v.to_ascii_lowercase().as_str() {
+                "none" => vec![(*b"kern", 0)],
+                "normal" => vec![(*b"kern", 1)],
+                "auto" => Vec::new(),
+                _ => return None,
+            }
+        }
+        "font-variant" => {
+            // Each keyword belongs to exactly one longhand; `normal` resets them all.
+            let (mut lig, mut num, mut caps) = (Vec::new(), Vec::new(), Vec::new());
+            let lower = v.to_ascii_lowercase();
+            if lower != "normal" {
+                for t in split_ws(&lower) {
+                    if let Some(f) = parse_variant_ligatures(&t) {
+                        lig.extend(f);
+                    } else if let Some(f) = parse_variant_numeric(&t) {
+                        num.extend(f);
+                    } else if let Some(f) = parse_variant_caps(&t) {
+                        caps.extend(f);
+                    } else if !matches!(t.as_str(), "historical-forms" | "full-width" | "proportional-width" | "ruby" | "sub" | "super" | "position") {
+                        return None;
+                    }
+                }
+            }
+            st.font_features.ligatures = lig;
+            st.font_features.numeric = num;
+            st.font_features.caps = caps;
+        }
+        "text-decoration-color" => st.text_decoration.color = if v.eq_ignore_ascii_case("currentcolor") { None } else { Some(Color::parse(v, st.color)?) },
+        "text-decoration-style" => st.text_decoration.style = DecorationStyle::parse(v)?,
+        "text-decoration-thickness" => {
+            st.text_decoration.thickness = match v.to_ascii_lowercase().as_str() {
+                "auto" | "from-font" => None,
+                _ => Some(parse_decoration_thickness(v, cx)?),
+            }
+        }
+        "text-underline-offset" => {
+            st.text_underline_offset = if v.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                match parse_length(v, cx)? {
+                    d @ (Dim::Px(_) | Dim::Percent(_)) => Some(d),
+                    _ => return None,
+                }
+            }
+        }
+        "text-decoration-skip-ink" | "text-underline-position" | "text-decoration-skip" => {}
         "text-transform" => st.text_transform = TextTransform::parse(v)?,
         "white-space" => st.white_space = WhiteSpace::parse(v)?,
         "word-break" => st.word_break = WordBreak::parse(v)?,
         "text-wrap-style" => st.text_wrap_style = TextWrapStyle::parse(v)?,
         "color-scheme" => st.color_scheme = ColorScheme::parse(v)?,
+        "vertical-align" => {
+            st.vertical_align = match VerticalAlign::parse(v) {
+                Some(a) => a,
+                None => match parse_length(v, cx)? {
+                    Dim::Px(_) | Dim::Percent(_) | Dim::Calc(..) => VerticalAlign::Baseline,
+                    _ => return None,
+                },
+            }
+        }
+        "overflow-wrap" | "word-wrap" => st.overflow_wrap = OverflowWrap::parse(v)?,
+        "hyphens" | "-webkit-hyphens" => st.hyphens = Hyphens::parse(v)?,
+        "mix-blend-mode" => st.mix_blend_mode = BlendMode::parse_css(v)?,
+        "isolation" => {
+            st.isolation = match v.to_ascii_lowercase().as_str() {
+                "isolate" => true,
+                "auto" => false,
+                _ => return None,
+            }
+        }
+        "background-blend-mode" => st.background_blend_mode = split_commas(v).iter().map(|m| BlendMode::parse_css(m)).collect::<Option<_>>()?,
+        "background-clip" | "-webkit-background-clip" => st.background_clip = split_commas(v).iter().map(|m| BackgroundClip::parse(m)).collect::<Option<_>>()?,
+        "-webkit-text-fill-color" => {
+            st.text_fill_color = if v.eq_ignore_ascii_case("currentcolor") { None } else { Some(Color::parse(v, st.color)?) };
+        }
         "resize" => st.resize = Resize::parse(v)?,
         "accent-color" => st.accent_color = if v.eq_ignore_ascii_case("auto") { None } else { Some(Color::parse(v, st.color)?) },
         // `text-wrap-mode` is `white-space`'s wrapping half: nowrap collapses spaces and stays on one line.
@@ -1064,7 +1325,90 @@ fn apply_inner(
         "-webkit-line-clamp" | "line-clamp" => {
             st.line_clamp = if v.trim().eq_ignore_ascii_case("none") { None } else { v.trim().parse::<u32>().ok() };
         }
-        "list-style" | "list-style-type" => st.list_style_none = v.split_whitespace().any(|t| t.eq_ignore_ascii_case("none")),
+        "list-style-type" => {
+            st.list_style_type = ListStyleType::parse(v)?;
+            st.list_style_none = st.list_style_type == ListStyleType::None;
+        }
+        // Shorthand: `list-style: <type> || <position> || <image>` (images are ignored).
+        "list-style" => {
+            let (mut ty, mut pos) = (None, None);
+            for t in v.split_whitespace() {
+                if let Some(p) = ListStylePosition::parse(t) {
+                    pos = Some(p);
+                } else if let Some(k) = ListStyleType::parse(t) {
+                    ty = Some(k);
+                } else if !t.starts_with("url(") {
+                    return None;
+                }
+            }
+            st.list_style_type = ty.unwrap_or_default();
+            st.list_style_position = pos.unwrap_or_default();
+            st.list_style_none = st.list_style_type == ListStyleType::None;
+        }
+        "list-style-position" => st.list_style_position = ListStylePosition::parse(v)?,
+        "scroll-behavior" => st.scroll_behavior = ScrollBehavior::parse(v)?,
+        "border-image-source" => st.border_image.source = if v.trim().eq_ignore_ascii_case("none") { None } else { Some(parse_background_image(v, st.color, cx)?) },
+        "border-image-slice" => (st.border_image.slice, st.border_image.fill) = parse_border_image_slice(v)?,
+        "border-image-width" => st.border_image.width = parse_border_image_quad(v, cx, true)?,
+        "border-image-outset" => st.border_image.outset = parse_border_image_quad(v, cx, false)?,
+        "border-image-repeat" => st.border_image.repeat = parse_border_image_repeat(v)?,
+        // Shorthand: `<source> || <slice> [/ <width> | / <width>? / <outset>]? || <repeat>`.
+        "border-image" => {
+            let mut bi = BorderImage::default();
+            if !v.trim().eq_ignore_ascii_case("none") {
+                let (mut rest, mut reps) = (Vec::new(), Vec::new());
+                for t in split_ws(v) {
+                    if BorderImageRepeat::parse(&t).is_some() {
+                        reps.push(t);
+                    } else if t.eq_ignore_ascii_case("none") {
+                    } else if t.contains('(') && !t.starts_with("calc(") {
+                        bi.source = Some(parse_background_image(&t, st.color, cx)?);
+                    } else {
+                        rest.push(t);
+                    }
+                }
+                if !reps.is_empty() {
+                    bi.repeat = parse_border_image_repeat(&reps.join(" "))?;
+                }
+                let rest = rest.join(" ");
+                let mut parts = rest.split('/').map(str::trim);
+                if let Some(sl) = parts.next().filter(|p| !p.is_empty()) {
+                    (bi.slice, bi.fill) = parse_border_image_slice(sl)?;
+                }
+                if let Some(w) = parts.next().filter(|p| !p.is_empty()) {
+                    bi.width = parse_border_image_quad(w, cx, true)?;
+                }
+                if let Some(o) = parts.next().filter(|p| !p.is_empty()) {
+                    bi.outset = parse_border_image_quad(o, cx, false)?;
+                }
+                if parts.next().is_some() {
+                    return None;
+                }
+            }
+            st.border_image = bi;
+        }
+        // Hints with no visual effect here: validated and accepted so the cascade and
+        // `CSS.supports()` treat them as known.
+        "will-change" | "contain" | "content-visibility" | "transition-behavior" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "scrollbar-gutter" | "print-color-adjust" | "-webkit-print-color-adjust" | "forced-color-adjust" | "-webkit-tap-highlight-color" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "text-rendering" | "font-smooth" => {
+            if v.trim().is_empty() {
+                return None;
+            }
+        }
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => st.appearance = Appearance::parse(v).unwrap_or(Appearance::Auto),
+        "scrollbar-width" => st.scrollbar_width = ScrollbarWidth::parse(v)?,
+        "scrollbar-color" => {
+            let t = v.trim();
+            st.scrollbar_color = if t.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                let parts = split_ws(t);
+                if parts.len() != 2 {
+                    return None;
+                }
+                Some((Color::parse(&parts[0], st.color)?, Color::parse(&parts[1], st.color)?))
+            };
+        }
+        "background-attachment" => st.background_attachment = split_commas(v).iter().map(|m| BackgroundAttachment::parse(m)).collect::<Option<_>>()?,
         "text-overflow" => st.text_overflow_ellipsis = matches!(v.to_ascii_lowercase().as_str(), "ellipsis"),
         "text-shadow" => st.text_shadow = parse_text_shadows(v, st.color, cx)?,
         "filter" => st.filter = parse_filter_ops(v, st.color, cx)?,
@@ -1390,6 +1734,57 @@ fn parse_bg_size(v: &str, cx: &LengthContext) -> Option<BackgroundSize> {
             let b = p.get(1).map(|s| parse_length(s, cx)).unwrap_or(Some(Dim::Auto))?;
             Some(BackgroundSize::Explicit(a, b))
         }
+    }
+}
+
+/// Expand one to four values to top, right, bottom, left (the margin rule).
+fn quad<T: Copy>(v: &[T]) -> Option<[T; 4]> {
+    Some(match *v {
+        [a] => [a, a, a, a],
+        [a, b] => [a, b, a, b],
+        [a, b, c] => [a, b, c, b],
+        [a, b, c, d] => [a, b, c, d],
+        _ => return None,
+    })
+}
+
+fn parse_border_image_slice(v: &str) -> Option<([BorderImageValue; 4], bool)> {
+    let mut fill = false;
+    let mut vals = Vec::new();
+    for t in split_ws(v) {
+        if t.eq_ignore_ascii_case("fill") {
+            fill = true;
+        } else if let Some(p) = t.strip_suffix('%') {
+            vals.push(BorderImageValue::Dim(Dim::Percent(p.parse::<f32>().ok().filter(|p| *p >= 0.0)?)));
+        } else {
+            vals.push(BorderImageValue::Number(t.parse::<f32>().ok().filter(|n| *n >= 0.0)?));
+        }
+    }
+    Some((quad(&vals)?, fill))
+}
+
+fn parse_border_image_quad(v: &str, cx: &LengthContext, allow_auto: bool) -> Option<[BorderImageValue; 4]> {
+    let vals: Vec<BorderImageValue> = split_ws(v)
+        .iter()
+        .map(|t| {
+            if allow_auto && t.eq_ignore_ascii_case("auto") {
+                Some(BorderImageValue::Auto)
+            } else if let Ok(n) = t.parse::<f32>() {
+                (n >= 0.0).then_some(BorderImageValue::Number(n))
+            } else {
+                parse_length(t, cx).map(BorderImageValue::Dim)
+            }
+        })
+        .collect::<Option<_>>()?;
+    quad(&vals)
+}
+
+fn parse_border_image_repeat(v: &str) -> Option<[BorderImageRepeat; 2]> {
+    let r: Vec<BorderImageRepeat> = split_ws(v).iter().map(|t| BorderImageRepeat::parse(t)).collect::<Option<_>>()?;
+    match r[..] {
+        [a] => Some([a, a]),
+        [a, b] => Some([a, b]),
+        _ => None,
     }
 }
 
@@ -1774,6 +2169,63 @@ fn parse_background_image(v: &str, cur: Color, cx: &LengthContext) -> Option<Bac
     let v = v.trim();
     if let Some(inner) = strip_func(v, "url") {
         return Some(BackgroundImage::Url(inner.trim().trim_matches(|c| c == '"' || c == '\'').to_string()));
+    }
+    // A bare string is a URL inside `image-set()`.
+    if v.len() >= 2 && (v.starts_with('"') && v.ends_with('"') || v.starts_with('\'') && v.ends_with('\'')) {
+        return Some(BackgroundImage::Url(v[1..v.len() - 1].to_string()));
+    }
+    // `image-set()`: the 1x candidate (or the lowest resolution offered); `type()` filters
+    // to formats the engine decodes.
+    if let Some(inner) = strip_func(v, "image-set").or_else(|| strip_func(v, "-webkit-image-set")) {
+        let mut best: Option<(f32, BackgroundImage)> = None;
+        for cand in split_commas(inner) {
+            let toks = split_ws(&cand);
+            let img = parse_background_image(toks.first()?, cur, cx)?;
+            let mut res = 1.0f32;
+            let mut ok = true;
+            for t in &toks[1..] {
+                let lt = t.to_ascii_lowercase();
+                if let Some(ty) = strip_func(&lt, "type") {
+                    ok &= ["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml", "image/bmp"].contains(&ty.trim().trim_matches(|c| c == '"' || c == '\''));
+                } else if let Some(n) = lt.strip_suffix("dppx").or_else(|| lt.strip_suffix('x')) {
+                    res = n.parse().ok()?;
+                } else if let Some(n) = lt.strip_suffix("dpi") {
+                    res = n.parse::<f32>().ok()? / 96.0;
+                } else {
+                    return None;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let score = (res - 1.0).abs();
+            if best.as_ref().map_or(true, |(s, _)| score < *s) {
+                best = Some((score, img));
+            }
+        }
+        return best.map(|b| b.1);
+    }
+    // `cross-fade()`: approximated by the most heavily weighted image.
+    if let Some(inner) = strip_func(v, "cross-fade") {
+        let parts = split_commas(inner);
+        let n = parts.len() as f32;
+        let mut best: Option<(f32, BackgroundImage)> = None;
+        for p in &parts {
+            let toks = split_ws(p);
+            let (mut img, mut w) = (None, None);
+            for t in &toks {
+                if let Some(q) = t.strip_suffix('%').and_then(|q| q.parse::<f32>().ok()) {
+                    w = Some(q);
+                } else {
+                    img = Some(parse_background_image(t, cur, cx).or_else(|| Color::parse(t, cur).and_then(|_| parse_background_image(&format!("linear-gradient({t}, {t})"), cur, cx)))?);
+                }
+            }
+            let w = w.unwrap_or(100.0 / n);
+            if best.as_ref().map_or(true, |(bw, _)| w > *bw) {
+                best = Some((w, img?));
+            }
+        }
+        return best.map(|b| b.1);
     }
     let lower_head = v.split('(').next().unwrap_or("").trim().to_ascii_lowercase();
     let (repeating, base) = match lower_head.strip_prefix("repeating-") {

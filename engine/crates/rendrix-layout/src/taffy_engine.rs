@@ -682,13 +682,13 @@ fn compute_with_measure(tree: &mut TaffyTree<Ctx>, root_node: NodeId, avail: Siz
 
 /// The ids of every box whose `width` is `fit-content`, children before parents so an inner
 /// box is already pinned when an enclosing one measures it.
-fn fit_content_boxes(n: &LayoutNode, nodes: &HashMap<u64, Cached>) -> Vec<u64> {
-    fn walk(n: &LayoutNode, nodes: &HashMap<u64, Cached>, out: &mut Vec<u64>) {
+fn fit_content_boxes(n: &LayoutNode, nodes: &HashMap<u64, Cached>) -> Vec<(u64, Option<Dim>)> {
+    fn walk(n: &LayoutNode, nodes: &HashMap<u64, Cached>, out: &mut Vec<(u64, Option<Dim>)>) {
         for c in &n.children {
             walk(c, nodes, out);
         }
         if n.style.width == Dim::FitContent && nodes.contains_key(&n.id) {
-            out.push(n.id);
+            out.push((n.id, n.style.fit_content_limit));
         }
     }
     let mut out = Vec::new();
@@ -703,9 +703,9 @@ impl TaffyEngine {
     /// Shrink-to-fit is `max(min-content, min(available, max-content))`; `available` is the
     /// width the box filled in the pass that just ran. A box that resolves the same width as
     /// the previous layout keeps the geometry it already has.
-    fn resolve_fit_content(&mut self, ids: &[u64], measurer: &mut dyn TextMeasurer) -> bool {
+    fn resolve_fit_content(&mut self, ids: &[(u64, Option<Dim>)], measurer: &mut dyn TextMeasurer) -> bool {
         let mut changed = false;
-        for &id in ids {
+        for &(id, limit) in ids {
             let Some(c) = self.nodes.get(&id) else { continue };
             let node = c.node;
             let Ok(laid) = self.tree.layout(node).map(|l| (l.size.width, l.padding, l.border)) else { continue };
@@ -716,13 +716,22 @@ impl TaffyEngine {
             let _ = self.tree.set_style(node, style.clone());
             let max_content = self.measure_extent(node, AvailableSpace::MaxContent, measurer);
             let min_content = self.measure_extent(node, AvailableSpace::MinContent, measurer);
-            let target = min_content.max(available.min(max_content));
+            // `fit-content(L)` swaps the available width for `L` (percentages of the space the box filled).
+            let cap = match limit {
+                Some(Dim::Px(p)) => p,
+                Some(Dim::Percent(q)) => available * q / 100.0,
+                Some(Dim::Calc(q, p)) => available * q / 100.0 + p,
+                _ => available,
+            };
             // `size.width` is the content box under `content-box` sizing.
             let extra = if style.box_sizing == BoxSizing::ContentBox {
                 padding.left + padding.right + border.left + border.right
             } else {
                 0.0
             };
+            // `L` sizes the same box `width` does.
+            let cap = if limit.is_some() { cap + extra } else { cap };
+            let target = min_content.max(cap.min(max_content));
             style.size.width = Dimension::length((target - extra).max(0.0));
             let _ = self.tree.set_style(node, style);
             if self.fit_widths.insert(id, target) != Some(target) {

@@ -285,6 +285,8 @@ struct Composite {
     /// REPLACE-blend variant used for backdrop-filter layers: the shader resolves the
     /// backdrop itself, so the old destination must not be blended in a second time.
     replace_pipeline: wgpu::RenderPipeline,
+    src_in_pipeline: wgpu::RenderPipeline,
+    dst_out_pipeline: wgpu::RenderPipeline,
     /// Horizontal Gaussian pass into a layer-sized intermediate target.
     blur_pipeline: wgpu::RenderPipeline,
     /// Exact 1:1 copy of the finished offscreen frame into the caller's target view.
@@ -409,6 +411,12 @@ fn make_composite(device: &wgpu::Device, format: wgpu::TextureFormat) -> Composi
     let strip = wgpu::PrimitiveTopology::TriangleStrip;
     let pipeline = make_pipeline("rendrix composite pipeline", "vs_main", "fs_main", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), strip);
     let replace_pipeline = make_pipeline("rendrix composite replace", "vs_main", "fs_main", Some(wgpu::BlendState::REPLACE), strip);
+    // `source-in`: keep the layer only where the target already has alpha.
+    let src_in = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::DstAlpha, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add };
+    let src_in_pipeline = make_pipeline("rendrix composite source-in", "vs_main", "fs_main", Some(wgpu::BlendState { color: src_in, alpha: src_in }), strip);
+    // `destination-out`: erase the target where the layer has alpha.
+    let dst_out = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+    let dst_out_pipeline = make_pipeline("rendrix composite destination-out", "vs_main", "fs_main", Some(wgpu::BlendState { color: dst_out, alpha: dst_out }), strip);
     let blur_pipeline = make_pipeline("rendrix composite blur-h", "vs_main", "fs_blur_h", Some(wgpu::BlendState::REPLACE), strip);
     let blit_pipeline = make_pipeline("rendrix composite blit", "vs_blit", "fs_blit", Some(wgpu::BlendState::REPLACE), wgpu::PrimitiveTopology::TriangleList);
     let u_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -438,7 +446,7 @@ fn make_composite(device: &wgpu::Device, format: wgpu::TextureFormat) -> Composi
         address_mode_v: wgpu::AddressMode::ClampToEdge,
         ..Default::default()
     });
-    Composite { pipeline, replace_pipeline, blur_pipeline, blit_pipeline, u_layout, t_layout, u_buf, u_bind, sampler, slots: Vec::new(), slot_used: 0 }
+    Composite { pipeline, replace_pipeline, src_in_pipeline, dst_out_pipeline, blur_pipeline, blit_pipeline, u_layout, t_layout, u_buf, u_bind, sampler, slots: Vec::new(), slot_used: 0 }
 }
 
 /// Order resident glyphs newest-first for LRU repack (pure helper, unit-tested).
@@ -1703,7 +1711,7 @@ impl Renderer {
         // re-rasterising the whole prefix, so N backdrop layers cost O(N) work, not O(N^2).
         // The finished frame is published to the caller's view once, with a 1:1 blit.
         let segments = plan_segments(&list.items);
-        let need_acc = segments.iter().any(|s| matches!(s, Segment::Layer { info, .. } if !info.backdrop.is_empty()));
+        let need_acc = segments.iter().any(|s| matches!(s, Segment::Layer { info, .. } if !info.backdrop.is_empty() || info.blend.reads_backdrop()));
         let frame = self.target(size_px.0, size_px.1);
         let acc = if need_acc { Some(self.target(size_px.0, size_px.1)) } else { None };
         // Fold the clear into the first flat pass when one exists; only a layers-only
@@ -1728,7 +1736,7 @@ impl Renderer {
                     self.active_draw_slots.push(slot);
                 }
                 Segment::Layer { info, open, children } => {
-                    let backdrop = if !info.backdrop.is_empty() {
+                    let backdrop = if !info.backdrop.is_empty() || info.blend.reads_backdrop() {
                         if let Some(a) = acc.as_ref() {
                             self.snapshot_frame(enc, &frame, a);
                             acc.as_ref()
@@ -2236,6 +2244,8 @@ impl Renderer {
         // written to), so the REPLACE composite can cross-fade antialiased edges with it.
         let raw_view = backdrop.map(|b| b.view.clone()).unwrap_or_else(|| self.white_view.clone());
         let backdrop_needed = !info.backdrop.is_empty() && backdrop.is_some();
+        // `mix-blend-mode`: the shader blends with the raw backdrop snapshot and replaces.
+        let blend_code = if backdrop.is_some() { info.blend.code() } else { 0 };
         let (csig, bsig) = (cb * scale, bb * scale);
         // Separable blur: horizontal half into a layer-sized / full-viewport intermediate,
         // vertical half in the composite fragment shader. No-blur layers skip both passes.
@@ -2309,7 +2319,7 @@ impl Renderer {
             rect: [x0, y0, lw as f32, lh as f32],
             params: [info.opacity, csig, bsig, info.radius * scale],
             filter: [gray, bright, if backdrop_needed { 1.0 } else { 0.0 }, poly_px.len().min(MAX_POLY_POINTS) as f32],
-            fx2: [bg_gray, bg_bright, 0.0, 0.0],
+            fx2: [bg_gray, bg_bright, blend_code as f32, 0.0],
             mask: mask_rect,
             mask_uv,
             cm: rendrix_css::filter_color_matrix(&info.filter),
@@ -2398,7 +2408,15 @@ impl Renderer {
                 self.release_target(h);
             }
         }
-        let pipeline = if backdrop_needed { &self.comp.replace_pipeline } else { &self.comp.pipeline };
+        let pipeline = if backdrop_needed || blend_code != 0 {
+            &self.comp.replace_pipeline
+        } else {
+            match info.blend {
+                rendrix_css::BlendMode::SourceIn => &self.comp.src_in_pipeline,
+                rendrix_css::BlendMode::DestinationOut => &self.comp.dst_out_pipeline,
+                _ => &self.comp.pipeline,
+            }
+        };
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rendrix composite pass"),
@@ -2608,7 +2626,7 @@ impl Renderer {
                     let sc = (xf[0] * xf[3] - xf[1] * xf[2]).abs().sqrt().max(1e-3);
                     for g in &para.glyphs {
                         let run = &t.content.runs[g.run.min(t.content.runs.len() - 1)];
-                        let color = mul_alpha(run.style.color, op);
+                        let color = mul_alpha(run.style.text_fill_color.unwrap_or(run.style.color), op);
                         if color[3] <= 0.0 {
                             continue;
                         }
@@ -2653,21 +2671,53 @@ impl Renderer {
                         if !(deco.underline || deco.line_through || deco.overline) {
                             continue;
                         }
-                        let thick = (run.style.font_size / 14.0).max(1.0);
+                        let fs = run.style.font_size;
+                        let thick = deco.thickness.and_then(|d| d.resolve(fs)).unwrap_or((fs / 14.0).max(1.0)).max(0.5);
+                        let under = run.style.text_underline_offset.and_then(|d| d.resolve(fs)).unwrap_or(fs * 0.12);
                         let mut lines = Vec::new();
                         if deco.underline {
-                            lines.push(seg.line_y + run.style.font_size * 0.12);
+                            lines.push(seg.line_y + under);
                         }
                         if deco.line_through {
-                            lines.push(seg.line_y - run.style.font_size * 0.3);
+                            lines.push(seg.line_y - fs * 0.3);
                         }
                         if deco.overline {
-                            lines.push(seg.line_y - run.style.font_size * 0.85);
+                            lines.push(seg.line_y - fs * 0.85);
                         }
+                        let color = mul_alpha(deco.color.unwrap_or(run.style.color), op);
+                        let (x0, w) = (t.x + seg.x, seg.w);
                         for y in lines {
-                            let mut i = base([t.x + seg.x, t.y + y, seg.w, thick], 0.0);
-                            i.c[0] = mul_alpha(run.style.color, op);
-                            push_inst(insts, batches, Tex::Atlas, i, blur_local);
+                            let y = t.y + y;
+                            let mut put = |r: [f32; 4]| {
+                                let mut i = base(r, 0.0);
+                                i.c[0] = color;
+                                push_inst(insts, batches, Tex::Atlas, i, blur_local);
+                            };
+                            match deco.style {
+                                rendrix_css::DecorationStyle::Solid => put([x0, y, w, thick]),
+                                rendrix_css::DecorationStyle::Double => {
+                                    put([x0, y, w, thick]);
+                                    put([x0, y + thick * 2.0, w, thick]);
+                                }
+                                rendrix_css::DecorationStyle::Dotted | rendrix_css::DecorationStyle::Dashed => {
+                                    let (on, off) = if deco.style == rendrix_css::DecorationStyle::Dotted { (thick, thick) } else { (thick * 3.0, thick * 2.0) };
+                                    let mut x = x0;
+                                    while x < x0 + w {
+                                        put([x, y, on.min(x0 + w - x), thick]);
+                                        x += on + off;
+                                    }
+                                }
+                                rendrix_css::DecorationStyle::Wavy => {
+                                    // A sine drawn as short columns: amplitude and period grow with thickness.
+                                    let (amp, period, step) = (thick * 1.5, thick * 6.0 + 4.0, 1.0f32);
+                                    let mut x = x0;
+                                    while x < x0 + w {
+                                        let dy = amp * (std::f32::consts::TAU * (x - x0) / period).sin();
+                                        put([x, y + amp + dy, step.min(x0 + w - x) + 0.5, thick]);
+                                        x += step;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3960,7 +4010,7 @@ mod tests {
     // ---- Offscreen compositing layers --------------------------------------------------
 
     fn layer(rect: [f32; 4]) -> LayerInfo {
-        LayerInfo { rect, mask: None, radius: 0.0, opacity: 1.0, filter: Vec::new(), backdrop: Vec::new(), polygon: Vec::new() }
+        LayerInfo { rect, opacity: 1.0, ..Default::default() }
     }
 
     /// A `mask-image` slot multiplies the composited layer: transparent mask texels hide the
@@ -3986,6 +4036,7 @@ mod tests {
                 filter: Vec::new(),
                 backdrop: Vec::new(),
                 polygon: Vec::new(),
+                ..Default::default()
             }));
             l.push(rect(16.0, 16.0, 32.0, 32.0, Color::from_u8(255, 0, 0, 1.0)));
             l.push(Item::PopLayer);
