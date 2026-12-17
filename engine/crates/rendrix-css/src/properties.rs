@@ -1714,8 +1714,13 @@ fn apply_inner(
                 st.mask_image = None;
                 st.mask_gradient = None;
             } else {
+                // Mask-only keywords (mode, composite) are not part of the background grammar.
+                let kept: Vec<String> = split_ws(v)
+                    .into_iter()
+                    .filter(|t| !matches!(t.to_ascii_lowercase().as_str(), "alpha" | "luminance" | "match-source" | "add" | "subtract" | "intersect" | "exclude" | "no-clip"))
+                    .collect();
                 let mut bg = ComputedStyle::default();
-                apply_inner(&mut bg, &ComputedStyle::default(), "background", v, cx, cx)?;
+                apply_inner(&mut bg, &ComputedStyle::default(), "background", &kept.join(" "), cx, cx)?;
                 st.mask_image = None;
                 st.mask_gradient = None;
                 match bg.background_images.first().cloned() {

@@ -1601,7 +1601,7 @@ impl ComputedStyle {
             || !self.filter.is_empty()
             || !self.backdrop_filter.is_empty()
             || !matches!(self.clip_path, ClipPath::None)
-            || self.mask_image.is_some()
+            || (self.mask_image.is_some() || self.mask_gradient.is_some())
             || self.perspective.is_some()
             || self.transform_style == TransformStyle::Preserve3d
     }
