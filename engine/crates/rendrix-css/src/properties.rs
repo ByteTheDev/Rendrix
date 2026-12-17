@@ -182,6 +182,39 @@ pub fn apply_declaration(style: &mut ComputedStyle, parent: &ComputedStyle, name
     lcx_own.container_h = sc.container_basis.1.unwrap_or(sc.viewport_h);
     lcx_own.vertical = style.writing_mode.is_vertical();
     let lcx_parent = LengthContext { font_size: parent.font_size, ..lcx_own };
+    // Insets and sizes that use `anchor()`/`anchor-size()` are kept as text and resolved after
+    // layout, once the anchors have boxes. Any other value for the slot clears it.
+    if let Some(targets) = anchor_targets(name, value) {
+        let uses_anchor = |v: &str| {
+            let l = v.to_ascii_lowercase();
+            l.contains("anchor(") || l.contains("anchor-size(")
+        };
+        if targets.iter().any(|(_, v)| uses_anchor(v)) {
+            let mut trial = style.clone();
+            for (side, v) in &targets {
+                let slot = anchor_slot(side).unwrap_or(0);
+                trial.anchor_exprs.retain(|(s, _)| *s != slot);
+                if uses_anchor(v) {
+                    trial.anchor_exprs.push((slot, v.clone()));
+                    match slot {
+                        4 => trial.width = Dim::Auto,
+                        5 => trial.height = Dim::Auto,
+                        i => trial.inset[i as usize] = Dim::Auto,
+                    }
+                } else if apply_inner(&mut trial, parent, side, v, &lcx_own, &lcx_parent).is_none() {
+                    return false;
+                }
+            }
+            *style = trial;
+            return true;
+        }
+        if !style.anchor_exprs.is_empty() {
+            for (side, _) in &targets {
+                let slot = anchor_slot(side).unwrap_or(0);
+                style.anchor_exprs.retain(|(s, _)| *s != slot);
+            }
+        }
+    }
     if let Some(sides) = logical_border(name) {
         // A two-sided shorthand (`border-inline: 1px solid red`) sets both sides; a two-sided
         // longhand takes start then end (`border-inline-width: 1px 4px`).
@@ -226,6 +259,47 @@ pub fn apply_declaration(style: &mut ComputedStyle, parent: &ComputedStyle, name
 
 /// Physical longhands for a logical margin/padding/inset property in the engine's
 /// horizontal-tb, left-to-right flow: `*-inline` is left/right and `*-block` is top/bottom.
+fn anchor_slot(name: &str) -> Option<u8> {
+    Some(match name {
+        "top" => 0,
+        "right" => 1,
+        "bottom" => 2,
+        "left" => 3,
+        "width" => 4,
+        "height" => 5,
+        _ => return None,
+    })
+}
+
+/// The physical inset/size longhands a declaration sets, each with its value, when they are
+/// slots `anchor()`/`anchor-size()` can fill.
+fn anchor_targets(name: &str, value: &str) -> Option<Vec<(String, String)>> {
+    let name = name.to_ascii_lowercase();
+    if anchor_slot(&name).is_some() {
+        return Some(vec![(name, value.to_string())]);
+    }
+    if name == "inset" {
+        let p = split_ws(value);
+        let (t, r, b, l) = match p.len() {
+            1 => (0, 0, 0, 0),
+            2 => (0, 1, 0, 1),
+            3 => (0, 1, 2, 1),
+            4 => (0, 1, 2, 3),
+            _ => return None,
+        };
+        return Some(vec![("top".into(), p[t].clone()), ("right".into(), p[r].clone()), ("bottom".into(), p[b].clone()), ("left".into(), p[l].clone())]);
+    }
+    if name.starts_with("inset-") {
+        let sides = logical_sides(&name)?;
+        let p = split_ws(value);
+        return Some(sides.iter().enumerate().map(|(i, s)| (s.to_string(), p.get(i).or(p.first()).cloned().unwrap_or_default())).collect());
+    }
+    if name == "inline-size" || name == "block-size" {
+        return Some(vec![(if name == "inline-size" { "width" } else { "height" }.to_string(), value.to_string())]);
+    }
+    None
+}
+
 pub fn logical_sides(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "margin-inline" => &["margin-left", "margin-right"],
@@ -401,6 +475,11 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "position-try" => cp!(position_try),
+        "position-try-fallbacks" => cp!(position_try),
+        "position-area" => cp!(position_area),
+        "position-anchor" => cp!(position_anchor),
+        "anchor-name" => cp!(anchor_name),
         "transform-style" => cp!(transform_style),
         "backface-visibility" => cp!(backface_visibility),
         "perspective-origin" => cp!(perspective_origin),
@@ -419,7 +498,7 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "border-image-slice" => cp!(border_image),
         "border-image-source" => cp!(border_image),
         "border-image" => cp!(border_image),
-        "will-change" | "contain" | "content-visibility" | "transition-behavior" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "scrollbar-gutter" | "print-color-adjust" | "-webkit-print-color-adjust" | "forced-color-adjust" | "-webkit-tap-highlight-color" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "text-rendering" | "font-smooth" => true,
+        "will-change" | "contain" | "content-visibility" | "transition-behavior" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "scrollbar-gutter" | "print-color-adjust" | "-webkit-print-color-adjust" | "forced-color-adjust" | "-webkit-tap-highlight-color" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "text-rendering" | "font-smooth" | "anchor-scope" | "position-visibility" | "position-try-order" => true,
         "background-attachment" => cp!(background_attachment),
         "scrollbar-color" => cp!(scrollbar_color),
         "scrollbar-width" => cp!(scrollbar_width),
@@ -1452,6 +1531,71 @@ fn apply_inner(
         }
         "list-style-position" => st.list_style_position = ListStylePosition::parse(v)?,
         "scroll-behavior" => st.scroll_behavior = ScrollBehavior::parse(v)?,
+        "anchor-name" => {
+            let t = v.trim();
+            st.anchor_name = if t.eq_ignore_ascii_case("none") {
+                Vec::new()
+            } else {
+                let names: Vec<String> = split_commas(t).iter().map(|n| n.trim().to_string()).collect();
+                if names.iter().any(|n| !n.starts_with("--")) {
+                    return None;
+                }
+                names
+            };
+        }
+        "position-anchor" => {
+            let t = v.trim();
+            st.position_anchor = if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("none") {
+                None
+            } else if t.starts_with("--") {
+                Some(t.to_string())
+            } else {
+                return None;
+            };
+        }
+        "position-area" | "inset-area" => st.position_area = if v.trim().eq_ignore_ascii_case("none") { None } else { Some(crate::style::parse_position_area(v)?) },
+        "position-try-fallbacks" | "position-try" => {
+            let mut t = v.trim();
+            // `position-try: <order>? <fallbacks>`.
+            for order in ["normal", "most-width", "most-height", "most-block-size", "most-inline-size"] {
+                if let Some(rest) = t.strip_prefix(order) {
+                    if rest.is_empty() || rest.starts_with(' ') {
+                        t = rest.trim();
+                    }
+                }
+            }
+            st.position_try = if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                Vec::new()
+            } else {
+                let mut out = Vec::new();
+                for item in split_commas(t) {
+                    let item = item.trim().to_ascii_lowercase();
+                    let toks: Vec<&str> = item.split_whitespace().collect();
+                    if toks.iter().all(|k| k.starts_with("flip-") || k.starts_with("--")) {
+                        let mut o = crate::style::AnchorTry::default();
+                        for k in &toks {
+                            match *k {
+                                "flip-block" => o.flip_y = true,
+                                "flip-inline" => o.flip_x = true,
+                                "flip-start" => {
+                                    o.flip_x = true;
+                                    o.flip_y = true;
+                                }
+                                // Named `@position-try` rules are not supported: skip them.
+                                _ => {}
+                            }
+                        }
+                        if o.flip_x || o.flip_y {
+                            out.push(o);
+                        }
+                    } else {
+                        let inner = strip_func(&item, "position-area").unwrap_or(&item);
+                        out.push(crate::style::AnchorTry { area: Some(crate::style::parse_position_area(inner)?), ..Default::default() });
+                    }
+                }
+                out
+            };
+        }
         "perspective" => st.perspective = if v.trim().eq_ignore_ascii_case("none") { None } else { Some(parse_px(v, cx).filter(|d| *d >= 0.0)?) },
         "perspective-origin" => st.perspective_origin = parse_bg_position(&split_ws(v), cx)?,
         "backface-visibility" | "-webkit-backface-visibility" => st.backface_visibility = BackfaceVisibility::parse(v)?,
@@ -1503,7 +1647,7 @@ fn apply_inner(
         }
         // Hints with no visual effect here: validated and accepted so the cascade and
         // `CSS.supports()` treat them as known.
-        "will-change" | "contain" | "content-visibility" | "transition-behavior" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "scrollbar-gutter" | "print-color-adjust" | "-webkit-print-color-adjust" | "forced-color-adjust" | "-webkit-tap-highlight-color" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "text-rendering" | "font-smooth" => {
+        "will-change" | "contain" | "content-visibility" | "transition-behavior" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "scrollbar-gutter" | "print-color-adjust" | "-webkit-print-color-adjust" | "forced-color-adjust" | "-webkit-tap-highlight-color" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "text-rendering" | "font-smooth" | "anchor-scope" | "position-visibility" | "position-try-order" => {
             if v.trim().is_empty() {
                 return None;
             }

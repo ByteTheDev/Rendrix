@@ -691,6 +691,88 @@ impl TransformOp {
 keyword_enum!(
     /// `backface-visibility`.
     BackfaceVisibility { Visible => "visible", Hidden => "hidden" } default Visible);
+
+/// One region choice on one axis of the `position-area` grid around an anchor.
+pub mod anchor_region {
+    pub const START: u8 = 0;
+    pub const CENTER: u8 = 1;
+    pub const END: u8 = 2;
+    /// The start and centre cells: the box ends at the anchor's end edge.
+    pub const SPAN_START: u8 = 3;
+    /// The centre and end cells: the box starts at the anchor's start edge.
+    pub const SPAN_END: u8 = 4;
+    pub const ALL: u8 = 5;
+
+    /// The region on the other side of the anchor.
+    pub fn flip(r: u8) -> u8 {
+        match r {
+            START => END,
+            END => START,
+            SPAN_START => SPAN_END,
+            SPAN_END => SPAN_START,
+            r => r,
+        }
+    }
+}
+
+/// One `position-try-fallbacks` option: flips of the box's own placement and/or a
+/// replacement `position-area`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AnchorTry {
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub area: Option<(u8, u8)>,
+}
+
+/// Parse a `position-area` value into (horizontal, vertical) [`anchor_region`]s.
+pub fn parse_position_area(v: &str) -> Option<(u8, u8)> {
+    use anchor_region::*;
+    // (axis: 0 horizontal / 1 vertical / 2 either, region)
+    fn kw(k: &str) -> Option<(u8, u8)> {
+        Some(match k {
+            "left" | "x-start" | "inline-start" | "self-inline-start" | "x-self-start" => (0, START),
+            "right" | "x-end" | "inline-end" | "self-inline-end" | "x-self-end" => (0, END),
+            "span-left" | "span-x-start" | "span-inline-start" => (0, SPAN_START),
+            "span-right" | "span-x-end" | "span-inline-end" => (0, SPAN_END),
+            "top" | "y-start" | "block-start" | "self-block-start" | "y-self-start" => (1, START),
+            "bottom" | "y-end" | "block-end" | "self-block-end" | "y-self-end" => (1, END),
+            "span-top" | "span-y-start" | "span-block-start" => (1, SPAN_START),
+            "span-bottom" | "span-y-end" | "span-block-end" => (1, SPAN_END),
+            "center" => (2, CENTER),
+            "span-all" => (2, ALL),
+            "start" | "self-start" => (3, START),
+            "end" | "self-end" => (3, END),
+            "span-start" | "span-self-start" => (3, SPAN_START),
+            "span-end" | "span-self-end" => (3, SPAN_END),
+            _ => return None,
+        })
+    }
+    let toks: Vec<String> = v.split_whitespace().map(|t| t.to_ascii_lowercase()).collect();
+    match toks.as_slice() {
+        [a] => {
+            let (ax, r) = kw(a)?;
+            Some(match ax {
+                0 => (r, ALL),
+                1 => (ALL, r),
+                // A single logical or shared keyword applies to both axes.
+                _ => (r, r),
+            })
+        }
+        [a, b] => {
+            let (aa, ra) = kw(a)?;
+            let (ab, rb) = kw(b)?;
+            // Logical pairs read block then inline; physical keywords say their own axis.
+            let (x, y) = match (aa, ab) {
+                (0, 1) | (0, 2) | (2, 1) => (ra, rb),
+                (1, 0) | (1, 2) | (2, 0) => (rb, ra),
+                (0, 0) | (1, 1) => return None,
+                _ => (rb, ra),
+            };
+            Some((x, y))
+        }
+        _ => None,
+    }
+}
 keyword_enum!(
     /// `transform-style`: `preserve-3d` keeps children in their parent's 3D space.
     TransformStyle { Flat => "flat", Preserve3d => "preserve-3d" } default Flat);
@@ -899,6 +981,16 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// Inset (0..4 = top, right, bottom, left) and size (4 = width, 5 = height) values that use `anchor()` or `anchor-size()`, kept as text and resolved after layout.
+    pub anchor_exprs: Vec<(u8, String)>,
+    /// `position-try-fallbacks`: placements tried in order when the box overflows the viewport.
+    pub position_try: Vec<AnchorTry>,
+    /// `position-area`: (horizontal, vertical) regions of the 3x3 grid around the anchor, see [`AnchorRegion`].
+    pub position_area: Option<(u8, u8)>,
+    /// `position-anchor`: the default anchor for `anchor()` and `position-area`.
+    pub position_anchor: Option<String>,
+    /// `anchor-name`: the names this box is an anchor for.
+    pub anchor_name: Vec<String>,
     /// `transform-style`.
     pub transform_style: TransformStyle,
     /// `backface-visibility`.
@@ -1087,6 +1179,11 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            anchor_exprs: Vec::new(),
+            position_try: Vec::new(),
+            position_area: None,
+            position_anchor: None,
+            anchor_name: Vec::new(),
             transform_style: TransformStyle::Flat,
             backface_visibility: BackfaceVisibility::Visible,
             perspective_origin: (Dim::Percent(50.0), Dim::Percent(50.0)),
@@ -1217,6 +1314,11 @@ impl ComputedStyle {
         self.display == other.display
             && self.position == other.position
             && self.inset == other.inset
+            && self.anchor_exprs == other.anchor_exprs
+            && self.anchor_name == other.anchor_name
+            && self.position_anchor == other.position_anchor
+            && self.position_area == other.position_area
+            && self.position_try == other.position_try
             && self.float == other.float
             && self.clear == other.clear
             && self.overflow_x == other.overflow_x

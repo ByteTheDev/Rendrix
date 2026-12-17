@@ -544,3 +544,46 @@ fn backface_hidden_skips_the_flipped_face() {
     let c = px(&img, 100, 50, 50);
     assert!(close(c, [0, 0, 255], 40), "{c:?}");
 }
+
+#[test]
+fn anchor_functions_place_and_size_boxes() {
+    let html = r#"<div style="position:relative;width:600px;height:400px">
+                    <div id="btn" style="position:absolute;left:100px;top:50px;width:80px;height:30px;anchor-name:--btn"></div>
+                    <div id="tip" style="position:absolute;position-anchor:--btn;top:calc(anchor(bottom) + 8px);left:anchor(left);width:anchor-size(width);height:20px"></div>
+                    <div id="side" style="position:absolute;left:anchor(--btn right);bottom:anchor(--btn top);width:10px;height:10px"></div>
+                    <div id="lost" style="position:absolute;top:anchor(--nope bottom, 7px);left:3px;width:10px;height:10px"></div>
+                  </div>"#;
+    let mut e = engine(html, "body { margin: 0 }", 800.0, 600.0);
+    let tip = rect(&mut e, "tip");
+    assert!(near(tip[0], 100.0) && near(tip[1], 88.0) && near(tip[2], 80.0), "{tip:?}");
+    let side = rect(&mut e, "side");
+    assert!(near(side[0], 180.0) && near(side[1], 40.0), "{side:?}");
+    let lost = rect(&mut e, "lost");
+    assert!(near(lost[0], 3.0) && near(lost[1], 7.0), "fallback is used when the anchor is missing: {lost:?}");
+    // Moving the anchor moves what is tethered to it on the next (incremental) layout.
+    let btn = by_id(&e, "btn");
+    e.doc.set_attr(btn, "style", "position:absolute;left:300px;top:10px;width:120px;height:30px;anchor-name:--btn");
+    e.update(0.016);
+    let tip = rect(&mut e, "tip");
+    assert!(near(tip[0], 300.0) && near(tip[1], 48.0) && near(tip[2], 120.0), "{tip:?}");
+}
+
+#[test]
+fn position_area_and_try_fallbacks() {
+    let html = r#"<div id="a" style="position:absolute;left:200px;top:100px;width:100px;height:40px;anchor-name:--a"></div>
+                  <div id="below" style="position:absolute;position-anchor:--a;position-area:bottom;width:60px;height:20px"></div>
+                  <div id="corner" style="position:absolute;position-anchor:--a;position-area:top right;width:30px;height:30px"></div>
+                  <div id="spans" style="position:absolute;position-anchor:--a;position-area:bottom span-right;width:30px;height:10px;margin-top:4px"></div>
+                  <div id="z" style="position:absolute;left:300px;top:560px;width:50px;height:20px;anchor-name:--z"></div>
+                  <div id="flip" style="position:absolute;position-anchor:--z;position-area:bottom;position-try-fallbacks:flip-block;width:40px;height:60px"></div>"#;
+    let mut e = engine(html, "body { margin: 0 }", 800.0, 600.0);
+    let below = rect(&mut e, "below");
+    assert!(near(below[0], 220.0) && near(below[1], 140.0), "{below:?}");
+    let corner = rect(&mut e, "corner");
+    assert!(near(corner[0], 300.0) && near(corner[1], 70.0), "{corner:?}");
+    let spans = rect(&mut e, "spans");
+    assert!(near(spans[0], 200.0) && near(spans[1], 144.0), "{spans:?}");
+    // Below `--z` would overflow the 600px viewport, so it flips above.
+    let flip = rect(&mut e, "flip");
+    assert!(near(flip[0], 305.0) && near(flip[1], 500.0), "{flip:?}");
+}

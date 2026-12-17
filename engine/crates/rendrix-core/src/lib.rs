@@ -4,6 +4,7 @@
 //! Interaction (hit testing, scrolling, text editing) works against the geometry of the last frame.
 //! The engine knows nothing about windows, GPUs or JavaScript; those layers sit above it.
 
+mod anchor;
 mod assets;
 mod boxtree;
 mod table;
@@ -821,6 +822,7 @@ impl Engine {
                     self.layout_result = LayoutResult::default();
                 }
             }
+            self.apply_anchor_positioning();
             self.stats.layouts += 1;
             self.stats.last_layout_micros = t1.elapsed().as_micros() as u64;
         }
