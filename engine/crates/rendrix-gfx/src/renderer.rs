@@ -221,6 +221,9 @@ struct TargetTex {
 }
 
 /// Fixed-size uniform block for the composite shader (7 vec4s, 112 bytes).
+/// Identity colour matrix for [`LayerU::cm`] / [`LayerU::bcm`].
+const IDENTITY_CM: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LayerU {
@@ -233,6 +236,10 @@ struct LayerU {
     fx2: [f32; 4],            // xy = backdrop grayscale / brightness (backdrop-filter ops)
     mask: [f32; 4],           // mask box in layer-local device px (zw <= 0 = no mask)
     mask_uv: [f32; 4],        // xy = mask texture origin, zw = mask texture extent
+    /// Content colour matrix (`filter`), rows `[m0, m1, m2, offset]` for r/g/b, then `[alpha, ..]`.
+    cm: [[f32; 4]; 4],
+    /// Backdrop colour matrix (`backdrop-filter`), same layout.
+    bcm: [[f32; 4]; 4],
 }
 
 /// Per-draw-chunk GPU state. Every pass of a top-level frame is recorded into a single
@@ -2039,6 +2046,8 @@ impl Renderer {
             params: [1.0, 0.0, 0.0, 0.0],
             filter: [0.0, 1.0, 0.0, 0.0],
             fx2: [0.0; 4],
+            cm: IDENTITY_CM,
+            bcm: IDENTITY_CM,
             mask: [0.0; 4],
             mask_uv: [0.0; 4],
         };
@@ -2104,6 +2113,8 @@ impl Renderer {
             params: [0.0; 4],
             filter: [0.0; 4],
             fx2: [0.0; 4],
+            cm: IDENTITY_CM,
+            bcm: IDENTITY_CM,
             mask: [0.0; 4],
             mask_uv: [0.0; 4],
         };
@@ -2294,6 +2305,8 @@ impl Renderer {
             fx2: [bg_gray, bg_bright, 0.0, 0.0],
             mask: mask_rect,
             mask_uv,
+            cm: rendrix_css::filter_color_matrix(&info.filter),
+            bcm: rendrix_css::filter_color_matrix(&info.backdrop),
         };
         let slot = self.take_comp_slot();
         self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
@@ -2446,6 +2459,25 @@ impl Renderer {
                         Fill::Solid(c) => i.c[0] = mul_alpha(*c, op),
                         Fill::Linear { angle, stops } => set_gradient(&mut i, 1.0, *angle, stops, op),
                         Fill::Radial { stops } => set_gradient(&mut i, 2.0, 0.0, stops, op),
+                        Fill::Gradient(_) => {}
+                    }
+                    if let Fill::Gradient(g) = &r.fill {
+                        // A border on a gradient box draws once, underneath, from its own
+                        // instance: chunk instances reuse the border fields for geometry.
+                        if let Some(b) = &r.border {
+                            let mut bi = i;
+                            bi.border = b.widths;
+                            bi.bcolor = mul_alpha(b.colors[0], op);
+                            for k in 0..4 {
+                                bi.bcolors[k] = mul_alpha(b.colors[k], op);
+                                bi.bstyle[k] = b.styles[k] as f32;
+                            }
+                            push_inst(insts, batches, Tex::Atlas, bi, blur_local);
+                        }
+                        for gi in gradient_insts(&i, &r.rect, g, op) {
+                            push_inst(insts, batches, Tex::Atlas, gi, blur_local);
+                        }
+                        continue;
                     }
                     if let Some(b) = &r.border {
                         i.border = b.widths;
@@ -3108,6 +3140,74 @@ fn set_gradient(i: &mut Inst, kind: f32, angle: f32, stops: &[(Color, f32)], op:
     }
 }
 
+/// Expand a [`Gradient`] into GPU instances. The shader evaluates up to four stops per
+/// instance, so longer ramps are split into chunks that share their boundary stop; each chunk
+/// is transparent outside its own range (flags 1/2), so together they paint the full ramp
+/// without overlap. Geometry (radial centre/radii, conic centre) travels in `bcolors[3]` and
+/// the repeat window in `bcolors[2]`; these are free because gradient chunks carry no border.
+fn gradient_insts(base: &Inst, rect: &[f32; 4], g: &Gradient, op: f32) -> Vec<Inst> {
+    let stops = &g.stops;
+    let n = stops.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut proto = *base;
+    proto.border = [0.0; 4];
+    proto.bcolors = [[0.0; 4]; 4];
+    proto.bstyle = [0.0; 4];
+    if n == 1 {
+        proto.c[0] = mul_alpha(stops[0].0, op);
+        return vec![proto];
+    }
+    let (kind, angle, geo) = match g.shape {
+        GradientShape::Linear { angle } => (1.0, angle, [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5, 0.0, 0.0]),
+        GradientShape::Radial { center, radii } => (2.0, 0.0, [center[0], center[1], radii[0].max(1e-3), radii[1].max(1e-3)]),
+        GradientShape::Conic { center, from } => (3.0, from, [center[0], center[1], 0.0, 0.0]),
+    };
+    proto.xf1[3] = kind;
+    proto.extra[0] = angle;
+    proto.bcolors[3] = geo;
+    let mut flags = 8u32;
+    if g.repeating {
+        let (first, last) = (stops[0].1, stops[n - 1].1);
+        let period = last - first;
+        if period <= 1e-6 {
+            // A zero-length repeating ramp renders as its last colour (CSS: the average,
+            // which for a hard ramp is visually the same for the common single-colour case).
+            proto.xf1[3] = 0.0;
+            proto.c[0] = mul_alpha(stops[n - 1].0, op);
+            return vec![proto];
+        }
+        flags |= 4;
+        proto.bcolors[2] = [first, period, 0.0, 0.0];
+    }
+    let mut out = Vec::with_capacity((n + 1) / 3);
+    let mut start = 0;
+    loop {
+        let end = (start + 3).min(n - 1);
+        let mut i = proto;
+        let mut f = flags;
+        if start > 0 {
+            f |= 1;
+        }
+        if end < n - 1 {
+            f |= 2;
+        }
+        i.clip_info[3] = f as f32;
+        i.extra[1] = (end - start + 1) as f32;
+        for (k, (c, p)) in stops[start..=end].iter().enumerate() {
+            i.c[k] = mul_alpha(*c, op);
+            i.stops[k] = *p;
+        }
+        out.push(i);
+        if end == n - 1 {
+            break;
+        }
+        start = end;
+    }
+    out
+}
+
 /// Fold a filter stack to per-instance factors: `(grayscale 0..1, brightness, blur radius px)`.
 /// Sequential grayscale ops compose as `1 - Π(1 - g)`; brightness multiplies; blur radii add
 /// (capped — the offset-copy expansion below is O(blur) work per instance).
@@ -3119,6 +3219,9 @@ fn filter_fold(stack: &[Vec<FilterOp>]) -> (f32, f32, f32) {
                 FilterOp::Grayscale(x) => g += (1.0 - g) * x,
                 FilterOp::Brightness(x) => b *= x,
                 FilterOp::Blur(x) => r += x,
+                // Colour-matrix ops always travel through an offscreen layer (see
+                // `FilterOp::is_instance_foldable`); the layer composite applies them.
+                _ => {}
             }
         }
     }

@@ -3,9 +3,9 @@
 use crate::boxtree::ANON;
 use crate::Engine;
 use rendrix_css::animation::{mat_apply, mat_invert, mat_mul, transform_matrix, Matrix, IDENTITY};
-use rendrix_css::{BackgroundImage, BackgroundRepeat, BackgroundSize, BorderStyle, ClipPath, Color, ComputedStyle, Dim, FilterOp, ObjectFit, Overflow, PointerEvents, Position, Visibility, WhiteSpace};
+use rendrix_css::{BackgroundImage, BackgroundRepeat, BackgroundSize, BorderStyle, RadialSize, ClipPath, Color, ComputedStyle, Dim, ObjectFit, Overflow, PointerEvents, Position, Visibility, WhiteSpace};
 use rendrix_dom::NodeId;
-use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, ImageItem, Item, LayerInfo, MaskInfo, RectItem, Scene3DItem, ShadowItem, TextItem};
+use rendrix_gfx::{canvas_image_id, Border, DisplayList, Fill, Gradient, GradientShape, ImageItem, Item, LayerInfo, MaskInfo, RectItem, Scene3DItem, ShadowItem, TextItem};
 use rendrix_layout::{BoxLayout, InlineContent, InlineRun, LayoutKind, LayoutNode, LayoutResult};
 use std::sync::Arc;
 
@@ -434,7 +434,7 @@ impl<'a> Painter<'a> {
         let needs_layer = mask.is_some()
             || style.opacity < 1.0
             || !style.backdrop_filter.is_empty()
-            || style.filter.iter().any(|o| matches!(o, FilterOp::Blur(bl) if *bl > 0.0))
+            || style.filter.iter().any(|o| !o.is_instance_foldable())
             || polygon.is_some();
         if needs_layer {
             self.list.push(Item::PushLayer(LayerInfo {
@@ -532,15 +532,11 @@ impl<'a> Painter<'a> {
                 self.list.push(Item::Rect(RectItem { rect, radii, fill, border }));
             }
             let (px, py, pw, ph) = (rect[0] + style.border_width[3], rect[1] + style.border_width[0], rect[2] - style.border_width[1] - style.border_width[3], rect[3] - style.border_width[0] - style.border_width[2]);
-            for img in &style.background_images {
+            // CSS paints the first layer on top, so draw the list back to front.
+            for (li, img) in style.background_images.iter().enumerate().rev() {
                 match img {
-                    BackgroundImage::LinearGradient { angle, stops } => {
-                        self.list.push(Item::Rect(RectItem { rect: [px, py, pw, ph], radii, fill: Fill::Linear { angle: *angle, stops: gradient_stops(stops) }, border: None }));
-                    }
-                    BackgroundImage::RadialGradient { stops } => {
-                        self.list.push(Item::Rect(RectItem { rect: [px, py, pw, ph], radii, fill: Fill::Radial { stops: gradient_stops(stops) }, border: None }));
-                    }
-                    BackgroundImage::Url(url) => self.paint_background_image(url, style, [px, py, pw, ph], radii),
+                    BackgroundImage::Url(url) => self.paint_background_image(url, style, li, [px, py, pw, ph], radii),
+                    _ => self.paint_gradient_layer(img, style, li, [px, py, pw, ph], radii),
                 }
             }
         }
@@ -559,50 +555,48 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn paint_background_image(&mut self, url: &str, style: &ComputedStyle, area: [f32; 4], radii: [f32; 4]) {
+    fn paint_background_image(&mut self, url: &str, style: &ComputedStyle, layer: usize, area: [f32; 4], radii: [f32; 4]) {
         let Some(img) = self.engine.image_entry(url) else { return };
         let (iw, ih) = (img.width as f32, img.height as f32);
         if iw <= 0.0 || ih <= 0.0 || area[2] <= 0.0 || area[3] <= 0.0 {
             return;
         }
-        let (tw, th) = match style.background_size {
-            BackgroundSize::Auto => (iw, ih),
-            BackgroundSize::Cover => {
-                let k = (area[2] / iw).max(area[3] / ih);
-                (iw * k, ih * k)
-            }
-            BackgroundSize::Contain => {
-                let k = (area[2] / iw).min(area[3] / ih);
-                (iw * k, ih * k)
-            }
-            BackgroundSize::Explicit(w, h) => {
-                let rw = w.resolve(area[2]);
-                let rh = h.resolve(area[3]);
-                match (rw, rh) {
-                    (Some(w), Some(h)) => (w, h),
-                    (Some(w), None) => (w, w * ih / iw),
-                    (None, Some(h)) => (h * iw / ih, h),
-                    (None, None) => (iw, ih),
-                }
-            }
-        };
-        let cover_like = matches!(style.background_size, BackgroundSize::Cover);
-        let (ox, oy) = if cover_like { (area[0] + (area[2] - tw) / 2.0, area[1] + (area[3] - th) / 2.0) } else { (area[0], area[1]) };
+        let id = img.id;
+        let (tw, th) = bg_tile_size(layer_of(&style.background_size, layer, BackgroundSize::Auto), area, Some((iw, ih)));
+        let tiles = bg_tiles(style, layer, area, tw, th);
         self.list.push(Item::PushClip { rect: area, radius: radii[0] });
-        let (rx, ry) = match style.background_repeat {
-            BackgroundRepeat::Repeat => (true, true),
-            BackgroundRepeat::RepeatX => (true, false),
-            BackgroundRepeat::RepeatY => (false, true),
-            BackgroundRepeat::NoRepeat => (false, false),
-        };
-        let nx = if rx { ((area[2] / tw).ceil() as i32 + 1).clamp(1, 32) } else { 1 };
-        let ny = if ry { ((area[3] / th).ceil() as i32 + 1).clamp(1, 32) } else { 1 };
-        for j in 0..ny {
-            for i in 0..nx {
-                self.list.push(Item::Image(ImageItem { image: img.id, rect: [ox + i as f32 * tw, oy + j as f32 * th, tw, th], radii: [0.0; 4], uv: [0.0, 0.0, 1.0, 1.0] }));
-            }
+        for (x, y) in tiles {
+            self.list.push(Item::Image(ImageItem { image: id, rect: [x, y, tw, th], radii: [0.0; 4], uv: [0.0, 0.0, 1.0, 1.0] }));
         }
         self.list.push(Item::PopClip);
+    }
+
+    /// One gradient background layer: sized, positioned and tiled like an image whose
+    /// natural size is the painting area (`background-size` / `-position` / `-repeat`).
+    fn paint_gradient_layer(&mut self, img: &BackgroundImage, style: &ComputedStyle, layer: usize, area: [f32; 4], radii: [f32; 4]) {
+        if area[2] <= 0.0 || area[3] <= 0.0 {
+            return;
+        }
+        let (tw, th) = bg_tile_size(layer_of(&style.background_size, layer, BackgroundSize::Auto), area, None);
+        if tw <= 0.0 || th <= 0.0 {
+            return;
+        }
+        let tiles = bg_tiles(style, layer, area, tw, th);
+        // A single tile that exactly covers the area keeps the box's rounded corners; any
+        // other arrangement draws square tiles under a clip.
+        let exact = tiles.len() == 1 && (tiles[0].0 - area[0]).abs() < 0.01 && (tiles[0].1 - area[1]).abs() < 0.01 && (tw - area[2]).abs() < 0.01 && (th - area[3]).abs() < 0.01;
+        if !exact {
+            self.list.push(Item::PushClip { rect: area, radius: radii[0] });
+        }
+        for (x, y) in tiles {
+            let rect = [x, y, tw, th];
+            if let Some(g) = resolve_gradient(img, rect) {
+                self.list.push(Item::Rect(RectItem { rect, radii: if exact { radii } else { [0.0; 4] }, fill: Fill::Gradient(g), border: None }));
+            }
+        }
+        if !exact {
+            self.list.push(Item::PopClip);
+        }
     }
 
     fn paint_content(&mut self, node: &LayoutNode, style: &ComputedStyle, b: &BoxLayout, rect: [f32; 4], visible: bool) {
@@ -946,13 +940,183 @@ fn transformed_bounds(style: &ComputedStyle, ext: [f32; 4], rect: [f32; 4]) -> [
     aabb(full, ext)
 }
 
-fn gradient_stops(stops: &[rendrix_css::GradientStop]) -> Vec<(Color, f32)> {
+/// Layer `i`'s entry of a per-layer background list (CSS repeats the list as needed).
+fn layer_of<T: Copy>(list: &[T], i: usize, default: T) -> T {
+    if list.is_empty() {
+        default
+    } else {
+        list[i % list.len()]
+    }
+}
+
+/// Tile size for a background layer. `natural` is the image's intrinsic size; gradients have
+/// none and fill the area by default.
+fn bg_tile_size(size: BackgroundSize, area: [f32; 4], natural: Option<(f32, f32)>) -> (f32, f32) {
+    let (iw, ih) = natural.unwrap_or((area[2], area[3]));
+    match size {
+        BackgroundSize::Auto => (iw, ih),
+        BackgroundSize::Cover => {
+            let k = (area[2] / iw).max(area[3] / ih);
+            (iw * k, ih * k)
+        }
+        BackgroundSize::Contain => {
+            let k = (area[2] / iw).min(area[3] / ih);
+            (iw * k, ih * k)
+        }
+        BackgroundSize::Explicit(w, h) => {
+            let rw = w.resolve(area[2]);
+            let rh = h.resolve(area[3]);
+            match (rw, rh, natural) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some(_)) => (w, w * ih / iw),
+                (None, Some(h), Some(_)) => (h * iw / ih, h),
+                (Some(w), None, None) => (w, area[3]),
+                (None, Some(h), None) => (area[2], h),
+                (None, None, _) => (iw, ih),
+            }
+        }
+    }
+}
+
+/// Tile origins for a layer of `tw`×`th` tiles positioned by `background-position` and
+/// repeated by `background-repeat`, limited to tiles that intersect the area.
+fn bg_tiles(style: &ComputedStyle, layer: usize, area: [f32; 4], tw: f32, th: f32) -> Vec<(f32, f32)> {
+    const MAX_TILES: usize = 4096;
+    let (posx, posy) = layer_of(&style.background_position, layer, (Dim::Percent(0.0), Dim::Percent(0.0)));
+    let ox = area[0] + posx.resolve(area[2] - tw).unwrap_or(0.0);
+    let oy = area[1] + posy.resolve(area[3] - th).unwrap_or(0.0);
+    let (rx, ry) = match layer_of(&style.background_repeat, layer, BackgroundRepeat::Repeat) {
+        BackgroundRepeat::Repeat => (true, true),
+        BackgroundRepeat::RepeatX => (true, false),
+        BackgroundRepeat::RepeatY => (false, true),
+        BackgroundRepeat::NoRepeat => (false, false),
+    };
+    let span = |o: f32, start: f32, len: f32, t: f32, rep: bool| -> Vec<f32> {
+        if !rep || t <= 0.0 {
+            return vec![o];
+        }
+        let first = o - ((o - start) / t).ceil() * t;
+        let n = (((start + len - first) / t).ceil() as usize).max(1);
+        (0..n).map(|k| first + k as f32 * t).collect()
+    };
+    let xs = span(ox, area[0], area[2], tw, rx);
+    let ys = span(oy, area[1], area[3], th, ry);
+    if xs.len() * ys.len() > MAX_TILES {
+        // Far too many tiles (a sub-pixel pattern): paint a single tile rather than stall.
+        return vec![(ox, oy)];
+    }
+    let mut out = Vec::with_capacity(xs.len() * ys.len());
+    for &y in &ys {
+        for &x in &xs {
+            if x < area[0] + area[2] && x + tw > area[0] && y < area[1] + area[3] && y + th > area[1] {
+                out.push((x, y));
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a CSS gradient against its tile `rect`: geometry in rect coordinates and stop
+/// positions fixed up per CSS Images 3 (missing ends → 0/1, monotonic clamp, even spacing).
+fn resolve_gradient(img: &BackgroundImage, rect: [f32; 4]) -> Option<Gradient> {
+    let (w, h) = (rect[2], rect[3]);
+    let center_of = |c: (Dim, Dim)| [rect[0] + c.0.resolve(w).unwrap_or(w * 0.5), rect[1] + c.1.resolve(h).unwrap_or(h * 0.5)];
+    match img {
+        BackgroundImage::LinearGradient { angle, stops, repeating, corner } => {
+            let angle = match corner {
+                Some([sx, sy]) => (*sx as f32 * h).atan2(-(*sy as f32) * w),
+                None => *angle,
+            };
+            let len = (w * angle.sin()).abs() + (h * angle.cos()).abs();
+            Some(Gradient { shape: GradientShape::Linear { angle }, stops: fixup_stops(stops, len.max(1e-3), *repeating), repeating: *repeating })
+        }
+        BackgroundImage::RadialGradient { stops, circle, size, center, repeating } => {
+            let c = center_of(*center);
+            let (cx, cy) = (c[0] - rect[0], c[1] - rect[1]);
+            let (sx0, sx1, sy0, sy1) = (cx.abs(), (w - cx).abs(), cy.abs(), (h - cy).abs());
+            let (near_x, far_x, near_y, far_y) = (sx0.min(sx1), sx0.max(sx1), sy0.min(sy1), sy0.max(sy1));
+            let radii = match size {
+                RadialSize::Explicit(a, b) => {
+                    let rx = a.resolve(w).unwrap_or(0.0);
+                    let ry = if *circle { rx } else { b.resolve(h).unwrap_or(rx) };
+                    [rx, ry]
+                }
+                RadialSize::ClosestSide => {
+                    if *circle {
+                        [near_x.min(near_y); 2]
+                    } else {
+                        [near_x, near_y]
+                    }
+                }
+                RadialSize::FarthestSide => {
+                    if *circle {
+                        [far_x.max(far_y); 2]
+                    } else {
+                        [far_x, far_y]
+                    }
+                }
+                RadialSize::ClosestCorner | RadialSize::FarthestCorner => {
+                    let (dx, dy) = if matches!(size, RadialSize::ClosestCorner) { (near_x, near_y) } else { (far_x, far_y) };
+                    if *circle {
+                        [(dx * dx + dy * dy).sqrt(); 2]
+                    } else {
+                        // Same aspect ratio as the side-based ellipse, scaled to hit the corner.
+                        let k = std::f32::consts::SQRT_2;
+                        [dx * k, dy * k]
+                    }
+                }
+            };
+            if radii[0] <= 0.0 || radii[1] <= 0.0 {
+                return None;
+            }
+            Some(Gradient { shape: GradientShape::Radial { center: c, radii }, stops: fixup_stops(stops, radii[0], *repeating), repeating: *repeating })
+        }
+        BackgroundImage::ConicGradient { stops, from, center, repeating } => {
+            Some(Gradient { shape: GradientShape::Conic { center: center_of(*center), from: *from }, stops: fixup_stops(stops, 1.0, *repeating), repeating: *repeating })
+        }
+        BackgroundImage::Url(_) => None,
+    }
+}
+
+/// CSS colour-stop fix-up: px positions become fractions of `len`, a missing first/last
+/// position is 0/1 (non-repeating), each position is at least the largest before it, and runs
+/// of unpositioned stops are spread evenly between their positioned neighbours.
+fn fixup_stops(stops: &[rendrix_css::GradientStop], len: f32, repeating: bool) -> Vec<(Color, f32)> {
     let n = stops.len();
-    stops
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.color, s.pos.unwrap_or(if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 })))
-        .collect()
+    let mut pos: Vec<Option<f32>> = stops.iter().map(|s| s.px.map(|px| px / len).or(s.pos)).collect();
+    if n == 0 {
+        return Vec::new();
+    }
+    if pos[0].is_none() {
+        pos[0] = Some(0.0);
+    }
+    if pos[n - 1].is_none() {
+        pos[n - 1] = Some(if repeating { pos[0].unwrap_or(0.0).max(1.0) } else { 1.0 });
+    }
+    let mut maxp = f32::MIN;
+    for p in pos.iter_mut().flatten() {
+        if *p < maxp {
+            *p = maxp;
+        }
+        maxp = *p;
+    }
+    let mut i = 0;
+    while i < n {
+        if pos[i].is_none() {
+            let start = i - 1;
+            let mut end = i;
+            while pos[end].is_none() {
+                end += 1;
+            }
+            let (a, b) = (pos[start].unwrap_or(0.0), pos[end].unwrap_or(1.0));
+            for (k, slot) in pos.iter_mut().enumerate().take(end).skip(i) {
+                *slot = Some(a + (b - a) * (k - start) as f32 / (end - start) as f32);
+            }
+            i = end;
+        }
+        i += 1;
+    }
+    stops.iter().zip(pos).map(|(s, p)| (s.color, p.unwrap_or(0.0))).collect()
 }
 
 #[cfg(test)]

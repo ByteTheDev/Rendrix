@@ -19,7 +19,7 @@ struct Inst {
     clip: vec4<f32>,
     uv: vec4<f32>,
     extra: vec4<f32>,  // angle, nstops, clip_radius, pad
-    clip_info: vec4<f32>, // clip_kind (0 rect / 1 ellipse), grayscale, brightness, unused
+    clip_info: vec4<f32>, // clip_kind (0 rect / 1 ellipse), grayscale, brightness, gradient flags
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -73,15 +73,36 @@ fn premul(c: vec4<f32>) -> vec4<f32> {
 
 fn gradient(inst: Inst, p: vec2<f32>) -> vec4<f32> {
     let size = inst.rect.zw;
-    let center = inst.rect.xy + size * 0.5;
+    // clip_info.w flags: 1 = transparent before the first stop, 2 = transparent after the
+    // last stop (multi-instance chunks of a gradient with > 4 stops), 4 = repeating
+    // (bcolors[2].xy = first stop, period), 8 = explicit geometry in bcolors[3]
+    // (radial: centre.xy + radii.zw; conic: centre.xy).
+    let flags = u32(inst.clip_info.w + 0.5);
+    var center = inst.rect.xy + size * 0.5;
+    if ((flags & 8u) != 0u) {
+        center = inst.bcolors[3].xy;
+    }
     var t: f32;
     if (inst.xf1.w < 1.5) {
         let a = inst.extra.x;
         let dir = vec2<f32>(sin(a), -cos(a));
         let len = max(abs(size.x * dir.x) + abs(size.y * dir.y), 1e-4);
         t = dot(p - center, dir) / len + 0.5;
+    } else if (inst.xf1.w < 2.5) {
+        var r = max(size * 0.5, vec2<f32>(1e-4)) * 1.41421356;
+        if ((flags & 8u) != 0u) {
+            r = max(inst.bcolors[3].zw, vec2<f32>(1e-4));
+        }
+        t = length((p - center) / r);
     } else {
-        t = length((p - center) / max(size * 0.5, vec2<f32>(1e-4))) / 1.41421356;
+        let d = p - center;
+        t = fract((atan2(d.x, -d.y) - inst.extra.x) / 6.28318531);
+    }
+    if ((flags & 4u) != 0u) {
+        let first = inst.bcolors[2].x;
+        let period = max(inst.bcolors[2].y, 1e-5);
+        let k = t - first;
+        t = first + k - floor(k / period) * period;
     }
     let n = inst.extra.y;
     let c0 = premul(inst.c0);
@@ -89,6 +110,14 @@ fn gradient(inst: Inst, p: vec2<f32>) -> vec4<f32> {
     let c2 = premul(inst.c2);
     let c3 = premul(inst.c3);
     let s = inst.stops;
+    if ((flags & 1u) != 0u && t < s.x) {
+        return vec4<f32>(0.0);
+    }
+    var last = s.x;
+    if (n > 3.5) { last = s.w; } else if (n > 2.5) { last = s.z; } else if (n > 1.5) { last = s.y; }
+    if ((flags & 2u) != 0u && t > last) {
+        return vec4<f32>(0.0);
+    }
     var col = c0;
     if (t <= s.x) {
         col = c0;

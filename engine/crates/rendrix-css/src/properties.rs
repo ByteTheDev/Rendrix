@@ -188,7 +188,8 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "background-image" => cp!(background_images),
         "background-size" => cp!(background_size),
         "background-repeat" => cp!(background_repeat),
-        "background" => cp!(background_color, background_images, background_size, background_repeat),
+        "background-position" => cp!(background_position),
+        "background" => cp!(background_color, background_images, background_size, background_repeat, background_position),
         "box-shadow" => cp!(box_shadow),
         "transform" => cp!(transform),
         "transform-origin" => cp!(transform_origin),
@@ -675,44 +676,103 @@ fn apply_inner(
         "color" => st.color = Color::parse(v, parent.color)?,
         "caret-color" => st.caret_color = if v.eq_ignore_ascii_case("auto") { None } else { Some(Color::parse(v, st.color)?) },
         "background-color" => st.background_color = Color::parse(v, st.color)?,
-        "background-image" => st.background_images = parse_background_images(v, st.color)?,
-        "background-size" => st.background_size = parse_bg_size(v, cx)?,
-        "background-repeat" => st.background_repeat = BackgroundRepeat::parse(v)?,
+        "background-image" => st.background_images = parse_background_images(v, st.color, cx)?,
+        "background-size" => st.background_size = split_commas(v).iter().map(|l| parse_bg_size(l, cx)).collect::<Option<_>>()?,
+        "background-repeat" => st.background_repeat = split_commas(v).iter().map(|l| parse_bg_repeat(l)).collect::<Option<_>>()?,
+        "background-position" => st.background_position = split_commas(v).iter().map(|l| parse_bg_position(&split_ws(l), cx)).collect::<Option<_>>()?,
+        "background-position-x" => {
+            let xs: Vec<Dim> = split_commas(v).iter().map(|l| parse_bg_position(&split_ws(l), cx).map(|p| p.0)).collect::<Option<_>>()?;
+            let ys: Vec<Dim> = st.background_position.iter().map(|p| p.1).collect();
+            st.background_position = xs.iter().enumerate().map(|(i, x)| (*x, ys.get(i % ys.len().max(1)).copied().unwrap_or(Dim::Percent(0.0)))).collect();
+        }
+        "background-position-y" => {
+            let ys: Vec<Dim> = split_commas(v).iter().map(|l| parse_bg_position(&[String::from("left"), l.clone()], cx).map(|p| p.1)).collect::<Option<_>>()?;
+            let xs: Vec<Dim> = st.background_position.iter().map(|p| p.0).collect();
+            st.background_position = ys.iter().enumerate().map(|(i, y)| (xs.get(i % xs.len().max(1)).copied().unwrap_or(Dim::Percent(0.0)), *y)).collect();
+        }
         "background" => {
             let layers = split_commas(v);
             let mut images = Vec::new();
             let mut color = Color::TRANSPARENT;
-            let mut size = BackgroundSize::Auto;
-            let mut repeat = BackgroundRepeat::Repeat;
+            let mut sizes = Vec::new();
+            let mut repeats = Vec::new();
+            let mut positions = Vec::new();
             for (li, layer) in layers.iter().enumerate() {
-                let mut size_tokens = Vec::new();
-                for tok in split_ws(layer) {
-                    if let Some(img) = parse_background_image(&tok, st.color) {
-                        images.push(img);
-                    } else if let Some(r) = BackgroundRepeat::parse(&tok) {
-                        repeat = r;
-                    } else if tok == "/" {
-                        continue;
-                    } else if let Some(c) = Color::parse(&tok, st.color) {
+                // `pos / size` may be written without spaces (`0 0/16px 16px`).
+                let mut spaced = String::new();
+                let mut depth = 0i32;
+                for c in layer.chars() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    if c == '/' && depth == 0 {
+                        spaced.push_str(" / ");
+                    } else {
+                        spaced.push(c);
+                    }
+                }
+                let toks = split_ws(&spaced);
+                let mut image = None;
+                let mut size = BackgroundSize::Auto;
+                let mut repeat_toks: Vec<String> = Vec::new();
+                let mut pos_toks: Vec<String> = Vec::new();
+                let mut i = 0;
+                while i < toks.len() {
+                    let tok = &toks[i];
+                    let lower = tok.to_ascii_lowercase();
+                    if tok == "/" {
+                        // Size: one or two values (or cover/contain) right after the slash.
+                        let mut size_toks = Vec::new();
+                        while i + 1 < toks.len() && size_toks.len() < 2 {
+                            let nt = toks[i + 1].to_ascii_lowercase();
+                            if nt == "cover" || nt == "contain" || nt == "auto" || parse_length(&toks[i + 1], cx).is_some() {
+                                size_toks.push(toks[i + 1].clone());
+                                i += 1;
+                                if nt == "cover" || nt == "contain" {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        if size_toks.is_empty() {
+                            return None;
+                        }
+                        size = parse_bg_size(&size_toks.join(" "), cx)?;
+                    } else if lower == "none" {
+                    } else if let Some(img) = parse_background_image(tok, st.color, cx) {
+                        image = Some(img);
+                    } else if matches!(lower.as_str(), "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round") {
+                        repeat_toks.push(lower);
+                    } else if matches!(lower.as_str(), "center" | "top" | "bottom" | "left" | "right") || parse_length(tok, cx).is_some() {
+                        pos_toks.push(tok.clone());
+                    } else if matches!(lower.as_str(), "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box" | "text") {
+                        // Attachment / origin / clip keywords: accepted, not modelled.
+                    } else if let Some(c) = Color::parse(tok, st.color) {
                         if li == layers.len() - 1 {
                             color = c;
+                        } else {
+                            return None;
                         }
-                    } else if matches!(tok.to_ascii_lowercase().as_str(), "cover" | "contain") {
-                        size_tokens.push(tok);
-                    } else if matches!(tok.to_ascii_lowercase().as_str(), "center" | "top" | "bottom" | "left" | "right" | "none" | "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box") || parse_length(&tok, cx).is_some() {
-                        // Position / attachment / box keywords: accepted, position not yet modelled.
                     } else {
                         return None;
                     }
+                    i += 1;
                 }
-                if let Some(s) = size_tokens.first() {
-                    size = parse_bg_size(s, cx)?;
+                if let Some(img) = image {
+                    images.push(img);
+                    sizes.push(size);
+                    repeats.push(if repeat_toks.is_empty() { BackgroundRepeat::Repeat } else { parse_bg_repeat(&repeat_toks.join(" "))? });
+                    positions.push(if pos_toks.is_empty() { (Dim::Percent(0.0), Dim::Percent(0.0)) } else { parse_bg_position(&pos_toks, cx)? });
                 }
             }
             st.background_color = color;
             st.background_images = images;
-            st.background_size = size;
-            st.background_repeat = repeat;
+            st.background_size = if sizes.is_empty() { vec![BackgroundSize::Auto] } else { sizes };
+            st.background_repeat = if repeats.is_empty() { vec![BackgroundRepeat::Repeat] } else { repeats };
+            st.background_position = if positions.is_empty() { vec![(Dim::Percent(0.0), Dim::Percent(0.0))] } else { positions };
         }
         "box-shadow" => st.box_shadow = parse_shadows(v, st.color, cx)?,
         "transform" => st.transform = parse_transform(v, cx)?,
@@ -1194,11 +1254,11 @@ fn parse_bg_size(v: &str, cx: &LengthContext) -> Option<BackgroundSize> {
     }
 }
 
-fn parse_background_images(v: &str, cur: Color) -> Option<Vec<BackgroundImage>> {
+fn parse_background_images(v: &str, cur: Color, cx: &LengthContext) -> Option<Vec<BackgroundImage>> {
     if v.trim().eq_ignore_ascii_case("none") {
         return Some(Vec::new());
     }
-    split_commas(v).iter().map(|l| parse_background_image(l, cur)).collect()
+    split_commas(v).iter().map(|l| parse_background_image(l, cur, cx)).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1206,7 +1266,8 @@ fn parse_background_images(v: &str, cur: Color) -> Option<Vec<BackgroundImage>> 
 // ---------------------------------------------------------------------------------------------
 
 /// Parse a `filter` / `backdrop-filter` value: `none` or a whitespace-separated list of
-/// `blur()` / `brightness()` / `grayscale()` functions. Anything else is invalid.
+/// `blur()`, `brightness()`, `contrast()`, `saturate()`, `grayscale()`, `invert()`, `sepia()`,
+/// `opacity()` and `hue-rotate()`. Anything else (`url()`, `drop-shadow()`) is invalid.
 fn parse_filter_ops(v: &str, cx: &LengthContext) -> Option<Vec<FilterOp>> {
     if v.trim().eq_ignore_ascii_case("none") {
         return Some(Vec::new());
@@ -1217,9 +1278,15 @@ fn parse_filter_ops(v: &str, cx: &LengthContext) -> Option<Vec<FilterOp>> {
         let name = tok[..open].to_ascii_lowercase();
         let inner = tok[open + 1..].strip_suffix(')')?.trim();
         out.push(match name.as_str() {
-            "blur" => FilterOp::Blur(parse_px(inner, cx).filter(|b| *b >= 0.0)?),
-            "brightness" => FilterOp::Brightness(parse_factor(inner)?),
-            "grayscale" => FilterOp::Grayscale(parse_factor(inner)?.clamp(0.0, 1.0)),
+            "blur" => FilterOp::Blur(if inner.is_empty() { 0.0 } else { parse_px(inner, cx).filter(|b| *b >= 0.0)? }),
+            "brightness" => FilterOp::Brightness(factor_or_one(inner)?),
+            "contrast" => FilterOp::Contrast(factor_or_one(inner)?),
+            "saturate" => FilterOp::Saturate(factor_or_one(inner)?),
+            "grayscale" => FilterOp::Grayscale(factor_or_one(inner)?.clamp(0.0, 1.0)),
+            "invert" => FilterOp::Invert(factor_or_one(inner)?.clamp(0.0, 1.0)),
+            "sepia" => FilterOp::Sepia(factor_or_one(inner)?.clamp(0.0, 1.0)),
+            "opacity" => FilterOp::Opacity(factor_or_one(inner)?.clamp(0.0, 1.0)),
+            "hue-rotate" => FilterOp::HueRotate(if inner.is_empty() || inner == "0" { 0.0 } else { parse_angle(inner)? }),
             _ => return None,
         });
     }
@@ -1227,6 +1294,15 @@ fn parse_filter_ops(v: &str, cx: &LengthContext) -> Option<Vec<FilterOp>> {
         return None;
     }
     Some(out)
+}
+
+/// A filter amount; an empty argument means the function's default of 1 (`grayscale()`).
+fn factor_or_one(s: &str) -> Option<f32> {
+    if s.trim().is_empty() {
+        Some(1.0)
+    } else {
+        parse_factor(s)
+    }
 }
 
 /// A bare number or percentage as a filter factor (`50%` = 0.5). Must be finite and ≥ 0.
@@ -1370,51 +1446,329 @@ fn extract_mask_url(v: &str) -> Option<String> {
     None
 }
 
-fn parse_background_image(v: &str, cur: Color) -> Option<BackgroundImage> {
+/// `background-repeat`: one or two keywords. `space`/`round` tile like `repeat`.
+fn parse_bg_repeat(v: &str) -> Option<BackgroundRepeat> {
+    let toks: Vec<String> = split_ws(v).iter().map(|t| t.to_ascii_lowercase()).collect();
+    let tiles = |t: &str| match t {
+        "repeat" | "space" | "round" => Some(true),
+        "no-repeat" => Some(false),
+        _ => None,
+    };
+    match toks.as_slice() {
+        [one] => match one.as_str() {
+            "repeat-x" => Some(BackgroundRepeat::RepeatX),
+            "repeat-y" => Some(BackgroundRepeat::RepeatY),
+            t => Some(if tiles(t)? { BackgroundRepeat::Repeat } else { BackgroundRepeat::NoRepeat }),
+        },
+        [x, y] => Some(match (tiles(x)?, tiles(y)?) {
+            (true, true) => BackgroundRepeat::Repeat,
+            (true, false) => BackgroundRepeat::RepeatX,
+            (false, true) => BackgroundRepeat::RepeatY,
+            (false, false) => BackgroundRepeat::NoRepeat,
+        }),
+        _ => None,
+    }
+}
+
+/// A `<position>` (background-position, gradient `at`): 1–4 values of keywords, lengths and
+/// percentages. Keywords map to percentages; edge offsets from the far side
+/// (`right 10px bottom 20%`) become `calc(100% - 10px)` ([`Dim::Calc`]).
+pub(crate) fn parse_bg_position(toks: &[String], cx: &LengthContext) -> Option<(Dim, Dim)> {
+    let kw = |t: &str| -> Option<(char, f32)> {
+        match t.to_ascii_lowercase().as_str() {
+            "left" => Some(('x', 0.0)),
+            "right" => Some(('x', 100.0)),
+            "top" => Some(('y', 0.0)),
+            "bottom" => Some(('y', 100.0)),
+            "center" => Some(('c', 50.0)),
+            _ => None,
+        }
+    };
+    let len = |t: &str| parse_length(t, cx).filter(|d| !matches!(d, Dim::Auto));
+    match toks.len() {
+        1 => {
+            if let Some((axis, p)) = kw(&toks[0]) {
+                return Some(match axis {
+                    'y' => (Dim::Percent(50.0), Dim::Percent(p)),
+                    'x' => (Dim::Percent(p), Dim::Percent(50.0)),
+                    _ => (Dim::Percent(50.0), Dim::Percent(50.0)),
+                });
+            }
+            Some((len(&toks[0])?, Dim::Percent(50.0)))
+        }
+        2 => {
+            let a = kw(&toks[0]);
+            let b = kw(&toks[1]);
+            match (a, b) {
+                (Some((ax, ap)), Some((bx, bp))) => {
+                    // Keywords may come in either order (`top left`).
+                    if ax == 'y' || bx == 'x' {
+                        if ax == bx && ax != 'c' {
+                            return None;
+                        }
+                        Some((Dim::Percent(bp), Dim::Percent(ap)))
+                    } else {
+                        Some((Dim::Percent(ap), Dim::Percent(bp)))
+                    }
+                }
+                (Some((ax, ap)), None) => {
+                    if ax == 'y' {
+                        return None;
+                    }
+                    Some((Dim::Percent(ap), len(&toks[1])?))
+                }
+                (None, Some((bx, bp))) => {
+                    if bx == 'x' {
+                        return None;
+                    }
+                    Some((len(&toks[0])?, Dim::Percent(bp)))
+                }
+                (None, None) => Some((len(&toks[0])?, len(&toks[1])?)),
+            }
+        }
+        3 | 4 => {
+            // Edge + offset pairs: `right 10px bottom 20px`, `left 10% top`, …
+            let mut x = None;
+            let mut y = None;
+            let mut i = 0;
+            while i < toks.len() {
+                let (axis, p) = kw(&toks[i])?;
+                let off = toks.get(i + 1).and_then(|t| if kw(t).is_none() { len(t) } else { None });
+                let v = match off {
+                    None => Dim::Percent(p),
+                    Some(o) => {
+                        i += 1;
+                        if p == 0.0 {
+                            o
+                        } else if p == 100.0 {
+                            match o {
+                                Dim::Percent(q) => Dim::Percent(100.0 - q),
+                                Dim::Px(px) => Dim::Calc(100.0, -px),
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                };
+                let axis = if axis == 'c' { if x.is_none() { 'x' } else { 'y' } } else { axis };
+                if axis == 'x' {
+                    if x.replace(v).is_some() {
+                        return None;
+                    }
+                } else if y.replace(v).is_some() {
+                    return None;
+                }
+                i += 1;
+            }
+            Some((x.unwrap_or(Dim::Percent(50.0)), y.unwrap_or(Dim::Percent(50.0))))
+        }
+        _ => None,
+    }
+}
+
+/// Parse colour stops (and skip interpolation hints). `angular` stops (conic) take angles
+/// or percentages and store them as fractions of a turn.
+fn parse_gradient_stops(parts: &[String], cur: Color, angular: bool, cx: &LengthContext) -> Option<Vec<GradientStop>> {
+    let mut stops = Vec::new();
+    for p in parts {
+        let toks = split_ws(p);
+        if toks.is_empty() {
+            return None;
+        }
+        // An interpolation hint is a lone position; approximate it by ignoring it.
+        if toks.len() == 1 && Color::parse(&toks[0], cur).is_none() {
+            if split_number(&toks[0]).is_some() {
+                continue;
+            }
+            return None;
+        }
+        let (color_tok, pos_toks): (&String, Vec<&String>) = if let Some(c) = Color::parse(&toks[0], cur).map(|_| &toks[0]) {
+            (c, toks[1..].iter().collect())
+        } else {
+            // Position before colour is not valid CSS, but tolerate `50% red`.
+            (toks.last()?, toks[..toks.len() - 1].iter().collect())
+        };
+        let color = Color::parse(color_tok, cur)?;
+        if pos_toks.len() > 2 {
+            return None;
+        }
+        if pos_toks.is_empty() {
+            stops.push(GradientStop { color, pos: None, px: None });
+        }
+        for t in pos_toks {
+            let (n, u) = split_number(t)?;
+            let stop = match u.as_str() {
+                "%" => GradientStop { color, pos: Some(n / 100.0), px: None },
+                _ if angular => GradientStop { color, pos: Some(parse_angle(t)? / std::f32::consts::TAU), px: None },
+                "" if n == 0.0 => GradientStop { color, pos: Some(0.0), px: None },
+                _ => {
+                    let px = match parse_length(t, cx)? {
+                        Dim::Px(px) => px,
+                        _ => return None,
+                    };
+                    GradientStop { color, pos: None, px: Some(px) }
+                }
+            };
+            stops.push(stop);
+        }
+    }
+    if stops.len() < 2 {
+        // A single stop is a solid fill.
+        if stops.len() == 1 {
+            let s = stops[0].clone();
+            stops.push(s);
+        } else {
+            return None;
+        }
+    }
+    Some(stops)
+}
+
+fn parse_background_image(v: &str, cur: Color, cx: &LengthContext) -> Option<BackgroundImage> {
     let v = v.trim();
     if let Some(inner) = strip_func(v, "url") {
         return Some(BackgroundImage::Url(inner.trim().trim_matches(|c| c == '"' || c == '\'').to_string()));
     }
-    for (fname, linear) in [("linear-gradient", true), ("repeating-linear-gradient", true), ("radial-gradient", false)] {
-        if let Some(inner) = strip_func(v, fname) {
-            let mut parts = split_commas(inner);
+    let lower_head = v.split('(').next().unwrap_or("").trim().to_ascii_lowercase();
+    let (repeating, base) = match lower_head.strip_prefix("repeating-") {
+        Some(b) => (true, b.to_string()),
+        None => (false, lower_head.clone()),
+    };
+    let fname = lower_head.as_str();
+    let inner = strip_func(v, fname)?;
+    let mut parts = split_commas(inner);
+    match base.as_str() {
+        "linear-gradient" => {
             let mut angle = std::f32::consts::PI; // default: to bottom
+            let mut corner = None;
             if let Some(first) = parts.first() {
                 let l = first.to_ascii_lowercase();
-                if linear && l.starts_with("to ") {
-                    angle = match l[3..].trim() {
-                        "top" => 0.0,
-                        "right" => std::f32::consts::FRAC_PI_2,
-                        "bottom" => std::f32::consts::PI,
-                        "left" => 3.0 * std::f32::consts::FRAC_PI_2,
-                        "top right" | "right top" => std::f32::consts::FRAC_PI_4,
-                        "bottom right" | "right bottom" => 3.0 * std::f32::consts::FRAC_PI_4,
-                        "bottom left" | "left bottom" => 5.0 * std::f32::consts::FRAC_PI_4,
-                        "top left" | "left top" => 7.0 * std::f32::consts::FRAC_PI_4,
-                        _ => return None,
+                if let Some(dir) = l.strip_prefix("to ") {
+                    let words: Vec<&str> = dir.split_whitespace().collect();
+                    let (mut sx, mut sy) = (0i8, 0i8);
+                    for w in &words {
+                        match *w {
+                            "left" if sx == 0 => sx = -1,
+                            "right" if sx == 0 => sx = 1,
+                            "top" if sy == 0 => sy = -1,
+                            "bottom" if sy == 0 => sy = 1,
+                            _ => return None,
+                        }
+                    }
+                    angle = match (sx, sy) {
+                        (0, -1) => 0.0,
+                        (1, 0) => std::f32::consts::FRAC_PI_2,
+                        (0, 1) => std::f32::consts::PI,
+                        (-1, 0) => 3.0 * std::f32::consts::FRAC_PI_2,
+                        (0, 0) => return None,
+                        (x, y) => {
+                            corner = Some([x, y]);
+                            // Square-box angle; paint recomputes it for the real aspect ratio.
+                            match (x, y) {
+                                (1, -1) => std::f32::consts::FRAC_PI_4,
+                                (1, 1) => 3.0 * std::f32::consts::FRAC_PI_4,
+                                (-1, 1) => 5.0 * std::f32::consts::FRAC_PI_4,
+                                _ => 7.0 * std::f32::consts::FRAC_PI_4,
+                            }
+                        }
                     };
                     parts.remove(0);
-                } else if linear && parse_angle(first).is_some() && split_number(first).is_some_and(|(_, u)| !u.is_empty()) {
+                } else if Color::parse(first, cur).is_none() && split_ws(first).len() == 1 && parse_angle(first).is_some() {
                     angle = parse_angle(first)?;
                     parts.remove(0);
-                } else if !linear && (l.starts_with("circle") || l.starts_with("ellipse") || l.starts_with("closest") || l.starts_with("farthest")) {
+                } else if l.starts_with("in ") {
+                    // Colour-space interpolation hint: accepted, interpolation stays sRGB.
                     parts.remove(0);
                 }
             }
-            let mut stops = Vec::new();
-            for p in parts {
-                let toks = split_ws(&p);
-                let color = Color::parse(toks.first()?, cur)?;
-                let pos = toks.get(1).and_then(|t| t.strip_suffix('%')).and_then(|n| n.trim().parse::<f32>().ok()).map(|n| n / 100.0);
-                stops.push(GradientStop { color, pos });
-            }
-            if stops.len() < 2 {
-                return None;
-            }
-            return Some(if linear { BackgroundImage::LinearGradient { angle, stops } } else { BackgroundImage::RadialGradient { stops } });
+            let stops = parse_gradient_stops(&parts, cur, false, cx)?;
+            Some(BackgroundImage::LinearGradient { angle, stops, repeating, corner })
         }
+        "radial-gradient" => {
+            let mut circle = false;
+            let mut size = RadialSize::FarthestCorner;
+            let mut center = (Dim::Percent(50.0), Dim::Percent(50.0));
+            if let Some(first) = parts.first() {
+                let toks = split_ws(first);
+                let is_prelude = toks.iter().any(|t| {
+                    let l = t.to_ascii_lowercase();
+                    matches!(l.as_str(), "circle" | "ellipse" | "at" | "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" | "in")
+                }) || (Color::parse(&toks[0], cur).is_none() && parse_length(&toks[0], cx).is_some());
+                if is_prelude {
+                    let at = toks.iter().position(|t| t.eq_ignore_ascii_case("at"));
+                    let (shape_toks, pos_toks) = match at {
+                        Some(i) => (&toks[..i], Some(&toks[i + 1..])),
+                        None => (&toks[..], None),
+                    };
+                    let mut lens = Vec::new();
+                    let mut skip_space = false;
+                    for t in shape_toks {
+                        let l = t.to_ascii_lowercase();
+                        if skip_space {
+                            skip_space = false;
+                            continue;
+                        }
+                        match l.as_str() {
+                            "circle" => circle = true,
+                            "ellipse" => circle = false,
+                            "closest-side" => size = RadialSize::ClosestSide,
+                            "closest-corner" => size = RadialSize::ClosestCorner,
+                            "farthest-side" => size = RadialSize::FarthestSide,
+                            "farthest-corner" => size = RadialSize::FarthestCorner,
+                            "in" => skip_space = true,
+                            _ => lens.push(parse_length(t, cx).filter(|d| !matches!(d, Dim::Auto))?),
+                        }
+                    }
+                    match lens.as_slice() {
+                        [] => {}
+                        [r] => {
+                            size = RadialSize::Explicit(*r, *r);
+                            circle = true;
+                        }
+                        [a, b] => size = RadialSize::Explicit(*a, *b),
+                        _ => return None,
+                    }
+                    if let Some(p) = pos_toks {
+                        center = parse_bg_position(p, cx)?;
+                    }
+                    parts.remove(0);
+                }
+            }
+            let stops = parse_gradient_stops(&parts, cur, false, cx)?;
+            Some(BackgroundImage::RadialGradient { stops, circle, size, center, repeating })
+        }
+        "conic-gradient" => {
+            let mut from = 0.0;
+            let mut center = (Dim::Percent(50.0), Dim::Percent(50.0));
+            if let Some(first) = parts.first() {
+                let toks = split_ws(first);
+                let lower0 = toks[0].to_ascii_lowercase();
+                if lower0 == "from" || lower0 == "at" || lower0 == "in" {
+                    let mut i = 0;
+                    while i < toks.len() {
+                        match toks[i].to_ascii_lowercase().as_str() {
+                            "from" => {
+                                from = parse_angle(toks.get(i + 1)?)?;
+                                i += 2;
+                            }
+                            "at" => {
+                                let end = toks[i + 1..].iter().position(|t| t.eq_ignore_ascii_case("in") || t.eq_ignore_ascii_case("from")).map(|e| i + 1 + e).unwrap_or(toks.len());
+                                center = parse_bg_position(&toks[i + 1..end], cx)?;
+                                i = end;
+                            }
+                            "in" => i += 2,
+                            _ => return None,
+                        }
+                    }
+                    parts.remove(0);
+                }
+            }
+            let stops = parse_gradient_stops(&parts, cur, true, cx)?;
+            Some(BackgroundImage::ConicGradient { stops, from, center, repeating })
+        }
+        _ => None,
     }
-    None
 }
 
 fn parse_shadows(v: &str, cur: Color, cx: &LengthContext) -> Option<Vec<Shadow>> {

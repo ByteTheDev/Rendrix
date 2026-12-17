@@ -30,6 +30,28 @@ pub enum Fill {
     /// Angle in radians (CSS convention: 0 = to top). Up to four stops are rendered.
     Linear { angle: f32, stops: Vec<(Color, f32)> },
     Radial { stops: Vec<(Color, f32)> },
+    /// A CSS gradient with any number of stops, in any of the three shapes, optionally
+    /// repeating. Stops are `(colour, position)` with positions already fixed up
+    /// (monotonic; fractions of the gradient line, or of a turn for conic).
+    Gradient(Gradient),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    pub shape: GradientShape,
+    pub stops: Vec<(Color, f32)>,
+    /// `repeating-*-gradient`: the stop range tiles along the gradient line.
+    pub repeating: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientShape {
+    /// Angle in radians (0 = to top, clockwise); the line spans the rect like CSS.
+    Linear { angle: f32 },
+    /// Centre and radii in the same (logical, pre-transform) coordinates as the rect.
+    Radial { center: [f32; 2], radii: [f32; 2] },
+    /// Centre in rect coordinates; `from` in radians (0 = up, clockwise).
+    Conic { center: [f32; 2], from: f32 },
 }
 
 /// A rectangle's border, with independent width, colour and style per side.
@@ -147,7 +169,7 @@ impl LayerInfo {
         self.mask.is_some()
             || self.opacity < 1.0
             || !self.backdrop.is_empty()
-            || self.filter.iter().any(|op| matches!(op, FilterOp::Blur(r) if *r > 0.0))
+            || self.filter.iter().any(|op| !op.is_instance_foldable())
             || !self.polygon.is_empty()
     }
 }

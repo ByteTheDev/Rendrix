@@ -151,7 +151,7 @@ pub struct Shadow {
     pub inset: bool,
 }
 
-/// A single `filter` / `backdrop-filter` function (approved subset).
+/// A single `filter` / `backdrop-filter` function.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FilterOp {
     /// `blur(<length>)`: radius in px.
@@ -160,6 +160,18 @@ pub enum FilterOp {
     Brightness(f32),
     /// `grayscale(<number> | <percentage>)`: 1 = fully desaturated.
     Grayscale(f32),
+    /// `contrast()`: 1 = unchanged, 0 = flat grey.
+    Contrast(f32),
+    /// `saturate()`: 1 = unchanged, 0 = grey, >1 = more vivid.
+    Saturate(f32),
+    /// `hue-rotate(<angle>)`, radians.
+    HueRotate(f32),
+    /// `invert()`: 0..1.
+    Invert(f32),
+    /// `sepia()`: 0..1.
+    Sepia(f32),
+    /// `opacity()`: 0..1, multiplies alpha.
+    Opacity(f32),
 }
 
 impl FilterOp {
@@ -167,10 +179,90 @@ impl FilterOp {
     pub fn is_noop(self) -> bool {
         match self {
             FilterOp::Blur(r) => r <= 0.0,
-            FilterOp::Brightness(b) => (b - 1.0).abs() < 1e-6,
-            FilterOp::Grayscale(g) => g <= 0.0,
+            FilterOp::Brightness(b) | FilterOp::Contrast(b) | FilterOp::Saturate(b) => (b - 1.0).abs() < 1e-6,
+            FilterOp::Opacity(o) => (o - 1.0).abs() < 1e-6,
+            FilterOp::Grayscale(x) | FilterOp::Invert(x) | FilterOp::Sepia(x) => x <= 0.0,
+            FilterOp::HueRotate(a) => a.abs() < 1e-6,
         }
     }
+
+    /// True for the ops the flat per-instance path folds exactly (grayscale, brightness).
+    /// Every other visible op needs an offscreen layer (blur reads neighbours; the colour
+    /// matrix ops with offsets need unpremultiplied colour).
+    pub fn is_instance_foldable(self) -> bool {
+        matches!(self, FilterOp::Brightness(_) | FilterOp::Grayscale(_)) || self.is_noop()
+    }
+}
+
+/// Fold the pointwise ops of a filter list into one colour matrix (CSS Filter Effects 1),
+/// applied to unpremultiplied colour: `rgb' = M * rgb + offset`, `a' = a * alpha`.
+/// Rows are `[m0, m1, m2, offset]` for r, g, b; the fourth row is `[alpha, 0, 0, 0]`.
+pub fn filter_color_matrix(ops: &[FilterOp]) -> [[f32; 4]; 4] {
+    let mut m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+    // Apply `op` after the current matrix: new = op ∘ m.
+    let then = |m: &mut [[f32; 4]; 4], a: [[f32; 3]; 3], off: [f32; 3]| {
+        let mut out = *m;
+        for i in 0..3 {
+            for j in 0..4 {
+                let mut v = a[i][0] * m[0][j] + a[i][1] * m[1][j] + a[i][2] * m[2][j];
+                if j == 3 {
+                    v += off[i];
+                }
+                out[i][j] = v;
+            }
+        }
+        *m = out;
+    };
+    let sat = |s: f32| {
+        [
+            [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
+            [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
+            [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
+        ]
+    };
+    for op in ops {
+        match *op {
+            FilterOp::Blur(_) => {}
+            FilterOp::Brightness(b) => then(&mut m, [[b, 0.0, 0.0], [0.0, b, 0.0], [0.0, 0.0, b]], [0.0; 3]),
+            FilterOp::Contrast(c) => {
+                let o = 0.5 - 0.5 * c;
+                then(&mut m, [[c, 0.0, 0.0], [0.0, c, 0.0], [0.0, 0.0, c]], [o; 3])
+            }
+            FilterOp::Saturate(s) => then(&mut m, sat(s), [0.0; 3]),
+            FilterOp::Grayscale(g) => then(&mut m, sat(1.0 - g.clamp(0.0, 1.0)), [0.0; 3]),
+            FilterOp::Sepia(x) => {
+                let k = 1.0 - x.clamp(0.0, 1.0);
+                then(
+                    &mut m,
+                    [
+                        [0.393 + 0.607 * k, 0.769 - 0.769 * k, 0.189 - 0.189 * k],
+                        [0.349 - 0.349 * k, 0.686 + 0.314 * k, 0.168 - 0.168 * k],
+                        [0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k],
+                    ],
+                    [0.0; 3],
+                )
+            }
+            FilterOp::HueRotate(a) => {
+                let (c, s) = (a.cos(), a.sin());
+                then(
+                    &mut m,
+                    [
+                        [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928],
+                        [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283],
+                        [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072],
+                    ],
+                    [0.0; 3],
+                )
+            }
+            FilterOp::Invert(x) => {
+                let x = x.clamp(0.0, 1.0);
+                let k = 1.0 - 2.0 * x;
+                then(&mut m, [[k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k]], [x; 3])
+            }
+            FilterOp::Opacity(o) => m[3][0] *= o.clamp(0.0, 1.0),
+        }
+    }
+    m
 }
 
 /// `clip-path` (approved subset: basic shapes; `none` disables clipping).
@@ -197,15 +289,34 @@ impl Default for ClipPath {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradientStop {
     pub color: Color,
-    /// Position along the gradient line as a fraction 0..=1 (None → distributed automatically).
+    /// Position along the gradient line as a fraction (None → fixed up at paint time).
+    /// For conic gradients this is a fraction of a full turn.
     pub pos: Option<f32>,
+    /// Position as an absolute length in px, resolved against the gradient length at paint
+    /// time (linear/radial only). Takes precedence over `pos` when set.
+    pub px: Option<f32>,
+}
+
+/// `radial-gradient()` ending-shape size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RadialSize {
+    ClosestSide,
+    ClosestCorner,
+    FarthestSide,
+    FarthestCorner,
+    /// Explicit radii (a circle repeats the first).
+    Explicit(Dim, Dim),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundImage {
-    /// Angle in radians, CSS convention (0 = to top, clockwise).
-    LinearGradient { angle: f32, stops: Vec<GradientStop> },
-    RadialGradient { stops: Vec<GradientStop> },
+    /// Angle in radians, CSS convention (0 = to top, clockwise). `corner` is set for the
+    /// `to <x> <y>` keyword forms, whose angle depends on the box's aspect ratio:
+    /// `[x, y]` with x = -1 left / 1 right, y = -1 top / 1 bottom.
+    LinearGradient { angle: f32, stops: Vec<GradientStop>, repeating: bool, corner: Option<[i8; 2]> },
+    RadialGradient { stops: Vec<GradientStop>, circle: bool, size: RadialSize, center: (Dim, Dim), repeating: bool },
+    /// `from` in radians (0 = up, clockwise); stop positions are fractions of a turn.
+    ConicGradient { stops: Vec<GradientStop>, from: f32, center: (Dim, Dim), repeating: bool },
     Url(String),
 }
 
@@ -394,8 +505,11 @@ pub struct ComputedStyle {
     pub color: Color,
     pub background_color: Color,
     pub background_images: Vec<BackgroundImage>,
-    pub background_size: BackgroundSize,
-    pub background_repeat: BackgroundRepeat,
+    /// Per-layer `background-size` / `-repeat` / `-position`; layer `i` uses entry
+    /// `i % len` (CSS repeats the lists to match the number of images).
+    pub background_size: Vec<BackgroundSize>,
+    pub background_repeat: Vec<BackgroundRepeat>,
+    pub background_position: Vec<(Dim, Dim)>,
     pub box_shadow: Vec<Shadow>,
     pub text_shadow: Vec<Shadow>,
     pub filter: Vec<FilterOp>,
@@ -506,8 +620,9 @@ impl Default for ComputedStyle {
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             background_images: Vec::new(),
-            background_size: BackgroundSize::Auto,
-            background_repeat: BackgroundRepeat::Repeat,
+            background_size: vec![BackgroundSize::Auto],
+            background_repeat: vec![BackgroundRepeat::Repeat],
+            background_position: vec![(Dim::Percent(0.0), Dim::Percent(0.0))],
             box_shadow: Vec::new(),
             text_shadow: Vec::new(),
             filter: Vec::new(),

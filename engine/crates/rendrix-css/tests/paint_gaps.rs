@@ -28,8 +28,15 @@ fn filter_subset_parses_and_rejects() {
     assert_eq!(s.filter, vec![FilterOp::Blur(4.0), FilterOp::Brightness(0.5), FilterOp::Grayscale(1.0)]);
     assert!(styled(&[("filter", "none")]).filter.is_empty());
     assert!(styled(&[("backdrop-filter", "blur(2px)")]).backdrop_filter == vec![FilterOp::Blur(2.0)]);
+    // The colour-matrix functions parse (glassmorphism's `blur() saturate()` included).
+    let s = styled(&[("backdrop-filter", "blur(20px) saturate(180%)")]);
+    assert_eq!(s.backdrop_filter, vec![FilterOp::Blur(20.0), FilterOp::Saturate(1.8)]);
+    let s = styled(&[("filter", "contrast(1.2) hue-rotate(90deg) invert(1) sepia(50%) opacity(0.5) grayscale()")]);
+    assert_eq!(s.filter.len(), 6);
+    assert_eq!(s.filter[5], FilterOp::Grayscale(1.0));
+    assert!(matches!(s.filter[1], FilterOp::HueRotate(a) if (a - std::f32::consts::FRAC_PI_2).abs() < 1e-5));
     // Unknown functions and negative radii are invalid (declaration ignored).
-    assert!(try_apply("filter", "hue-rotate(10deg)").is_none());
+    assert!(try_apply("filter", "drop-shadow(0 0 4px red)").is_none());
     assert!(try_apply("filter", "blur(-1px)").is_none());
     assert!(try_apply("filter", "brightness(-0.5)").is_none());
     assert!(try_apply("filter", "").is_none());
@@ -113,4 +120,53 @@ fn paint_props_stacking_inheritance_and_copy() {
     assert!(child.filter.is_empty() && child.backdrop_filter.is_empty());
     assert!(matches!(child.clip_path, ClipPath::None));
     assert!(child.mask_image.is_none());
+}
+
+#[test]
+fn gradients_full_syntax() {
+    use rendrix_css::{BackgroundImage, BackgroundRepeat, BackgroundSize, Dim, RadialSize};
+    // More than four stops, px positions and double positions survive parsing.
+    let s = styled(&[("background-image", "linear-gradient(90deg, red, orange 10px, yellow 20% 30%, lime, cyan, blue, magenta)")]);
+    match &s.background_images[0] {
+        BackgroundImage::LinearGradient { stops, repeating: false, .. } => {
+            assert_eq!(stops.len(), 8);
+            assert_eq!(stops[1].px, Some(10.0));
+            assert_eq!((stops[2].pos, stops[3].pos), (Some(0.2), Some(0.3)));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Corner directions keep their keyword so paint can honour the aspect ratio.
+    let s = styled(&[("background-image", "linear-gradient(to top right, #000, #fff)")]);
+    assert!(matches!(s.background_images[0], BackgroundImage::LinearGradient { corner: Some([1, -1]), .. }));
+    // Radial: shape, size and position.
+    let s = styled(&[("background-image", "radial-gradient(circle at 20% 0%, oklch(0.8 0.1 200), transparent 60%)")]);
+    match &s.background_images[0] {
+        BackgroundImage::RadialGradient { circle: true, size: RadialSize::FarthestCorner, center, .. } => {
+            assert_eq!(*center, (Dim::Percent(20.0), Dim::Percent(0.0)));
+        }
+        other => panic!("{other:?}"),
+    }
+    let s = styled(&[("background-image", "radial-gradient(40px 20px at right 10px top, red, blue)")]);
+    assert!(matches!(s.background_images[0], BackgroundImage::RadialGradient { size: RadialSize::Explicit(Dim::Px(_), Dim::Px(_)), center: (Dim::Calc(..), Dim::Percent(_)), .. }));
+    // Conic with angles, and repeating forms.
+    let s = styled(&[("background-image", "conic-gradient(from 90deg at 50% 50%, red 0deg, blue 0.5turn, red)")]);
+    match &s.background_images[0] {
+        BackgroundImage::ConicGradient { stops, from, .. } => {
+            assert!((from - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+            assert_eq!(stops[1].pos, Some(0.5));
+        }
+        other => panic!("{other:?}"),
+    }
+    let s = styled(&[("background-image", "repeating-linear-gradient(45deg, #000 0 10px, #fff 10px 20px)")]);
+    assert!(matches!(s.background_images[0], BackgroundImage::LinearGradient { repeating: true, .. }));
+    // Shorthand with layered images, position/size and a final colour.
+    let s = styled(&[("background", "radial-gradient(circle, #ccc 1px, transparent 1.5px) 0 0/16px 16px, linear-gradient(#111, #222) no-repeat, #000")]);
+    assert_eq!(s.background_images.len(), 2);
+    assert_eq!(s.background_size[0], BackgroundSize::Explicit(Dim::Px(16.0), Dim::Px(16.0)));
+    assert_eq!(s.background_repeat[1], BackgroundRepeat::NoRepeat);
+    assert_eq!(s.background_position[0], (Dim::Px(0.0), Dim::Px(0.0)));
+    assert_eq!(s.background_color, rendrix_css::Color::BLACK);
+    let s = styled(&[("background-position", "center, right 8px bottom 8px")]);
+    assert_eq!(s.background_position[0], (Dim::Percent(50.0), Dim::Percent(50.0)));
+    assert_eq!(s.background_position[1], (Dim::Calc(100.0, -8.0), Dim::Calc(100.0, -8.0)));
 }

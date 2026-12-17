@@ -28,6 +28,10 @@ struct LayerU {
     fx2: vec4<f32>,            // xy = backdrop grayscale / brightness from backdrop-filter
     mask: vec4<f32>,           // mask box in layer-local device px (xy = origin, zw = size); zw <= 0 = no mask
     mask_uv: vec4<f32>,        // xy = mask texture origin, zw = extent (atlas slots land inside)
+    // Colour matrices for `filter` (cm) and `backdrop-filter` (bcm): rows 0..2 are
+    // [m0, m1, m2, offset] for r/g/b on unpremultiplied colour, row 3.x multiplies alpha.
+    cm: array<vec4<f32>, 4>,
+    bcm: array<vec4<f32>, 4>,
 };
 
 // `viewport.w` selects the compositing mode in fs_main:
@@ -143,9 +147,17 @@ fn point_in_poly(p: vec2<f32>, n: u32) -> bool {
     return inside;
 }
 
-fn pointwise(c: vec4<f32>, g: f32, b: f32) -> vec4<f32> {
-    let l = dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    return vec4<f32>(mix(c.rgb, vec3<f32>(l), clamp(g, 0.0, 1.0)) * b, c.a);
+// Pointwise filter functions (brightness, contrast, saturate, grayscale, sepia, invert,
+// hue-rotate, opacity) folded into one colour matrix on the CPU. Offsets (contrast, invert)
+// only make sense on straight colour, so unpremultiply, transform, clamp and premultiply.
+fn color_matrix(c: vec4<f32>, m: array<vec4<f32>, 4>) -> vec4<f32> {
+    if (c.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let s = vec4<f32>(c.rgb / c.a, 1.0);
+    let rgb = clamp(vec3<f32>(dot(m[0], s), dot(m[1], s), dot(m[2], s)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let a = clamp(c.a * m[3].x, 0.0, 1.0);
+    return vec4<f32>(rgb * a, a);
 }
 
 @fragment
@@ -154,16 +166,14 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     // Polygon is stored in device px relative to the layer rect.
     if (!point_in_poly(v.uv * u.rect.zw, n)) { discard; }
 
-    let g = u.fx.x;
-    let b = u.fx.y;
     let mode = u.viewport.w;
     // Layer content: horizontally blurred intermediate (or the raw layer when sigma~0)
     // sampled vertically. The pass already carries the content's pointwise filters.
-    var out = pointwise(blur_v(layer_tex, v.uv, u.layer_texel.xy, u.params.y), g, b);
+    var out = color_matrix(blur_v(layer_tex, v.uv, u.layer_texel.xy, u.params.y), u.cm);
 
     if (u.fx.z > 0.5) {
         let screen_uv = v.pos.xy / u.viewport.xy;
-        let backdrop = pointwise(blur_v(backdrop_tex, screen_uv, u.backdrop_texel.xy, u.params.z), u.fx2.x, u.fx2.y);
+        let backdrop = color_matrix(blur_v(backdrop_tex, screen_uv, u.backdrop_texel.xy, u.params.z), u.bcm);
         // Composite the filtered backdrop under the layer content once. The framebuffer
         // already holds the *unfiltered* backdrop, so this pass uses REPLACE blending and
         // writes the resolved pixel verbatim. `raw_backdrop_tex` is only used for the

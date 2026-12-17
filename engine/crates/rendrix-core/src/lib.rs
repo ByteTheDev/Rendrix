@@ -1392,7 +1392,7 @@ impl Engine {
                         .iter()
                         .map(|img| match img {
                             rendrix_css::BackgroundImage::Url(u) => format!("url(\"{u}\")"),
-                            rendrix_css::BackgroundImage::LinearGradient { angle, stops } => {
+                            rendrix_css::BackgroundImage::LinearGradient { angle, stops, repeating, .. } => {
                                 let deg = angle * 180.0 / std::f32::consts::PI;
                                 let stops = stops
                                     .iter()
@@ -1405,9 +1405,9 @@ impl Engine {
                                     })
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                format!("linear-gradient({deg}deg, {stops})")
+                                format!("{}linear-gradient({deg}deg, {stops})", if *repeating { "repeating-" } else { "" })
                             }
-                            rendrix_css::BackgroundImage::RadialGradient { stops } => {
+                            rendrix_css::BackgroundImage::RadialGradient { stops, repeating, .. } | rendrix_css::BackgroundImage::ConicGradient { stops, repeating, .. } => {
                                 let stops = stops
                                     .iter()
                                     .map(|st| {
@@ -1419,20 +1419,38 @@ impl Engine {
                                     })
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                format!("radial-gradient({stops})")
+                                format!("{}{}-gradient({stops})", if *repeating { "repeating-" } else { "" }, if matches!(img, rendrix_css::BackgroundImage::ConicGradient { .. }) { "conic" } else { "radial" })
                             }
                         })
                         .collect::<Vec<_>>()
                         .join(", ")
                 }
             }
-            "background-repeat" => match s.background_repeat {
-                rendrix_css::BackgroundRepeat::Repeat => "repeat",
-                rendrix_css::BackgroundRepeat::NoRepeat => "no-repeat",
-                rendrix_css::BackgroundRepeat::RepeatX => "repeat-x",
-                rendrix_css::BackgroundRepeat::RepeatY => "repeat-y",
-            }
-            .into(),
+            "background-repeat" => s
+                .background_repeat
+                .iter()
+                .map(|r| match r {
+                    rendrix_css::BackgroundRepeat::Repeat => "repeat",
+                    rendrix_css::BackgroundRepeat::NoRepeat => "no-repeat",
+                    rendrix_css::BackgroundRepeat::RepeatX => "repeat-x",
+                    rendrix_css::BackgroundRepeat::RepeatY => "repeat-y",
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            "background-position" => s
+                .background_position
+                .iter()
+                .map(|(x, y)| {
+                    let d = |d: &rendrix_css::Dim| match d {
+                        rendrix_css::Dim::Px(v) => format!("{v}px"),
+                        rendrix_css::Dim::Percent(p) => format!("{p}%"),
+                        rendrix_css::Dim::Calc(p, v) => format!("calc({p}% + {v}px)"),
+                        _ => "0%".into(),
+                    };
+                    format!("{} {}", d(x), d(y))
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
             "box-shadow" => {
                 if s.box_shadow.is_empty() {
                     "none".into()
@@ -1876,6 +1894,12 @@ fn serialize_filter(ops: &[rendrix_css::FilterOp]) -> String {
             rendrix_css::FilterOp::Blur(r) => format!("blur({}px)", (r * 1000.0).round() / 1000.0),
             rendrix_css::FilterOp::Brightness(b) => format!("brightness({b})"),
             rendrix_css::FilterOp::Grayscale(g) => format!("grayscale({g})"),
+            rendrix_css::FilterOp::Contrast(x) => format!("contrast({x})"),
+            rendrix_css::FilterOp::Saturate(x) => format!("saturate({x})"),
+            rendrix_css::FilterOp::Invert(x) => format!("invert({x})"),
+            rendrix_css::FilterOp::Sepia(x) => format!("sepia({x})"),
+            rendrix_css::FilterOp::Opacity(x) => format!("opacity({x})"),
+            rendrix_css::FilterOp::HueRotate(a) => format!("hue-rotate({}deg)", (a.to_degrees() * 1000.0).round() / 1000.0),
         })
         .collect::<Vec<_>>()
         .join(" ")
