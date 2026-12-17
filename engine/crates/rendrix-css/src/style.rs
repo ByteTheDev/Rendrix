@@ -19,6 +19,13 @@ macro_rules! keyword_enum {
     };
 }
 
+keyword_enum!(
+    /// `border-collapse`: `collapse` merges the borders of adjacent table cells.
+    BorderCollapse { Separate => "separate", Collapse => "collapse" } default Separate);
+keyword_enum!(
+    /// `text-wrap-style`: how wrapped lines are balanced.
+    TextWrapStyle { Auto => "auto", Balance => "balance", Pretty => "pretty", Stable => "stable" } default Auto);
+
 keyword_enum!(Display {
     None => "none", Block => "block", Inline => "inline", InlineBlock => "inline-block",
     Flex => "flex", InlineFlex => "inline-flex", Grid => "grid", InlineGrid => "inline-grid", Contents => "contents",
@@ -172,6 +179,9 @@ pub enum FilterOp {
     Sepia(f32),
     /// `opacity()`: 0..1, multiplies alpha.
     Opacity(f32),
+    /// `drop-shadow()`: the content's alpha, offset, blurred (Gaussian `sigma` in px, half the
+    /// blur radius) and painted in `color` beneath the content.
+    DropShadow { dx: f32, dy: f32, sigma: f32, color: crate::Color },
 }
 
 impl FilterOp {
@@ -183,6 +193,7 @@ impl FilterOp {
             FilterOp::Opacity(o) => (o - 1.0).abs() < 1e-6,
             FilterOp::Grayscale(x) | FilterOp::Invert(x) | FilterOp::Sepia(x) => x <= 0.0,
             FilterOp::HueRotate(a) => a.abs() < 1e-6,
+            FilterOp::DropShadow { color, .. } => color.a <= 0.0,
         }
     }
 
@@ -222,7 +233,7 @@ pub fn filter_color_matrix(ops: &[FilterOp]) -> [[f32; 4]; 4] {
     };
     for op in ops {
         match *op {
-            FilterOp::Blur(_) => {}
+            FilterOp::Blur(_) | FilterOp::DropShadow { .. } => {}
             FilterOp::Brightness(b) => then(&mut m, [[b, 0.0, 0.0], [0.0, b, 0.0], [0.0, 0.0, b]], [0.0; 3]),
             FilterOp::Contrast(c) => {
                 let o = 0.5 - 0.5 * c;
@@ -536,6 +547,12 @@ pub struct ComputedStyle {
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
     pub word_break: WordBreak,
+    /// `text-wrap-style` (also set by the `text-wrap` shorthand). Inherited.
+    pub text_wrap_style: TextWrapStyle,
+    /// `border-collapse` (tables). Inherited.
+    pub border_collapse: BorderCollapse,
+    /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
+    pub border_spacing: [f32; 2],
     pub text_overflow_ellipsis: bool,
     /// `-webkit-line-clamp`: maximum number of visible lines before an ellipsis.
     /// Only effective with `display: -webkit-box` / `-webkit-box-orient: vertical`
@@ -647,6 +664,9 @@ impl Default for ComputedStyle {
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
             word_break: WordBreak::Normal,
+            text_wrap_style: TextWrapStyle::Auto,
+            border_collapse: BorderCollapse::Separate,
+            border_spacing: [0.0, 0.0],
             text_overflow_ellipsis: false,
             line_clamp: None,
             container_type: ContainerType::Normal,
@@ -679,6 +699,9 @@ impl ComputedStyle {
             text_shadow: parent.text_shadow.clone(),
             white_space: parent.white_space,
             word_break: parent.word_break,
+            text_wrap_style: parent.text_wrap_style,
+            border_collapse: parent.border_collapse,
+            border_spacing: parent.border_spacing,
             line_clamp: parent.line_clamp,
             visibility: parent.visibility,
             cursor: parent.cursor,
@@ -765,6 +788,9 @@ impl ComputedStyle {
             && self.text_transform == other.text_transform
             && self.white_space == other.white_space
             && self.word_break == other.word_break
+            && self.text_wrap_style == other.text_wrap_style
+            && self.border_collapse == other.border_collapse
+            && self.border_spacing == other.border_spacing
             && self.line_clamp == other.line_clamp
             && self.container_type == other.container_type
             && self.text_overflow_ellipsis == other.text_overflow_ellipsis

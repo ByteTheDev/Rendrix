@@ -2186,7 +2186,14 @@ impl Renderer {
         let (cb, bb) = (blur(&info.filter), blur(&info.backdrop));
         // The separable kernel reaches +/-3.5 sigma in each direction; pad enough that
         // the blurred halo is not clipped by the offscreen target bounds.
-        let reach = (cb + bb) * 3.5 * scale + 2.0;
+        // `drop-shadow()` paints the content again, offset and blurred: pad for that too.
+        let shadows: Vec<(f32, f32, f32, Color)> = info
+            .filter
+            .iter()
+            .filter_map(|op| if let FilterOp::DropShadow { dx, dy, sigma, color } = *op { (color.a > 0.0).then_some((dx, dy, sigma, color)) } else { None })
+            .collect();
+        let shadow_reach = shadows.iter().map(|(dx, dy, s, _)| dx.abs().max(dy.abs()) + s * 3.5).fold(0.0f32, f32::max);
+        let reach = ((cb + bb) * 3.5 + shadow_reach) * scale + 2.0;
         let x0 = (x0f - reach).floor().max(0.0);
         let y0 = (y0f - reach).floor().max(0.0);
         let x1 = (x1f + reach).ceil().min(size_px.0 as f32);
@@ -2333,6 +2340,64 @@ impl Renderer {
             layer_tex.comp_bind = Some((sig, bind));
         }
         let tbind = layer_tex.comp_bind.as_ref().unwrap().1.clone();
+        // Drop shadows first, beneath the content: the raw layer's alpha, blurred, recoloured
+        // by a colour matrix (no colour rows, the shadow colour as offset, alpha scaled) and
+        // drawn shifted by the offset. The first shadow in the list ends up on top.
+        for &(dx, dy, sigma, color) in shadows.iter().rev() {
+            let ssig = sigma * scale;
+            let blurred = (ssig > 0.05).then(|| self.target(lw, lh));
+            if let Some(h) = blurred.as_ref() {
+                self.blur_horizontal(enc, h, ssig, false, &layer_tex.view, &raw_view);
+            }
+            let src = blurred.as_ref().map(|t| t.view.clone()).unwrap_or_else(|| layer_tex.view.clone());
+            let mut su = u;
+            su.viewport[3] = 0.0;
+            su.rect = [x0 + dx * scale, y0 + dy * scale, lw as f32, lh as f32];
+            su.params[1] = if blurred.is_some() { ssig } else { 0.0 };
+            su.filter = [0.0, 1.0, 0.0, u.filter[3]];
+            su.cm = [[0.0, 0.0, 0.0, color.r], [0.0, 0.0, 0.0, color.g], [0.0, 0.0, 0.0, color.b], [color.a, 0.0, 0.0, 0.0]];
+            let sslot = self.take_comp_slot();
+            self.queue.write_buffer(&self.comp.slots[sslot].u_buf, 0, bytemuck::bytes_of(&su));
+            if !poly_px.is_empty() {
+                let mut data = vec![[0.0f32, 0.0f32, 0.0f32, 0.0f32]; MAX_POLY_POINTS];
+                for (d, p) in data.iter_mut().zip(poly_px.iter().take(MAX_POLY_POINTS)) {
+                    *d = [p[0], p[1], 0.0, 0.0];
+                }
+                self.queue.write_buffer(&self.comp.slots[sslot].poly_buf, 0, bytemuck::cast_slice(&data));
+            }
+            let sbind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rendrix drop-shadow textures bind"),
+                layout: &self.comp.t_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.comp.sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                ],
+            });
+            {
+                let ub = self.comp.slots[sslot].bind.clone();
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rendrix drop-shadow pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.comp.pipeline);
+                pass.set_bind_group(0, &ub, &[]);
+                pass.set_bind_group(1, &sbind, &[]);
+                pass.draw(0..4, 0..1);
+            }
+            if let Some(h) = blurred {
+                self.release_target(h);
+            }
+        }
         let pipeline = if backdrop_needed { &self.comp.replace_pipeline } else { &self.comp.pipeline };
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -7,7 +7,7 @@
 
 use crate::table::{self, TableSlots};
 use crate::Engine;
-use rendrix_css::{Align, ComputedStyle, Dim, Display, GridLine, RepeatCount, TableLayout, TextAlign, TrackItem, TrackSize, WhiteSpace};
+use rendrix_css::{Align, BorderCollapse, ComputedStyle, Dim, Display, GridLine, RepeatCount, TableLayout, TextAlign, TrackItem, TrackSize, WhiteSpace};
 use rendrix_dom::{NodeId, NodeKind};
 use rendrix_layout::{InlineContent, InlineRun, LayoutKind, LayoutNode};
 use std::collections::{HashMap, HashSet};
@@ -92,10 +92,73 @@ impl<'a> Builder<'a> {
         if s.grid_template_columns.is_empty() {
             s.grid_template_columns = table::tracks(&self.table_slots(id).widths, s.table_layout, auto_width);
         }
+        if s.border_collapse == BorderCollapse::Collapse {
+            // Collapsed borders: cells touch, and the table's padding does not apply.
+            s.row_gap = Dim::Px(0.0);
+            s.column_gap = Dim::Px(0.0);
+            s.padding = [Dim::Px(0.0); 4];
+        } else if s.border_spacing != [0.0, 0.0] {
+            // `border-spacing` separates cells from each other and from the table's edge.
+            let [h, v] = s.border_spacing;
+            s.column_gap = Dim::Px(h);
+            s.row_gap = Dim::Px(v);
+            for (i, add) in [v, h, v, h].into_iter().enumerate() {
+                if let Dim::Px(p) = s.padding[i] {
+                    s.padding[i] = Dim::Px(p + add);
+                }
+            }
+        }
         if auto_width {
             s.width = Dim::FitContent;
         }
         Arc::new(s)
+    }
+
+    /// `border-collapse: collapse`: each cell overlaps the border it shares with the cell (or
+    /// table edge) on every side by the thinner of the two, so the shared line is as wide as
+    /// the wider border instead of both side by side. A later cell paints over an earlier
+    /// one, so its colour wins where they differ.
+    fn collapsed_margins(&mut self, table: NodeId, id: NodeId, style: &ComputedStyle, slots: &TableSlots) -> Option<[f32; 4]> {
+        let engine = self.engine;
+        let ts = engine.style_of(table)?;
+        if ts.border_collapse != BorderCollapse::Collapse {
+            return None;
+        }
+        let slot = *slots.cells.get(&id)?;
+        let bw = |n: NodeId, side: usize| engine.style_of(n).map(|st| st.border_width[side]).unwrap_or(0.0);
+        // Side order: top, right, bottom, left. The neighbour's opposite side is (side + 2) % 4.
+        let neighbour = |side: usize| -> Option<NodeId> {
+            let (r, c) = match side {
+                0 => (slot.row.checked_sub(1)?, slot.column),
+                1 => (slot.row, slot.column + slot.columns),
+                2 => (slot.row + slot.rows, slot.column),
+                _ => (slot.row, slot.column.checked_sub(1)?),
+            };
+            slots.occupant.get(&(r, c)).copied()
+        };
+        let edge = |side: usize| match side {
+            0 => slot.row == 0,
+            1 => slot.column + slot.columns >= slots.column_count,
+            2 => slot.row + slot.rows >= slots.row_count,
+            _ => slot.column == 0,
+        };
+        let mut m = [0.0f32; 4];
+        for side in 0..4 {
+            let own = style.border_width[side];
+            let other = if edge(side) {
+                ts.border_width[side]
+            } else if let Some(n) = neighbour(side) {
+                // Between two cells only one of them overlaps: the later one (bottom / right).
+                if side == 1 || side == 2 {
+                    continue;
+                }
+                bw(n, (side + 2) % 4)
+            } else {
+                continue;
+            };
+            m[side] = own.min(other);
+        }
+        (m != [0.0; 4]).then_some(m)
     }
 
     /// Adjust a cell or caption for its table: explicit placement when there are spans.
@@ -104,10 +167,14 @@ impl<'a> Builder<'a> {
         let slots = self.table_slots(table);
         // A single-column cell's width belongs to its column (see `table::tracks`).
         let sized = style.display == Display::TableCell && style.width != Dim::Auto && slots.cells.get(&id).is_some_and(|c| c.columns == 1);
-        if !slots.spanned && !sized {
+        let collapse = if style.display == Display::TableCell { self.collapsed_margins(table, id, style, &slots) } else { None };
+        if !slots.spanned && !sized && collapse.is_none() {
             return None;
         }
         let mut s = (**style).clone();
+        if let Some(m) = collapse {
+            s.margin = m.map(|v| Dim::Px(-v));
+        }
         if sized {
             s.width = Dim::Auto;
         }
@@ -810,6 +877,10 @@ fn needs_table_rebuild(engine: &Engine, old_root: &LayoutNode, id: NodeId) -> bo
         return false;
     }
     let Some(t) = table::owning_table(engine, id) else { return false };
+    // A collapsed cell's margins depend on its neighbours' borders.
+    if engine.style_of(t).is_some_and(|ts| ts.border_collapse == rendrix_css::BorderCollapse::Collapse) {
+        return true;
+    }
     let slots = TableSlots::build(engine, t);
     if slots.spanned {
         return true;

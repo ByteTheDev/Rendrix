@@ -96,6 +96,7 @@ fn resolve_radii(s: &ComputedStyle, w: f32, h: f32) -> [f32; 4] {
         Dim::Px(v) => v,
         Dim::Percent(p) => p / 100.0 * basis,
         Dim::Calc(p, px) => p / 100.0 * basis + px,
+        Dim::Clamp(..) => d.resolve(basis).unwrap_or(0.0),
         // Paint has no resolved size for a content-based dimension; layout already turned it
         // into the box's geometry.
         Dim::Auto | Dim::FitContent => 0.0,

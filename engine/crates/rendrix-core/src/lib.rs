@@ -1155,6 +1155,16 @@ impl Engine {
             rendrix_css::Dim::Percent(p) => format!("{p}%"),
             rendrix_css::Dim::Calc(p, v) => format!("calc({p}% + {}px)", (v * 1000.0).round() / 1000.0),
             rendrix_css::Dim::FitContent => "fit-content".to_string(),
+            rendrix_css::Dim::Clamp(lo, v, hi) => {
+                let t = |l: rendrix_css::Lin| match (l.pct, l.px) {
+                    (p, x) if p == 0.0 => px(x),
+                    (p, x) if x == 0.0 => format!("{p}%"),
+                    (p, x) => format!("calc({p}% + {})", px(x)),
+                };
+                if lo.px == f32::NEG_INFINITY { format!("min({}, {})", t(v), t(hi)) }
+                else if hi.px == f32::INFINITY { format!("max({}, {})", t(lo), t(v)) }
+                else { format!("clamp({}, {}, {})", t(lo), t(v), t(hi)) }
+            }
         };
         let color = |c: Color| {
             let (r, g, b) = ((c.r * 255.0).round(), (c.g * 255.0).round(), (c.b * 255.0).round());
@@ -1911,6 +1921,10 @@ fn serialize_filter(ops: &[rendrix_css::FilterOp]) -> String {
             rendrix_css::FilterOp::Sepia(x) => format!("sepia({x})"),
             rendrix_css::FilterOp::Opacity(x) => format!("opacity({x})"),
             rendrix_css::FilterOp::HueRotate(a) => format!("hue-rotate({}deg)", (a.to_degrees() * 1000.0).round() / 1000.0),
+            rendrix_css::FilterOp::DropShadow { dx, dy, sigma, color } => {
+                let c = |v: f32| (v * 255.0).round();
+                format!("drop-shadow(rgba({}, {}, {}, {}) {dx}px {dy}px {}px)", c(color.r), c(color.g), c(color.b), color.a, sigma * 2.0)
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")

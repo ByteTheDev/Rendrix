@@ -35,8 +35,13 @@ fn filter_subset_parses_and_rejects() {
     assert_eq!(s.filter.len(), 6);
     assert_eq!(s.filter[5], FilterOp::Grayscale(1.0));
     assert!(matches!(s.filter[1], FilterOp::HueRotate(a) if (a - std::f32::consts::FRAC_PI_2).abs() < 1e-5));
+    // drop-shadow(): offsets, blur radius (stored as sigma = radius / 2) and colour.
+    let s = styled(&[("filter", "drop-shadow(0 2px 4px red)")]);
+    assert!(matches!(s.filter[0], FilterOp::DropShadow { dx, dy, sigma, color } if dx == 0.0 && dy == 2.0 && sigma == 2.0 && color.r == 1.0));
+    assert!(try_apply("filter", "drop-shadow(0 0 4px 2px red)").is_none(), "no spread");
+    assert!(try_apply("filter", "drop-shadow(1px 1px red, 2px 2px blue)").is_none(), "one shadow per function");
     // Unknown functions and negative radii are invalid (declaration ignored).
-    assert!(try_apply("filter", "drop-shadow(0 0 4px red)").is_none());
+    assert!(try_apply("filter", "url(#f)").is_none());
     assert!(try_apply("filter", "blur(-1px)").is_none());
     assert!(try_apply("filter", "brightness(-0.5)").is_none());
     assert!(try_apply("filter", "").is_none());

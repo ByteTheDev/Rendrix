@@ -13,6 +13,34 @@ pub enum Dim {
     /// `fit-content`: shrink to fit — `max(min-content, min(available, max-content))`.
     /// Layout resolves it; [`Dim::resolve`] has no value for it.
     FitContent,
+    /// `min()`/`max()`/`clamp()` mixing percentages with absolute lengths, as
+    /// `clamp(lo, val, hi)` = `max(lo, min(val, hi))` over linear terms. `min(a, b)` is
+    /// `clamp(-inf, a, b)` and `max(a, b)` is `clamp(a, b, +inf)`. Resolved against the
+    /// containing block like [`Dim::Calc`].
+    Clamp(Lin, Lin, Lin),
+}
+
+/// A linear length term: `pct`% of the basis plus `px` (which may be infinite for "no bound").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lin {
+    pub pct: f32,
+    pub px: f32,
+}
+
+impl Lin {
+    pub const NEG_INF: Lin = Lin { pct: 0.0, px: f32::NEG_INFINITY };
+    pub const INF: Lin = Lin { pct: 0.0, px: f32::INFINITY };
+    pub fn resolve(self, basis: f32) -> f32 {
+        if self.pct == 0.0 { self.px } else { basis * self.pct / 100.0 + self.px }
+    }
+    fn of(d: Dim) -> Option<Lin> {
+        match d {
+            Dim::Px(v) => Some(Lin { pct: 0.0, px: v }),
+            Dim::Percent(p) => Some(Lin { pct: p, px: 0.0 }),
+            Dim::Calc(p, v) => Some(Lin { pct: p, px: v }),
+            _ => None,
+        }
+    }
 }
 
 impl Dim {
@@ -28,6 +56,7 @@ impl Dim {
             Dim::Px(v) => Some(v),
             Dim::Percent(p) => Some(basis * p / 100.0),
             Dim::Calc(p, px) => Some(basis * p / 100.0 + px),
+            Dim::Clamp(lo, v, hi) => Some(v.resolve(basis).min(hi.resolve(basis)).max(lo.resolve(basis))),
         }
     }
     /// True when layout can resolve a size without measuring content.
@@ -44,7 +73,7 @@ impl Dim {
     }
     /// True when this value came from a mixed `calc()` and needs a containing-block basis.
     pub fn is_calc(self) -> bool {
-        matches!(self, Dim::Calc(..))
+        matches!(self, Dim::Calc(..) | Dim::Clamp(..))
     }
 }
 
@@ -222,7 +251,7 @@ fn min_max_clamp(s: &str, cx: &LengthContext) -> Option<Dim> {
     } else if args.iter().all(|d| matches!(d, Dim::Percent(_))) {
         (args.iter().map(|d| if let Dim::Percent(v) = d { *v } else { 0.0 }).collect::<Vec<f32>>(), true)
     } else {
-        return None;
+        return mixed_min_max_clamp(kind, &args);
     };
     let v = match kind {
         "min" => vals.iter().copied().fold(f32::INFINITY, f32::min),
@@ -231,6 +260,35 @@ fn min_max_clamp(s: &str, cx: &LengthContext) -> Option<Dim> {
         _ => vals[1].min(vals[2]).max(vals[0]),
     };
     Some(if pct { Dim::Percent(v) } else { Dim::Px(v) })
+}
+
+/// Mixed-unit `min()`/`max()`/`clamp()` kept for layout as [`Dim::Clamp`]. Same-kind arguments
+/// fold first (all px into one, all % into one), so `min(100%, 50%, 640px, 40em)` is
+/// `min(50%, 640px)`. More than two distinct terms in `min()`/`max()` is not representable.
+fn mixed_min_max_clamp(kind: &str, args: &[Dim]) -> Option<Dim> {
+    let mut lins: Vec<Lin> = args.iter().map(|d| Lin::of(*d)).collect::<Option<_>>()?;
+    if kind == "clamp" {
+        return Some(Dim::Clamp(lins[0], lins[1], lins[2]));
+    }
+    let pick = |a: f32, b: f32| if kind == "min" { a.min(b) } else { a.max(b) };
+    let fold = |lins: &mut Vec<Lin>, pure_px: bool| {
+        let idx: Vec<usize> = (0..lins.len()).filter(|&i| if pure_px { lins[i].pct == 0.0 } else { lins[i].px == 0.0 && lins[i].pct != 0.0 }).collect();
+        if idx.len() > 1 {
+            let v = idx.iter().map(|&i| if pure_px { lins[i].px } else { lins[i].pct }).reduce(pick).unwrap();
+            for &i in idx.iter().rev() {
+                lins.remove(i);
+            }
+            lins.push(if pure_px { Lin { pct: 0.0, px: v } } else { Lin { pct: v, px: 0.0 } });
+        }
+    };
+    fold(&mut lins, true);
+    fold(&mut lins, false);
+    match (kind, lins.as_slice()) {
+        (_, [a]) => Some(if a.pct == 0.0 { Dim::Px(a.px) } else if a.px == 0.0 { Dim::Percent(a.pct) } else { Dim::Calc(a.pct, a.px) }),
+        ("min", [a, b]) => Some(Dim::Clamp(Lin::NEG_INF, *a, *b)),
+        ("max", [a, b]) => Some(Dim::Clamp(*a, *b, Lin::INF)),
+        _ => None,
+    }
 }
 
 pub fn strip_func<'a>(s: &'a str, name: &str) -> Option<&'a str> {
@@ -334,7 +392,7 @@ fn calc(expr: &str, cx: &LengthContext) -> Option<Dim> {
                 Dim::Px(v) => Some(V::Abs(v)),
                 Dim::Percent(p) => Some(V::Pct(p)),
                 Dim::Calc(p, a) => Some(V::Mixed { pct: p, abs: a }),
-                Dim::Auto | Dim::FitContent => None,
+                Dim::Auto | Dim::FitContent | Dim::Clamp(..) => None,
             };
         }
         let (n, unit) = split_number(t)?;
@@ -621,7 +679,17 @@ mod tests {
         assert_eq!(parse_length("min(50%, 80%)", &cx()), Some(Dim::Percent(50.0)));
         assert_eq!(parse_length("calc(clamp(10px, 5vw, 20px) + 4px)", &cx()), Some(Dim::Px(24.0)));
         assert_eq!(parse_length("max(calc(10px * 2), 1em)", &cx()), Some(Dim::Px(20.0)));
-        assert_eq!(parse_length("min(100%, 640px)", &cx()), None, "mixed units need layout time");
+        let ninf = Lin::NEG_INF;
+        let (pct, px) = (|p| Lin { pct: p, px: 0.0 }, |v| Lin { pct: 0.0, px: v });
+        assert_eq!(parse_length("min(100%, 640px)", &cx()), Some(Dim::Clamp(ninf, pct(100.0), px(640.0))), "mixed units resolve at layout time");
+        assert_eq!(parse_length("min(100%, 50%, 640px, 2em)", &cx()), Some(Dim::Clamp(ninf, px(40.0), pct(50.0))), "same-kind terms fold");
+        assert_eq!(parse_length("max(50%, 200px)", &cx()), Some(Dim::Clamp(pct(50.0), px(200.0), Lin::INF)));
+        assert_eq!(parse_length("clamp(200px, 50%, calc(100% - 20px))", &cx()), Some(Dim::Clamp(px(200.0), pct(50.0), Lin { pct: 100.0, px: -20.0 })));
+        let d = parse_length("min(100%, 640px)", &cx()).unwrap();
+        assert_eq!((d.resolve(400.0), d.resolve(1000.0)), (Some(400.0), Some(640.0)));
+        let c = parse_length("clamp(200px, 50%, 300px)", &cx()).unwrap();
+        assert_eq!((c.resolve(100.0), c.resolve(500.0), c.resolve(2000.0)), (Some(200.0), Some(250.0), Some(300.0)));
+        assert_eq!(parse_length("min(10%, 20%, 1px, 2px, calc(50% + 1px))", &cx()), None, "three distinct terms");
         assert_eq!(parse_length("clamp(1px, 2px)", &cx()), None, "clamp takes three arguments");
     }
 

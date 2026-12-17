@@ -25,7 +25,9 @@ h1, h2, h3, h4 {
   letter-spacing: var(--tracking-display);
   line-height: var(--leading-tight);
   color: var(--text);
+  text-wrap: balance;
 }
+p { text-wrap: pretty; }
 h1 { font-size: var(--text-4xl); }
 h2 { font-size: var(--text-2xl); }
 h3 { font-size: var(--text-lg); }
@@ -39,7 +41,7 @@ hr, .divider { border: 0; height: var(--border-width); background: var(--border)
 
 /* ---------------------------------------------------------------- type helpers */
 
-.display { font-family: var(--font-display); font-weight: var(--weight-display); letter-spacing: var(--tracking-display); line-height: 1.02; font-size: var(--text-5xl); }
+.display { font-family: var(--font-display); font-weight: var(--weight-display); letter-spacing: var(--tracking-display); line-height: 1.02; font-size: var(--text-5xl); text-wrap: balance; }
 .title { font-family: var(--font-display); font-weight: var(--weight-display); letter-spacing: var(--tracking-display); font-size: var(--text-2xl); line-height: var(--leading-tight); }
 .subtitle { color: var(--text-2); font-size: var(--text-lg); }
 .eyebrow, .label {
@@ -408,7 +410,7 @@ hr, .divider { border: 0; height: var(--border-width); background: var(--border)
 .list-item.selected, .list-item[aria-selected="true"] { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
 .list-item .meta { margin-left: auto; color: var(--text-3); font-size: var(--text-sm); white-space: nowrap; }
 
-.table { width: 100%; font-size: var(--text-md); }
+.table { width: 100%; border-collapse: collapse; font-size: var(--text-md); }
 .table th { text-align: left; padding: var(--space-2) var(--space-4); font-family: var(--label-font); font-size: var(--text-xs); font-weight: var(--weight-strong); letter-spacing: var(--tracking-label); text-transform: var(--label-transform); color: var(--text-3); border-bottom: var(--border-width) solid var(--border); }
 .table td { padding: var(--space-3) var(--space-4); border-bottom: var(--border-width) solid var(--border); color: var(--text); }
 .table tr:hover td { background: var(--surface-2); }

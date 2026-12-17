@@ -153,12 +153,15 @@ Do not report a design as finished from the code alone.
 
 * **Supported, use freely:** flex, grid (`repeat`, `minmax`, `auto-fill`, areas), `position: sticky`,
   `oklch()`/`lab()`/`color-mix()`, every gradient type with multiple background layers, `box-shadow`
-  (inset, several), `backdrop-filter`, `filter`, `clip-path`, `mask-image`, transforms, transitions, `@keyframes`,
-  `@font-face`, `@container`, `@media`, custom properties, `calc()`, `min()`/`max()`/`clamp()` with one kind
-  of unit, and logical `margin-inline`/`padding-block`/`inset-inline-start`.
-* **Not available:** `text-wrap: balance`, `drop-shadow()` (use `box-shadow`), `border-collapse` (draw row
-  rules with `border-bottom`), `resize`, `@property`, `light-dark()`, `attr()` outside `content`.
-* **`min()`/`max()`/`clamp()` mixing `%` with `px`** is dropped. Use one kind of unit, or `calc()`.
+  (inset, several), `filter` including `drop-shadow()`, `backdrop-filter`, `clip-path`, `mask-image`,
+  transforms, transitions, `@keyframes`, `@font-face`, `@container`, `@media`, custom properties, `calc()`,
+  `min()`/`max()`/`clamp()` (also mixing `%` with `px`, e.g. `width: min(100%, 640px)`), `text-wrap: balance`
+  for headings and `pretty` for paragraphs (the kit sets both), `border-collapse`/`border-spacing` on tables,
+  and logical `margin-inline`/`padding-block`/`inset-inline-start`.
+* **Not available:** `resize`, `@property`, `light-dark()` (use `@media (prefers-color-scheme: dark)`), `attr()`
+  outside `content`, math functions such as `round()` or `sin()`.
+* **Mixed-unit `min()`/`max()`/`clamp()`** work as the whole value of a property, not nested inside
+  `calc()` or in grid tracks; `rendrix check` flags those.
 * **Scroll columns:** a flex column that scrolls needs `min-height: 0` on itself, and its direct children
   `flex-shrink: 0`. Otherwise children shrink to fit instead of overflowing.
 * **Negative margins with `flex-shrink: 0`** can mis-size the row (overlapping avatars): keep `flex-shrink: 1`

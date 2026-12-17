@@ -133,6 +133,7 @@ impl InlineContent {
         let c = &self.container;
         (c.white_space as u8).hash(&mut h);
         (c.word_break as u8).hash(&mut h);
+        (c.text_wrap_style as u8).hash(&mut h);
         c.line_clamp.hash(&mut h);
         (c.text_align as u8).hash(&mut h);
         c.text_overflow_ellipsis.hash(&mut h);

@@ -13,8 +13,6 @@ const SUPPORTED = new Set(JSON.parse(readFileSync(path.join(here, 'css-support.j
 
 /** Advice for unsupported properties people (and agents) reach for most. */
 const PROPERTY_HINTS = {
-  'text-wrap': 'balance/pretty wrapping is not available; text wraps normally. Shorten the line or set a max-width in ch/px.',
-  'text-wrap-style': 'not available; text wraps normally.',
   'font-variant-numeric': 'use a font whose digits are already tabular, e.g. font-family: var(--font-mono).',
   'font-feature-settings': 'OpenType features are not applied; pick a font cut that has the glyphs you want.',
   'font-variant': 'not available.',
@@ -22,8 +20,6 @@ const PROPERTY_HINTS = {
   appearance: 'form controls already draw from their own CSS; remove it.',
   '-webkit-appearance': 'form controls already draw from their own CSS; remove it.',
   '-moz-appearance': 'form controls already draw from their own CSS; remove it.',
-  'border-collapse': 'tables use separate borders; draw row rules with border-bottom on cells.',
-  'border-spacing': 'use padding on cells instead.',
   'outline-style': 'use the outline shorthand: outline: 2px solid <color>.',
   'text-decoration-color': 'underlines use currentColor; wrap the text in a span with that color.',
   'text-decoration-thickness': 'not available.',
@@ -68,7 +64,6 @@ const SUPPORTED_PSEUDO_ELEMENTS = new Set(['before', 'after', 'placeholder', 'se
 
 /** Value-level gaps: a regex over the declaration value, with the advice. */
 const VALUE_CHECKS = [
-  { prop: /^(-webkit-)?filter$/, re: /\bdrop-shadow\(/, msg: 'drop-shadow() is not available; use box-shadow on the element.' },
   { re: /\battr\(/, msg: 'attr() is not available outside content; set the value from script.' },
   { re: /\b(-webkit-)?image-set\(/, msg: 'image-set() is not available; use url().' },
   { re: /\bcross-fade\(/, msg: 'cross-fade() is not available.' },
@@ -77,8 +72,9 @@ const VALUE_CHECKS = [
   { re: /\b(sin|cos|tan|round|mod|rem|abs|sign|pow|sqrt|hypot|exp|log)\(/, msg: 'CSS math functions other than calc(), min(), max() and clamp() are not available.' },
 ];
 
-/** min()/max()/clamp() resolve at style time, so arguments must share one kind of length. */
-function mixedMinMax(value) {
+/** min()/max()/clamp() mixing % with absolute lengths resolve at layout time, but only as the
+ *  whole value of a box property: not nested inside calc() or another function, not in grid tracks. */
+function mixedMinMax(value, name) {
   const out = [];
   const re = /\b(min|max|clamp)\(/g;
   let m;
@@ -91,7 +87,8 @@ function mixedMinMax(value) {
     const inner = end > 0 ? value.slice(m.index + m[0].length, end) : '';
     const hasPct = /\d%/.test(inner);
     const hasAbs = /\d(px|r?em|vw|vh|vmin|vmax|svh|dvh|lvh|ch|ex|pt|cm|mm|in|cq[iwhb])\b/.test(inner);
-    if (hasPct && hasAbs) out.push(m[0].slice(0, -1));
+    const nested = (value.slice(0, m.index).match(/\(/g) ?? []).length > (value.slice(0, m.index).match(/\)/g) ?? []).length;
+    if (hasPct && hasAbs && (nested || /^grid-/.test(name))) out.push(m[0].slice(0, -1));
   }
   return out;
 }
@@ -145,8 +142,8 @@ export function lintCss(source, lineOffset = 0) {
       if (c.prop && !c.prop.test(name)) continue;
       if (c.re.test(value)) report(where, `${name}: ${c.msg}`);
     }
-    for (const fn of mixedMinMax(value)) {
-      report(where, `${name}: ${fn}() mixes percentages with absolute lengths, which the engine cannot resolve, so the declaration is dropped. Use one kind of unit, or calc().`);
+    for (const fn of mixedMinMax(value, name)) {
+      report(where, `${name}: ${fn}() mixing percentages with absolute lengths works only as the whole value (not inside calc() or grid tracks); the declaration is dropped. Split it, e.g. width: 100%; max-width: 640px.`);
     }
   };
 

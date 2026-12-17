@@ -59,6 +59,17 @@ pub fn is_early_property(name: &str) -> bool {
     is_font_size_property(name) || matches!(name, "color" | "writing-mode" | "direction")
 }
 
+/// `white-space` with its wrapping half replaced (`text-wrap-mode`), keeping how spaces collapse.
+fn with_wrap_mode(ws: WhiteSpace, wrap: bool) -> WhiteSpace {
+    match (ws, wrap) {
+        (WhiteSpace::NoWrap, true) => WhiteSpace::Normal,
+        (WhiteSpace::Pre, true) => WhiteSpace::PreWrap,
+        (WhiteSpace::Normal | WhiteSpace::PreLine, false) => WhiteSpace::NoWrap,
+        (WhiteSpace::PreWrap, false) => WhiteSpace::Pre,
+        (ws, _) => ws,
+    }
+}
+
 pub fn is_inherited_property(name: &str) -> bool {
     matches!(
         name,
@@ -75,6 +86,11 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "direction"
             | "text-transform"
             | "white-space"
+            | "text-wrap"
+            | "text-wrap-style"
+            | "text-wrap-mode"
+            | "border-collapse"
+            | "border-spacing"
             | "text-shadow"
             | "visibility"
             | "cursor"
@@ -289,6 +305,11 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "text-transform" => cp!(text_transform),
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
+        "text-wrap-style" => cp!(text_wrap_style),
+        "text-wrap-mode" => cp!(white_space),
+        "text-wrap" => cp!(text_wrap_style, white_space),
+        "border-collapse" => cp!(border_collapse),
+        "border-spacing" => cp!(border_spacing),
         "-webkit-line-clamp" | "line-clamp" => cp!(line_clamp),
         "container-type" => cp!(container_type),
         "container-name" => cp!(container_name),
@@ -960,6 +981,38 @@ fn apply_inner(
         "text-transform" => st.text_transform = TextTransform::parse(v)?,
         "white-space" => st.white_space = WhiteSpace::parse(v)?,
         "word-break" => st.word_break = WordBreak::parse(v)?,
+        "text-wrap-style" => st.text_wrap_style = TextWrapStyle::parse(v)?,
+        // `text-wrap-mode` is `white-space`'s wrapping half: nowrap collapses spaces and stays on one line.
+        "text-wrap-mode" => match v.trim().to_ascii_lowercase().as_str() {
+            "wrap" => st.white_space = with_wrap_mode(st.white_space, true),
+            "nowrap" => st.white_space = with_wrap_mode(st.white_space, false),
+            _ => return None,
+        },
+        // Shorthand: `text-wrap: [wrap | nowrap] || [auto | balance | pretty | stable]`.
+        "text-wrap" => {
+            let (mut mode, mut style) = (None, None);
+            for t in v.split_whitespace() {
+                match t.to_ascii_lowercase().as_str() {
+                    "wrap" | "nowrap" if mode.is_none() => mode = Some(t.eq_ignore_ascii_case("nowrap")),
+                    k if style.is_none() && TextWrapStyle::parse(k).is_some() => style = TextWrapStyle::parse(k),
+                    _ => return None,
+                }
+            }
+            if mode.is_none() && style.is_none() {
+                return None;
+            }
+            st.white_space = with_wrap_mode(st.white_space, mode != Some(true));
+            st.text_wrap_style = style.unwrap_or(TextWrapStyle::Auto);
+        }
+        "border-collapse" => st.border_collapse = BorderCollapse::parse(v)?,
+        "border-spacing" => {
+            let parts: Vec<f32> = v.split_whitespace().map(|t| parse_length(t, cx).and_then(Dim::px).filter(|p| *p >= 0.0)).collect::<Option<_>>()?;
+            st.border_spacing = match parts.as_slice() {
+                [a] => [*a, *a],
+                [a, b] => [*a, *b],
+                _ => return None,
+            };
+        }
         "container-type" => st.container_type = ContainerType::parse(v)?,
         "container-name" => {
             let n = v.trim().trim_matches(|c| c == '"' || c == '\'');
@@ -987,8 +1040,8 @@ fn apply_inner(
         "list-style" | "list-style-type" => st.list_style_none = v.split_whitespace().any(|t| t.eq_ignore_ascii_case("none")),
         "text-overflow" => st.text_overflow_ellipsis = matches!(v.to_ascii_lowercase().as_str(), "ellipsis"),
         "text-shadow" => st.text_shadow = parse_text_shadows(v, st.color, cx)?,
-        "filter" => st.filter = parse_filter_ops(v, cx)?,
-        "backdrop-filter" | "-webkit-backdrop-filter" => st.backdrop_filter = parse_filter_ops(v, cx)?,
+        "filter" => st.filter = parse_filter_ops(v, st.color, cx)?,
+        "backdrop-filter" | "-webkit-backdrop-filter" => st.backdrop_filter = parse_filter_ops(v, st.color, cx)?,
         "clip-path" => st.clip_path = parse_clip_path(v, cx)?,
         "mask-image" | "-webkit-mask-image" => {
             st.mask_image = if v.trim().eq_ignore_ascii_case("none") { None } else { Some(extract_mask_url(v)?) };
@@ -1090,10 +1143,7 @@ fn parse_font_size(v: &str, pcx: &LengthContext, parent_size: f32) -> Option<f32
     match parse_length(v, pcx)? {
         Dim::Px(p) if p >= 0.0 => Some(p),
         Dim::Percent(p) if p >= 0.0 => Some(parent_size * p / 100.0),
-        Dim::Calc(pct, px) => {
-            let r = parent_size * pct / 100.0 + px;
-            (r >= 0.0).then_some(r)
-        }
+        d @ (Dim::Calc(..) | Dim::Clamp(..)) => d.resolve(parent_size).filter(|r| *r >= 0.0),
         _ => None,
     }
 }
@@ -1118,10 +1168,7 @@ fn parse_line_height(v: &str, cx: &LengthContext) -> Option<LineHeight> {
     match parse_length(v, cx)? {
         Dim::Px(p) if p >= 0.0 => Some(LineHeight::Px(p)),
         Dim::Percent(p) if p >= 0.0 => Some(LineHeight::Px(cx.font_size * p / 100.0)),
-        Dim::Calc(pct, px) => {
-            let r = cx.font_size * pct / 100.0 + px;
-            (r >= 0.0).then_some(LineHeight::Px(r))
-        }
+        d @ (Dim::Calc(..) | Dim::Clamp(..)) => d.resolve(cx.font_size).filter(|r| *r >= 0.0).map(LineHeight::Px),
         _ => None,
     }
 }
@@ -1159,7 +1206,7 @@ fn parse_track(t: &str, cx: &LengthContext) -> Option<TrackSize> {
         Dim::Percent(p) => Some(TrackSize::Percent(p)),
         Dim::Auto => Some(TrackSize::Auto),
         // Mixed calc() in tracks would need layout-time resolution; reject for now.
-        Dim::Calc(..) | Dim::FitContent => None,
+        Dim::Calc(..) | Dim::Clamp(..) | Dim::FitContent => None,
     }
 }
 
@@ -1331,8 +1378,8 @@ fn parse_background_images(v: &str, cur: Color, cx: &LengthContext) -> Option<Ve
 
 /// Parse a `filter` / `backdrop-filter` value: `none` or a whitespace-separated list of
 /// `blur()`, `brightness()`, `contrast()`, `saturate()`, `grayscale()`, `invert()`, `sepia()`,
-/// `opacity()` and `hue-rotate()`. Anything else (`url()`, `drop-shadow()`) is invalid.
-fn parse_filter_ops(v: &str, cx: &LengthContext) -> Option<Vec<FilterOp>> {
+/// `opacity()`, `hue-rotate()` and `drop-shadow()`. Anything else (`url()`) is invalid.
+fn parse_filter_ops(v: &str, cur: Color, cx: &LengthContext) -> Option<Vec<FilterOp>> {
     if v.trim().eq_ignore_ascii_case("none") {
         return Some(Vec::new());
     }
@@ -1351,6 +1398,12 @@ fn parse_filter_ops(v: &str, cx: &LengthContext) -> Option<Vec<FilterOp>> {
             "sepia" => FilterOp::Sepia(factor_or_one(inner)?.clamp(0.0, 1.0)),
             "opacity" => FilterOp::Opacity(factor_or_one(inner)?.clamp(0.0, 1.0)),
             "hue-rotate" => FilterOp::HueRotate(if inner.is_empty() || inner == "0" { 0.0 } else { parse_angle(inner)? }),
+            // `drop-shadow(<color>? <dx> <dy> <blur>?)`: one shadow, no spread, no inset.
+            "drop-shadow" => {
+                let sh = parse_text_shadows(inner, cur, cx)?;
+                let [sh] = sh.as_slice() else { return None };
+                FilterOp::DropShadow { dx: sh.dx, dy: sh.dy, sigma: sh.blur / 2.0, color: sh.color }
+            }
             _ => return None,
         });
     }
@@ -2078,6 +2131,14 @@ mod tests {
         assert_eq!(apply(&[("word-break", "normal")]).word_break, WordBreak::Normal);
         assert_eq!(apply(&[("word-break", "break-all")]).word_break, WordBreak::BreakAll);
         assert_eq!(apply(&[("word-break", "keep-all")]).word_break, WordBreak::KeepAll);
+        assert_eq!(apply(&[("text-wrap", "balance")]).text_wrap_style, TextWrapStyle::Balance);
+        assert_eq!(apply(&[("text-wrap", "nowrap")]).white_space, WhiteSpace::NoWrap);
+        assert_eq!(apply(&[("white-space", "pre"), ("text-wrap", "wrap pretty")]).white_space, WhiteSpace::PreWrap);
+        assert_eq!(apply(&[("text-wrap", "wrap pretty")]).text_wrap_style, TextWrapStyle::Pretty);
+        assert_eq!(apply(&[("text-wrap", "squish")]).text_wrap_style, TextWrapStyle::Auto, "invalid is ignored");
+        assert_eq!(apply(&[("border-collapse", "collapse")]).border_collapse, BorderCollapse::Collapse);
+        assert_eq!(apply(&[("border-spacing", "4px 2px")]).border_spacing, [4.0, 2.0]);
+        assert_eq!(apply(&[("border-spacing", "3px")]).border_spacing, [3.0, 3.0]);
         // Inherited from parent.
         let parent = ComputedStyle { word_break: WordBreak::BreakAll, ..ComputedStyle::default() };
         let mut st = ComputedStyle::inherit_from(&parent);
