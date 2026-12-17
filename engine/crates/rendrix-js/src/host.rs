@@ -1965,6 +1965,21 @@ impl Host for DomHost {
                 let (x, y) = if matches!(a.get(1), Some(Val::Bool(true))) { e.scroll_target(n) } else { e.get_scroll(n) };
                 Val::List(vec![Val::Num(x as f64), Val::Num(y as f64)])
             }
+            // ---- view transitions ----
+            "vt_capture" => {
+                let mut e = doc!();
+                e.set_time(self.start.elapsed().as_secs_f64());
+                Val::Num(f64::from(e.capture_view_transition()))
+            }
+            "vt_start" => {
+                let mut e = doc!();
+                e.set_time(self.start.elapsed().as_secs_f64());
+                Val::Num(e.start_view_transition(num(a, 0) as u32))
+            }
+            "vt_end" => {
+                doc!().end_view_transition(num(a, 0) as u32);
+                Val::Undefined
+            }
             "set_scroll" => {
                 let mut e = doc!();
                 e.ensure_layout();

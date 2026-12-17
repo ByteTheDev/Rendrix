@@ -1861,6 +1861,36 @@ class Document extends Node {
     return false;
   }
   _eventParent() { return windowTarget; }
+  // View transitions: the engine holds the old frame while `update` runs, then crossfades it
+  // out and moves elements with a `view-transition-name` from their old boxes to their new ones.
+  startViewTransition(arg) {
+    const update = typeof arg === 'function' ? arg : (arg && typeof arg.update === 'function' ? arg.update : null);
+    const types = new Set((arg && typeof arg === 'object' && arg.types) || []);
+    if (this._vt) this._vt.skipTransition();
+    const id = N('vt_capture');
+    let skipped = false, done = false;
+    let resolveDone, rejectDone, resolveReady, rejectReady, resolveFinished;
+    const updateCallbackDone = new Promise((r, j) => { resolveDone = r; rejectDone = j; });
+    const ready = new Promise((r, j) => { resolveReady = r; rejectReady = j; });
+    const finished = new Promise(r => { resolveFinished = r; });
+    ready.catch(() => {});
+    updateCallbackDone.catch(() => {});
+    const finish = () => { if (done) return; done = true; N('vt_end', id); if (this._vt === vt) this._vt = null; resolveFinished(); };
+    const vt = {
+      updateCallbackDone, ready, finished, types,
+      skipTransition() { if (skipped) return; skipped = true; rejectReady(new DOMException('Transition was skipped', 'AbortError')); finish(); },
+    };
+    this._vt = vt;
+    Promise.resolve().then(() => update && update()).then(() => {
+      resolveDone();
+      if (skipped) return;
+      const dur = N('vt_start', id);
+      resolveReady();
+      setTimeout(finish, dur * 1000 + 16);
+    }, e => { rejectDone(e); rejectReady(e); finish(); });
+    return vt;
+  }
+  get activeViewTransition() { return this._vt || null; }
 }
 parentNodeMixin(Document.prototype);
 

@@ -475,6 +475,7 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "view-transition-name" => cp!(view_transition_name),
         "scroll-padding" => cp!(scroll_padding),
         "scroll-margin" => cp!(scroll_margin),
         "scroll-snap-stop" => cp!(scroll_snap_stop),
@@ -1866,7 +1867,16 @@ fn apply_inner(
             "normal" => false,
             _ => return None,
         },
-        "timeline-scope" | "view-timeline-inset" | "scroll-start" | "scroll-initial-target" => {}
+        "timeline-scope" | "view-timeline-inset" | "scroll-start" | "scroll-initial-target" | "view-transition-class" => {}
+        "view-transition-name" => {
+            let t = v.trim();
+            st.view_transition_name = match t.to_ascii_lowercase().as_str() {
+                "none" => None,
+                "auto" | "match-element" => Some("auto".to_string()),
+                _ if t.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') && !t.is_empty() => Some(t.to_string()),
+                _ => return None,
+            };
+        }
         n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
             let padding = n.starts_with("scroll-padding");
             let base = if padding { "scroll-padding" } else { "scroll-margin" };

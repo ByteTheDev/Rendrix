@@ -1034,6 +1034,8 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// `view-transition-name`: elements captured and morphed separately in a view transition (`auto` keys on the element).
+    pub view_transition_name: Option<String>,
     /// `scroll-padding` (top, right, bottom, left); `auto` is 0.
     pub scroll_padding: [Dim; 4],
     /// `scroll-margin` (top, right, bottom, left) in px.
@@ -1250,6 +1252,7 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            view_transition_name: None,
             scroll_padding: [Dim::Px(0.0); 4],
             scroll_margin: [0.0; 4],
             scroll_snap_stop: false,

@@ -6,6 +6,7 @@
 
 mod anchor;
 mod scrollfx;
+mod viewtx;
 mod assets;
 mod boxtree;
 mod table;
@@ -166,6 +167,11 @@ pub struct Engine {
     scroll_anim: HashMap<NodeId, ((f32, f32), (f32, f32), f64)>,
     /// Snap containers a user scroll moved, with the time of the last input.
     snap_pending: HashMap<NodeId, f64>,
+    /// The captured or running view transition.
+    view_transition: Option<viewtx::ViewTransition>,
+    vt_counter: u32,
+    /// Named elements of the last paint, for capturing a view transition.
+    vt_ranges: Vec<viewtx::NamedRange>,
     /// The last full box-tree build met CSS counters (incremental patches are then unsafe).
     pub(crate) counters_seen: std::cell::Cell<bool>,
     input_scroll: RefCell<HashMap<NodeId, f32>>,
@@ -266,6 +272,9 @@ impl Engine {
             scroll: RefCell::new(HashMap::new()),
             scroll_anim: HashMap::new(),
             snap_pending: HashMap::new(),
+            view_transition: None,
+            vt_counter: 0,
+            vt_ranges: Vec::new(),
             counters_seen: std::cell::Cell::new(false),
             input_scroll: RefCell::new(HashMap::new()),
             caret_epoch: 0.0,
@@ -631,7 +640,8 @@ impl Engine {
         }
         self.stats.last_style_micros = t0.elapsed().as_micros() as u64;
         let snapping = self.tick_snap(now);
-        let scrolling = self.tick_scroll(now) || snapping;
+        let transitioning = self.tick_view_transition(now);
+        let scrolling = self.tick_scroll(now) || snapping || transitioning;
         let animating = self.tick_motion(now) || !self.anim.is_empty() || scrolling;
 
         // Caret blink toggles need a repaint without any DOM change.
@@ -935,7 +945,11 @@ impl Engine {
             let content = self.bubble_content(message);
             painter.push_validation_bubble(rect, &content, self.bubble_colors());
         }
-        let paint::Painter { list, hits, scrolls, .. } = painter;
+        let paint::Painter { mut list, hits, scrolls, vt_ranges, .. } = painter;
+        if self.view_transition.is_some() {
+            self.paint_view_transition(&mut list, &vt_ranges);
+        }
+        self.vt_ranges = vt_ranges;
         let mut rects = HashMap::new();
         for h in &hits {
             rects.entry(h.node).or_insert(h.rect);

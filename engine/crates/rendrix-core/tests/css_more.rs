@@ -636,3 +636,32 @@ fn scroll_snap_settles_on_the_nearest_item() {
     let s = e.style_of(sc).unwrap();
     assert_eq!(s.scroll_snap_type, Some((2, true)));
 }
+
+#[test]
+fn view_transitions_crossfade_and_morph_named_elements() {
+    let html = r#"<div id="box" style="position:absolute;left:0;top:0;width:40px;height:40px;background:#ff0000;view-transition-name:hero"></div>"#;
+    let mut e = engine(html, "body { margin: 0; background: #ffffff }", 300.0, 100.0);
+    let id = e.capture_view_transition();
+    let b = by_id(&e, "box");
+    e.doc.set_attr(b, "style", "position:absolute;left:200px;top:0;width:40px;height:40px;background:#ff0000;view-transition-name:hero");
+    let body = e.doc.body().unwrap();
+    e.doc.set_attr(body, "style", "background:#000000");
+    // While the update runs the old frame stays on screen.
+    e.update(1.0);
+    let Some(img) = render_frame(&e) else { return };
+    assert!(close(px(&img, 300, 20, 20), [255, 0, 0], 30) && close(px(&img, 300, 150, 60), [255, 255, 255], 30));
+    assert!(e.start_view_transition(id) > 0.0);
+    // Halfway: the box is halfway along and the page halfway between white and black.
+    e.update(1.125);
+    let img = render_frame(&e).unwrap();
+    let mid = px(&img, 300, 120, 20);
+    assert!(mid[0] > 200 && mid[1] < 90, "box in transit: {mid:?}");
+    assert!(!close(px(&img, 300, 20, 20), [255, 0, 0], 60) && !close(px(&img, 300, 220, 20), [255, 0, 0], 60));
+    let bg = px(&img, 300, 150, 80);
+    assert!((60..200).contains(&bg[0]), "crossfading background: {bg:?}");
+    // Done: the new frame alone.
+    e.update(1.4);
+    e.update(1.41);
+    let img = render_frame(&e).unwrap();
+    assert!(close(px(&img, 300, 220, 20), [255, 0, 0], 30) && close(px(&img, 300, 150, 80), [0, 0, 0], 30));
+}

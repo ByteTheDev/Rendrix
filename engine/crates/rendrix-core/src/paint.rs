@@ -87,6 +87,8 @@ pub(crate) struct Painter<'a> {
     /// The 3D context the next children paint in, in the coordinates they are emitted in:
     /// the parent's `perspective`, and the accumulated matrix of a `preserve-3d` parent.
     ctx3d: Vec<Option<Mat4>>,
+    /// Elements with a `view-transition-name` and the display items each painted.
+    pub vt_ranges: Vec<crate::viewtx::NamedRange>,
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -258,7 +260,7 @@ fn clamp_content(content: &Arc<InlineContent>, max_width: f32, engine: &Engine) 
 impl<'a> Painter<'a> {
     pub fn new(engine: &'a Engine, res: &'a LayoutResult, list: DisplayList, root: NodeId) -> Self {
         let (list_w, list_h) = (list.width, list.height);
-        Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root, text_mask: false, ctx3d: vec![None] }
+        Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root, text_mask: false, ctx3d: vec![None], vt_ranges: Vec::new() }
     }
 
     /// Paint the constraint-validation bubble: a soft-shadowed rounded surface in the app's own
@@ -419,6 +421,19 @@ impl<'a> Painter<'a> {
 
         let mut pops: Vec<Item> = Vec::new();
         let mut popped_xf = false;
+        // View transitions: remember what this named element paints, and ease it from its old
+        // box while a transition runs.
+        let vt_name = style.view_transition_name.as_ref().filter(|_| is_real).map(|n| if n == "auto" { format!("auto-{}", node.id) } else { n.clone() });
+        let vt_start = self.list.items.len();
+        let mut vt_xf = false;
+        if let Some(m) = vt_name.as_deref().and_then(|n| self.engine.view_transition_transform(n, rect)) {
+            if m != IDENTITY {
+                self.list.push(Item::PushTransform(m));
+                let cum = mat_mul(self.cur_xf(), m);
+                self.xf.push(cum);
+                vt_xf = true;
+            }
+        }
         let mut popped_3d_clip = false;
         // Flattening properties turn a `preserve-3d` box back into a flat group.
         let preserve = style.transform_style == rendrix_css::TransformStyle::Preserve3d
@@ -592,6 +607,13 @@ impl<'a> Painter<'a> {
         }
         if popped_xf {
             self.xf.pop();
+        }
+        if vt_xf {
+            self.list.push(Item::PopTransform);
+            self.xf.pop();
+        }
+        if let Some(name) = vt_name {
+            self.vt_ranges.push(crate::viewtx::NamedRange { name, rect, start: vt_start, end: self.list.items.len() });
         }
     }
 
