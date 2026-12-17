@@ -1034,6 +1034,14 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// `mask-repeat`.
+    pub mask_repeat: BackgroundRepeat,
+    /// `mask-position`.
+    pub mask_position: (Dim, Dim),
+    /// `mask-size`.
+    pub mask_size: BackgroundSize,
+    /// `mask-image` as a gradient (a `url()` mask is `mask_image`).
+    pub mask_gradient: Option<BackgroundImage>,
     /// `font-variation-settings`: variable-font axis values (tag, value). Inherited.
     pub font_variations: Vec<([u8; 4], f32)>,
     /// `view-transition-name`: elements captured and morphed separately in a view transition (`auto` keys on the element).
@@ -1254,6 +1262,10 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            mask_repeat: BackgroundRepeat::Repeat,
+            mask_position: (Dim::Percent(0.0), Dim::Percent(0.0)),
+            mask_size: BackgroundSize::Auto,
+            mask_gradient: None,
             font_variations: Vec::new(),
             view_transition_name: None,
             scroll_padding: [Dim::Px(0.0); 4],

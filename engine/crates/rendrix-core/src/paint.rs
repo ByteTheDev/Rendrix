@@ -441,6 +441,7 @@ impl<'a> Painter<'a> {
             && style.filter.is_empty()
             && style.backdrop_filter.is_empty()
             && style.mask_image.is_none()
+            && style.mask_gradient.is_none()
             && matches!(style.clip_path, ClipPath::None)
             && style.mix_blend_mode == rendrix_css::BlendMode::Normal
             && !style.isolation
@@ -506,10 +507,20 @@ impl<'a> Painter<'a> {
         // paints no mask.
         let mask = style.mask_image.as_deref().and_then(|url| self.engine.image_entry(url)).map(|img| MaskInfo {
             image: u64::from(img.id),
-            // No `mask-size`/`mask-position` yet: the mask covers the border box.
-            rect: [0.0, 0.0, b.width, b.height],
+            // One tile placed by `mask-size`/`mask-position`. With both at their initial values the
+            // image covers the border box (a single image tile cannot repeat).
+            rect: if style.mask_size == BackgroundSize::Auto && style.mask_repeat == BackgroundRepeat::Repeat {
+                [0.0, 0.0, b.width, b.height]
+            } else {
+                let (tw, th) = bg_tile_size(style.mask_size, [0.0, 0.0, b.width, b.height], Some((img.width as f32, img.height as f32)));
+                [style.mask_position.0.resolve(b.width - tw).unwrap_or(0.0), style.mask_position.1.resolve(b.height - th).unwrap_or(0.0), tw, th]
+            },
         });
+        // A gradient `mask-image` is drawn, alpha inverted, into a `destination-out` layer over
+        // the box's isolated group, just before that group closes.
+        let mask_gradient = style.mask_gradient.as_ref().map(|g| self.mask_gradient_items(g, &style, rect));
         let needs_layer = mask.is_some()
+            || mask_gradient.is_some()
             || style.opacity < 1.0
             || !style.backdrop_filter.is_empty()
             || style.filter.iter().any(|o| !o.is_instance_foldable())
@@ -530,6 +541,10 @@ impl<'a> Painter<'a> {
                 projection: None,
             }));
             pops.push(Item::PopLayer);
+            // Emitted (in reverse) just before the group's `PopLayer`.
+            if let Some(items) = mask_gradient {
+                pops.extend(items.into_iter().rev());
+            }
         } else {
             // No group isolation needed: pointwise filter ops fold into each instance.
             // `opacity` is 1.0 here (anything lower took the layer branch) and
@@ -646,6 +661,75 @@ impl<'a> Painter<'a> {
             let border = Border { widths: [style.outline_width; 4], colors: shaded_border_colors(s, [style.outline_color; 4]), styles: s.map(border_style_code) };
             self.list.push(Item::Rect(RectItem { rect: r, radii, fill: Fill::None, border: Some(border) }));
         }
+    }
+
+    /// Items that cut a gradient `mask-image` out of the group below: a `destination-out`
+    /// layer holding the gradient with its alpha inverted, tiled by `mask-size`,
+    /// `mask-position` and `mask-repeat`. Area no tile covers is masked away.
+    fn mask_gradient_items(&self, g: &BackgroundImage, style: &ComputedStyle, area: [f32; 4]) -> Vec<Item> {
+        let invert = |stops: &[rendrix_css::GradientStop]| -> Vec<rendrix_css::GradientStop> {
+            stops.iter().map(|s| rendrix_css::GradientStop { color: Color::rgba(0.0, 0.0, 0.0, 1.0 - s.color.a), ..s.clone() }).collect()
+        };
+        let inv = match g {
+            BackgroundImage::LinearGradient { angle, stops, repeating, corner } => BackgroundImage::LinearGradient { angle: *angle, stops: invert(stops), repeating: *repeating, corner: *corner },
+            BackgroundImage::RadialGradient { stops, circle, size, center, repeating } => BackgroundImage::RadialGradient { stops: invert(stops), circle: *circle, size: *size, center: *center, repeating: *repeating },
+            BackgroundImage::ConicGradient { stops, from, center, repeating } => BackgroundImage::ConicGradient { stops: invert(stops), from: *from, center: *center, repeating: *repeating },
+            BackgroundImage::Url(_) => return Vec::new(),
+        };
+        let mut out = vec![Item::PushLayer(LayerInfo { rect: area, opacity: 1.0, blend: rendrix_css::BlendMode::DestinationOut, ..Default::default() })];
+        let (tw, th) = bg_tile_size(style.mask_size, area, None);
+        let ox = area[0] + style.mask_position.0.resolve(area[2] - tw).unwrap_or(0.0);
+        let oy = area[1] + style.mask_position.1.resolve(area[3] - th).unwrap_or(0.0);
+        let (rx, ry) = match style.mask_repeat {
+            BackgroundRepeat::Repeat => (true, true),
+            BackgroundRepeat::RepeatX => (true, false),
+            BackgroundRepeat::RepeatY => (false, true),
+            _ => (false, false),
+        };
+        let starts = |o: f32, t: f32, a0: f32, alen: f32, rep: bool| -> Vec<f32> {
+            if !rep || t < 0.5 {
+                return vec![o];
+            }
+            let mut s = o - ((o - a0) / t).ceil() * t;
+            let mut v = Vec::new();
+            while s < a0 + alen && v.len() < 256 {
+                v.push(s);
+                s += t;
+            }
+            v
+        };
+        let (xs, ys) = (starts(ox, tw, area[0], area[2], rx), starts(oy, th, area[1], area[3], ry));
+        let solid = |r: [f32; 4]| Item::Rect(RectItem { rect: r, radii: [0.0; 4], fill: Fill::Solid(Color::BLACK), border: None });
+        for &ty in &ys {
+            for &tx in &xs {
+                if let Some(gr) = resolve_gradient(&inv, [tx, ty, tw, th]) {
+                    out.push(Item::Rect(RectItem { rect: [tx, ty, tw, th], radii: [0.0; 4], fill: Fill::Gradient(gr), border: None }));
+                }
+            }
+        }
+        // Outside a non-repeating axis, nothing shows.
+        let (x0, x1) = (xs.first().copied().unwrap_or(ox), xs.last().copied().unwrap_or(ox) + tw);
+        let (y0, y1) = (ys.first().copied().unwrap_or(oy), ys.last().copied().unwrap_or(oy) + th);
+        let (ax1, ay1) = (area[0] + area[2], area[1] + area[3]);
+        if !ry {
+            if y0 > area[1] {
+                out.push(solid([area[0], area[1], area[2], y0 - area[1]]));
+            }
+            if y1 < ay1 {
+                out.push(solid([area[0], y1, area[2], ay1 - y1]));
+            }
+        }
+        if !rx {
+            let (top, bot) = (y0.max(area[1]), y1.min(ay1));
+            if x0 > area[0] && bot > top {
+                out.push(solid([area[0], top, x0 - area[0], bot - top]));
+            }
+            if x1 < ax1 && bot > top {
+                out.push(solid([x1, top, ax1 - x1, bot - top]));
+            }
+        }
+        out.push(Item::PopLayer);
+        out
     }
 
     fn paint_self(&mut self, node: &LayoutNode, style: &ComputedStyle, b: &BoxLayout, rect: [f32; 4]) {

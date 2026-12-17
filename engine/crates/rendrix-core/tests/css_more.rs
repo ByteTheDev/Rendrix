@@ -665,3 +665,18 @@ fn view_transitions_crossfade_and_morph_named_elements() {
     let img = render_frame(&e).unwrap();
     assert!(close(px(&img, 300, 220, 20), [255, 0, 0], 30) && close(px(&img, 300, 150, 80), [0, 0, 0], 30));
 }
+
+#[test]
+fn gradient_masks_fade_and_tile() {
+    let html = r#"<div style="width:200px;height:40px;background:#ff0000;mask-image:linear-gradient(to right, black, transparent)"></div>
+                  <div style="width:200px;height:40px;background:#0000ff;-webkit-mask:linear-gradient(black, black) 50% 0 / 100px 100% no-repeat"></div>"#;
+    let e = engine(html, "body { margin: 0; background: #ffffff }", 200.0, 80.0);
+    let Some(img) = render_frame(&e) else { return };
+    // Fades from solid red at the left to the white page at the right.
+    let (l, m, r) = (px(&img, 200, 2, 20), px(&img, 200, 100, 20), px(&img, 200, 197, 20));
+    assert!(close(l, [255, 0, 0], 20) && close(r, [255, 255, 255], 25), "{l:?} {r:?}");
+    assert!((90..170).contains(&m[1]) && m[0] > 230, "half faded {m:?}");
+    // A centred 100px no-repeat tile: blue in the middle, nothing at the sides.
+    assert!(close(px(&img, 200, 100, 60), [0, 0, 255], 10));
+    assert!(close(px(&img, 200, 20, 60), [255, 255, 255], 10) && close(px(&img, 200, 180, 60), [255, 255, 255], 10));
+}

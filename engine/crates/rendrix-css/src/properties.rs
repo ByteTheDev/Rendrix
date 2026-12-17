@@ -476,6 +476,12 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "-webkit-mask-repeat" => cp!(mask_repeat),
+        "mask-repeat" => cp!(mask_repeat),
+        "-webkit-mask-position" => cp!(mask_position),
+        "mask-position" => cp!(mask_position),
+        "-webkit-mask-size" => cp!(mask_size),
+        "mask-size" => cp!(mask_size),
         "font-variation-settings" => cp!(font_variations),
         "view-transition-name" => cp!(view_transition_name),
         "scroll-padding" => cp!(scroll_padding),
@@ -562,7 +568,7 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "filter" => cp!(filter),
         "backdrop-filter" => cp!(backdrop_filter),
         "clip-path" => cp!(clip_path),
-        "mask-image" | "mask" => cp!(mask_image),
+        "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => cp!(mask_image, mask_gradient, mask_size, mask_position, mask_repeat),
         "caret-color" => cp!(caret_color),
         "list-style" => cp!(list_style_none, list_style_type, list_style_position),
         "list-style-type" => cp!(list_style_none, list_style_type),
@@ -1691,9 +1697,41 @@ fn apply_inner(
         "backdrop-filter" | "-webkit-backdrop-filter" => st.backdrop_filter = parse_filter_ops(v, st.color, cx)?,
         "clip-path" => st.clip_path = parse_clip_path(v, cx)?,
         "mask-image" | "-webkit-mask-image" => {
-            st.mask_image = if v.trim().eq_ignore_ascii_case("none") { None } else { Some(extract_mask_url(v)?) };
+            st.mask_image = None;
+            st.mask_gradient = None;
+            if !v.trim().eq_ignore_ascii_case("none") {
+                // The first layer: a gradient, or an image `url()`.
+                let layers = parse_background_images(v, st.color, cx)?;
+                match layers.into_iter().next()? {
+                    BackgroundImage::Url(u) => st.mask_image = Some(u),
+                    g => st.mask_gradient = Some(g),
+                }
+            }
         }
-        "mask" => st.mask_image = extract_mask_url(v),
+        "mask" | "-webkit-mask" => {
+            // Same grammar as a `background` layer (image, position / size, repeat).
+            if v.trim().eq_ignore_ascii_case("none") {
+                st.mask_image = None;
+                st.mask_gradient = None;
+            } else {
+                let mut bg = ComputedStyle::default();
+                apply_inner(&mut bg, &ComputedStyle::default(), "background", v, cx, cx)?;
+                st.mask_image = None;
+                st.mask_gradient = None;
+                match bg.background_images.first().cloned() {
+                    Some(BackgroundImage::Url(u)) => st.mask_image = Some(u),
+                    Some(g) => st.mask_gradient = Some(g),
+                    None => return None,
+                }
+                st.mask_size = bg.background_size.first().copied().unwrap_or(BackgroundSize::Auto);
+                st.mask_position = bg.background_position.first().copied().unwrap_or((Dim::Percent(0.0), Dim::Percent(0.0)));
+                st.mask_repeat = bg.background_repeat.first().copied().unwrap_or(BackgroundRepeat::Repeat);
+            }
+        }
+        "mask-size" | "-webkit-mask-size" => st.mask_size = parse_bg_size(split_commas(v).first()?, cx)?,
+        "mask-position" | "-webkit-mask-position" => st.mask_position = parse_bg_position(&split_ws(split_commas(v).first()?), cx)?,
+        "mask-repeat" | "-webkit-mask-repeat" => st.mask_repeat = parse_bg_repeat(split_commas(v).first()?)?,
+        "mask-mode" | "mask-composite" | "-webkit-mask-composite" | "mask-origin" | "mask-clip" | "-webkit-mask-clip" | "-webkit-mask-origin" | "mask-type" => {}
 
         // ----- motion -----
         "transition" => st.transitions = parse_transitions(v)?,
