@@ -1034,6 +1034,8 @@ pub struct ComputedStyle {
     pub border_collapse: BorderCollapse,
     /// `border-spacing` horizontal, vertical in px (separated tables). Inherited.
     pub border_spacing: [f32; 2],
+    /// `font-variation-settings`: variable-font axis values (tag, value). Inherited.
+    pub font_variations: Vec<([u8; 4], f32)>,
     /// `view-transition-name`: elements captured and morphed separately in a view transition (`auto` keys on the element).
     pub view_transition_name: Option<String>,
     /// `scroll-padding` (top, right, bottom, left); `auto` is 0.
@@ -1252,6 +1254,7 @@ impl Default for ComputedStyle {
             text_wrap_style: TextWrapStyle::Auto,
             border_collapse: BorderCollapse::Separate,
             border_spacing: [0.0, 0.0],
+            font_variations: Vec::new(),
             view_transition_name: None,
             scroll_padding: [Dim::Px(0.0); 4],
             scroll_margin: [0.0; 4],
@@ -1339,6 +1342,7 @@ impl ComputedStyle {
             text_wrap_style: parent.text_wrap_style,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
+            font_variations: parent.font_variations.clone(),
             text_indent: parent.text_indent.clone(),
             scrollbar_color: parent.scrollbar_color.clone(),
             list_style_position: parent.list_style_position.clone(),

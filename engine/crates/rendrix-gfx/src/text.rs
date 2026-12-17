@@ -607,6 +607,18 @@ fn content_wrap(content: &InlineContent) -> (bool, Wrap) {
     (nowrap, wrap)
 }
 
+/// Axis values for a run: `font-variation-settings`, plus `wght` from `font-weight` so a
+/// variable font draws at the weight asked for rather than at its default instance. Fonts
+/// without those axes ignore them.
+fn variation_flags_for(s: &rendrix_css::ComputedStyle) -> cosmic_text::CacheKeyFlags {
+    let mut v: Vec<([u8; 4], f32)> = s.font_variations.clone();
+    if s.font_weight != 400 && !v.iter().any(|(t, _)| t == b"wght") {
+        v.push((*b"wght", f32::from(s.font_weight)));
+    }
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    cosmic_text::variation_flags(&v)
+}
+
 /// Full rustybuzz shape of `content` at `width`. The expensive path, taken once per
 /// content; the result doubles as the rewrap template for every other width.
 fn shape_paragraph(fonts: &mut FontSystem, installed: &HashSet<String>, content: &InlineContent, width: Option<f32>) -> Paragraph {
@@ -650,6 +662,7 @@ fn shape_paragraph(fonts: &mut FontSystem, installed: &HashSet<String>, content:
                 }
                 a = a.font_features(f);
             }
+            a = a.cache_key_flags(variation_flags_for(s));
             (texts[i].as_str(), a)
         })
         .collect();
@@ -1909,6 +1922,38 @@ mod tests {
         let rects = t.selection_rects(&c, None, 1, 4);
         assert_eq!(rects.len(), 1);
         assert!(rects[0][0] > 0.0 && rects[0][2] > 0.0);
+    }
+
+    #[test]
+    fn variable_fonts_follow_weight_and_variation_settings() {
+        let mut t = TextSystem::new();
+        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/inter-variable-wght.woff2")).unwrap();
+        t.load_font_face(data, "VarInter", None, false);
+        let styled = |weight: u16, vars: &[([u8; 4], f32)]| {
+            let mut s = ComputedStyle::default();
+            s.font_size = 32.0;
+            s.font_family = vec!["VarInter".to_string()].into();
+            s.font_weight = weight;
+            s.font_variations = vars.to_vec();
+            let s = Arc::new(s);
+            InlineContent::new(vec![InlineRun { text: "Hamburgefonstiv".into(), style: s.clone(), node: 1, is_break: false }], s)
+        };
+        let w = |t: &mut TextSystem, c: &InlineContent| t.measure(c, None).0;
+        let (thin, regular, black) = (w(&mut t, &styled(100, &[])), w(&mut t, &styled(400, &[])), w(&mut t, &styled(900, &[])));
+        assert!(thin < regular && regular < black, "the wght axis follows font-weight: {thin} {regular} {black}");
+        // `font-variation-settings` wins over the weight.
+        let set = w(&mut t, &styled(400, &[(*b"wght", 900.0)]));
+        assert!((set - black).abs() < 0.5, "{set} vs {black}");
+        // And the glyphs are drawn at that weight: more ink.
+        let ink = |t: &mut TextSystem, c: &InlineContent| {
+            let p = t.paragraph(c, None);
+            let g = &p.glyphs[0];
+            let phys = g.glyph.physical((0.0, g.line_y), 1.0);
+            let r = t.raster(phys.cache_key).expect("glyph");
+            r.rgba.chunks(4).map(|px| px[3] as u32).sum::<u32>()
+        };
+        let (light_ink, heavy_ink) = (ink(&mut t, &styled(100, &[])), ink(&mut t, &styled(900, &[])));
+        assert!(heavy_ink > light_ink * 2, "{light_ink} {heavy_ink}");
     }
 
     #[test]

@@ -129,6 +129,10 @@ impl InlineContent {
             s.word_spacing.to_bits().hash(&mut h);
             (s.text_transform as u8).hash(&mut h);
             s.font_features.hash(&mut h);
+            for (tag, v) in &s.font_variations {
+                tag.hash(&mut h);
+                v.to_bits().hash(&mut h);
+            }
             (s.hyphens as u8).hash(&mut h);
             hash_line_height(&s.line_height, &mut h);
         }

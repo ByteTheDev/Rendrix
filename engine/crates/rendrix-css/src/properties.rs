@@ -98,6 +98,7 @@ pub fn is_inherited_property(name: &str) -> bool {
             | "text-wrap-mode"
             | "border-collapse"
             | "border-spacing"
+            | "font-variation-settings"
             | "text-indent"
             | "scrollbar-color"
             | "list-style-position"
@@ -475,6 +476,7 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "white-space" => cp!(white_space),
         "word-break" => cp!(word_break),
         "text-wrap-style" => cp!(text_wrap_style),
+        "font-variation-settings" => cp!(font_variations),
         "view-transition-name" => cp!(view_transition_name),
         "scroll-padding" => cp!(scroll_padding),
         "scroll-margin" => cp!(scroll_margin),
@@ -1867,6 +1869,29 @@ fn apply_inner(
             "normal" => false,
             _ => return None,
         },
+        "font-variation-settings" => {
+            let t = v.trim();
+            if t.eq_ignore_ascii_case("normal") {
+                st.font_variations.clear();
+            } else {
+                let mut out: Vec<([u8; 4], f32)> = Vec::new();
+                for item in split_commas(t) {
+                    let toks = split_ws(&item);
+                    let [tag, val] = toks.as_slice() else { return None };
+                    let tag = tag.trim_matches(|c| c == '"' || c == '\'');
+                    let b = tag.as_bytes();
+                    if b.len() != 4 || !b.iter().all(|c| (0x20..0x7f).contains(c)) {
+                        return None;
+                    }
+                    let value = parse_number(val)?;
+                    let tag = [b[0], b[1], b[2], b[3]];
+                    out.retain(|(t, _)| *t != tag);
+                    out.push((tag, value));
+                }
+                st.font_variations = out;
+            }
+        }
+        "font-optical-sizing" => {}
         "timeline-scope" | "view-timeline-inset" | "scroll-start" | "scroll-initial-target" | "view-transition-class" => {}
         "view-transition-name" => {
             let t = v.trim();
