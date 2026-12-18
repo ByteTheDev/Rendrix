@@ -203,7 +203,9 @@ Do not report a design as finished from the code alone.
   so `filter` and `backdrop-filter` interpolate smoothly.
 * **Editorial layouts.** Use `float: left; shape-outside: circle(50%)` on a square portrait
   to wrap text around its outline. Use `clip-path` to crop the image itself. Explicit-radius
-  ellipses, polygons and insets also work as float shapes.
+  ellipses, polygons and insets also work as float shapes. For a transparent cutout, use
+  `shape-outside: url("portrait.png"); shape-image-threshold: 0.5` to wrap around pixels
+  above 50% opacity. If the asset cannot load, the float keeps its rectangular outline.
 * **Scroll columns:** a flex column that scrolls needs `min-height: 0` on itself, and its direct children
   `flex-shrink: 0`. Otherwise children shrink to fit instead of overflowing.
 * **Negative margins with `flex-shrink: 0`** can mis-size the row (overlapping avatars): keep `flex-shrink: 1`

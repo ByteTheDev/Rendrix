@@ -922,3 +922,37 @@ fn ray_angle_keyframes_sweep_through_intermediate_positions() {
     e.update(0.5);
     assert_eq!(e.hit_test(180.0, 100.0), Some(by_id(&e, "hand")));
 }
+
+#[test]
+fn image_float_wrap_scales_alpha_rows_and_reacts_to_threshold_changes() {
+    let image = image::RgbaImage::from_fn(4, 3, |x, y| {
+        let alpha = match (x, y) {
+            (0, 0) | (3, 2) => 255,
+            (2, 0) => 100,
+            _ => 0,
+        };
+        image::Rgba([0, 0, 0, alpha])
+    });
+    let mut png = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut assets = MapAssets::default();
+    assets.0.insert("shape.png".into(), png);
+    let doc = Document::parse(r#"<html><style>body{margin:0;line-height:20px}
+        #f{float:left;width:100px;height:60px;shape-outside:url('shape.png')}</style>
+        <body><div id="f"></div><div>Text around a silhouette.</div></body></html>"#);
+    let mut e = Engine::with_document(doc, Box::new(assets));
+    e.set_viewport(320.0, 200.0, 1.0);
+    e.update(0.0);
+    let inset = |e: &Engine, y| e.display_list().items.iter().find_map(|i| match i {
+        rendrix_gfx::Item::Text(t) => t.content.float_wrap.as_ref().map(|w| w.insets_at(y).0),
+        _ => None,
+    }).unwrap();
+    assert_eq!((inset(&e, 0.0), inset(&e, 20.0), inset(&e, 40.0)), (75.0, 0.0, 100.0));
+    let f = by_id(&e, "f");
+    e.doc.set_attr(f, "style", "shape-image-threshold:50%");
+    e.update(1.0);
+    assert_eq!(inset(&e, 0.0), 25.0);
+    e.doc.set_attr(f, "style", "shape-outside:url(missing.png)");
+    e.update(2.0);
+    assert_eq!(inset(&e, 0.0), 100.0);
+}

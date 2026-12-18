@@ -1046,7 +1046,9 @@ impl Engine {
     /// wrap around a float.
     pub(crate) fn apply_float_clear(&mut self) -> bool {
         match self.layout_tree.as_mut() {
-            Some(tree) => apply_float_clear(tree, &mut self.layout_result),
+            Some(tree) => apply_float_clear(tree, &mut self.layout_result, &|url| {
+                self.images.borrow_mut().get(url, self.assets.as_ref())
+            }),
             None => false,
         }
     }
@@ -1864,10 +1866,10 @@ impl Engine {
 ///
 /// Returns whether a text block's float wrap changed, in which case the caller has to lay the
 /// tree out once more (the wrap changes line widths, so heights and positions depend on it).
-fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
+fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult, image: &dyn Fn(&str) -> Option<ImageEntry>) -> bool {
     use rendrix_css::{Clear, Float};
 
-    fn adjust(parent: &mut LayoutNode, out: &mut LayoutResult) -> bool {
+    fn adjust(parent: &mut LayoutNode, out: &mut LayoutResult, image: &dyn Fn(&str) -> Option<ImageEntry>) -> bool {
         // Floats and clears only re-arrange a container's own children. When none of this
         // parent's children float or clear, the pass is a no-op for it: skip the child
         // collect + sort entirely (the per-parent sort was a whole-tree cost on every
@@ -1876,7 +1878,7 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
             c.style.float != Float::None || c.style.clear != Clear::None
         });
         if !relevant {
-            return parent.children.iter_mut().fold(false, |changed, c| adjust(c, out) || changed);
+            return parent.children.iter_mut().fold(false, |changed, c| adjust(c, out, image) || changed);
         }
         if let Some(pbox) = out.boxes.get(&parent.id).copied() {
             let cx = pbox.border[3] + pbox.padding[3];
@@ -1932,7 +1934,7 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
                 }
             }
         }
-        let mut changed = wrap_text_around_floats(parent, out);
+        let mut changed = wrap_text_around_floats(parent, out, image);
         // A block that only wrapped floats keeps the content height its in-flow children need,
         // even though the floats now sit beside them (browsers exclude floats from auto height).
         {
@@ -1957,12 +1959,12 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
             }
         }
         for c in &mut parent.children {
-            changed |= adjust(c, out);
+            changed |= adjust(c, out, image);
         }
         changed
     }
 
-    adjust(tree, out)
+    adjust(tree, out, image)
 }
 
 /// A placed float, in containing-block coordinates.
@@ -2015,18 +2017,50 @@ fn place_float(w: f32, h: f32, top: f32, side: rendrix_css::Float, placed: &[Flo
     (x, bottom)
 }
 
+/// Scan each bitmap once per float pass, sharing the silhouette across paragraphs.
+/// Row edges are fractions of image width and scale with the float's used size.
+struct FloatShape {
+    basic: rendrix_css::ClipPath,
+    rows: Option<Vec<Option<(f32, f32)>>>,
+}
+
+impl FloatShape {
+    fn new(style: &rendrix_css::ComputedStyle, image: &dyn Fn(&str) -> Option<ImageEntry>) -> Self {
+        let rows = style.shape_image.as_deref().and_then(image).map(|bitmap| {
+            let width = bitmap.width as usize;
+            let visible = |pixel: &[u8]| pixel[3] as f32 / 255.0 > style.shape_image_threshold;
+            bitmap.rgba.chunks_exact(width * 4).map(|row| {
+                let left = row.chunks_exact(4).position(visible)?;
+                let right = row.chunks_exact(4).rposition(visible)? + 1;
+                Some((left as f32 / width as f32, right as f32 / width as f32))
+            }).collect()
+        });
+        Self { basic: style.shape_outside.clone(), rows }
+    }
+
+    fn span(&self, w: f32, h: f32, y0: f32, y1: f32) -> Option<(f32, f32)> {
+        let Some(rows) = &self.rows else { return shape_span(&self.basic, w, h, y0, y1) };
+        if h <= 0.0 || y1 <= 0.0 || y0 >= h { return None; }
+        let first = (y0.max(0.0) / h * rows.len() as f32).floor() as usize;
+        let end = (y1.min(h) / h * rows.len() as f32).ceil() as usize;
+        rows[first..end].iter().flatten().copied()
+            .reduce(|(l, r), (x, y)| (l.min(x), r.max(y)))
+            .map(|(l, r)| (l * w, r * w))
+    }
+}
+
 /// Give the text inside a block that sits next to floats the exclusion bands its lines flow
 /// around, in paragraph coordinates. Only the `float: left | right` boxes of this block are
 /// considered (floats never reach across containing blocks), which is the common case: text after
 /// a floated image or callout in the same block.
-fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult) -> bool {
+fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult, image: &dyn Fn(&str) -> Option<ImageEntry>) -> bool {
     use rendrix_css::Float;
 
-    let floats: Vec<([f32; 2], f32, f32, Float, rendrix_css::ClipPath)> = parent
+    let floats: Vec<([f32; 2], f32, f32, Float, FloatShape)> = parent
         .children
         .iter()
         .filter(|c| c.style.float != Float::None)
-        .filter_map(|c| out.boxes.get(&c.id).map(|b| ([b.x, b.y], b.width, b.height, c.style.float, c.style.shape_outside.clone())))
+        .filter_map(|c| out.boxes.get(&c.id).map(|b| ([b.x, b.y], b.width, b.height, c.style.float, FloatShape::new(&c.style, image))))
         .collect();
     if floats.is_empty() {
         return false;
@@ -2081,7 +2115,7 @@ fn shape_span(shape: &rendrix_css::ClipPath, w: f32, h: f32, y0: f32, y1: f32) -
 
 /// Apply the bands to every text node under `node`, accumulating offsets so the bands land in the
 /// text node's own paragraph coordinates.
-fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_css::Float, rendrix_css::ClipPath)], out: &LayoutResult) -> bool {
+fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_css::Float, FloatShape)], out: &LayoutResult) -> bool {
     use rendrix_css::Float;
     use rendrix_layout::{FloatBand, FloatWrap};
 
@@ -2092,7 +2126,7 @@ fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_cs
     match &mut node.kind {
         rendrix_layout::LayoutKind::Text(content) => {
             let mut bands: Vec<FloatBand> = Vec::new();
-            let shaped = floats.iter().any(|f| f.4 != rendrix_css::ClipPath::None);
+            let shaped = floats.iter().any(|f| f.4.rows.is_some() || f.4.basic != rendrix_css::ClipPath::None);
             if shaped {
                 let line = content.container.line_height.resolve(content.container.font_size).max(1.0);
                 let end = floats.iter().map(|f| f.0[1] + f.2 - content_y).fold(0.0, f32::max);
@@ -2104,7 +2138,7 @@ fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_cs
                     let mut band = FloatBand { top, bottom, left: 0.0, right: 0.0 };
                     for &([fx, fy], fw, fh, side, ref shape) in floats {
                         let y = content_y + top - fy;
-                        if let Some((l, r)) = shape_span(shape, fw, fh, y, y + line) {
+                        if let Some((l, r)) = shape.span(fw, fh, y, y + line) {
                             if side == Float::Left {
                                 band.left = band.left.max(fx + r - content_x);
                             } else {

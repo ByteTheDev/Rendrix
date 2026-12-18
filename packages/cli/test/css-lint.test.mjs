@@ -48,6 +48,7 @@ test('modern CSS the engine now handles lints clean', () => {
 
 test('engine positioning, motion, masks and variable fonts lint clean', () => {
   assert.deepEqual(messages(`
+    .portrait { shape-outside: url("portrait.png"); shape-image-threshold: 0.5 }
     .a { shape-outside: circle(50%); anchor-name: --x; perspective: 400px; transform-style: preserve-3d; backface-visibility: hidden }
     .path { offset-path: path("M0 0 L20 20"); offset-distance: 50%; offset-rotate: auto }
     .b { position-anchor: --x; top: anchor(--x bottom); width: anchor-size(width); view-transition-name: hero }

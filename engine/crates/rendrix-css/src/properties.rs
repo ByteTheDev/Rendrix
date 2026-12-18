@@ -570,7 +570,8 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "text-shadow" => cp!(text_shadow),
         "filter" => cp!(filter),
         "backdrop-filter" => cp!(backdrop_filter),
-        "shape-outside" => cp!(shape_outside),
+        "shape-outside" => cp!(shape_outside, shape_image),
+        "shape-image-threshold" => cp!(shape_image_threshold),
         "clip-path" => cp!(clip_path),
         "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => cp!(mask_image, mask_gradient, mask_size, mask_position, mask_repeat),
         "caret-color" => cp!(caret_color),
@@ -1757,7 +1758,25 @@ fn apply_inner(
         "text-shadow" => st.text_shadow = parse_text_shadows(v, st.color, cx)?,
         "filter" => st.filter = parse_filter_ops(v, st.color, cx)?,
         "backdrop-filter" | "-webkit-backdrop-filter" => st.backdrop_filter = parse_filter_ops(v, st.color, cx)?,
-        "shape-outside" => st.shape_outside = parse_clip_path(v, cx)?,
+        "shape-outside" => {
+            if v.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("url(")) {
+                let url = v[4..].strip_suffix(')')?.trim();
+                let url = if url.starts_with(['\'', '"']) {
+                    let quote = url.chars().next()?;
+                    url.strip_prefix(quote)?.strip_suffix(quote)?
+                } else {
+                    if url.contains(['(', ')']) || url.contains(char::is_whitespace) { return None; }
+                    url
+                };
+                if url.is_empty() { return None; }
+                st.shape_image = Some(url.to_owned());
+                st.shape_outside = ClipPath::None;
+            } else {
+                st.shape_outside = parse_clip_path(v, cx)?;
+                st.shape_image = None;
+            }
+        }
+        "shape-image-threshold" => st.shape_image_threshold = parse_factor(v)?.clamp(0.0, 1.0),
         "clip-path" => st.clip_path = parse_clip_path(v, cx)?,
         "mask-image" | "-webkit-mask-image" => {
             st.mask_image = None;
