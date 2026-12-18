@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.6.5
+
+- Added seven app templates, a bundled UI kit with seven themes and fonts, and CSS diagnostics in `rendrix check`.
+- Expanded CSS rendering with layered backgrounds, modern colors and gradients, gradient masks, variable fonts, and blurred text shadows.
+- Added anchor positioning, 3D transforms, view transitions, scroll snapping, scroll-driven animations, SVG and ray motion paths, and wrapping around float shapes and image silhouettes.
+- Improved animation of automatic heights, mixed CSS lengths, math functions, shadows, and filters.
+- Serialized SQLite quota checks across writers, made failed legacy storage reads retryable, and tightened app version and bundled runtime validation.
+
+## 0.6.0
+
 ### Fixed
 - **`<video>` plays real-world files.** Three things a synthetic clip never exercises now work, each
   proven against a real ffmpeg-encoded file and covered by a committed regression fixture

@@ -3349,7 +3349,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rendrix-core"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "criterion",
  "image",
@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "rendrix-css"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "criterion",
  "kurbo",
@@ -3371,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "rendrix-dom"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "criterion",
  "rendrix-css",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "rendrix-gfx"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "brotli-decompressor",
  "bytemuck",
@@ -3400,7 +3400,7 @@ dependencies = [
 
 [[package]]
 name = "rendrix-js"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "accesskit",
  "criterion",
@@ -3426,7 +3426,7 @@ dependencies = [
 
 [[package]]
 name = "rendrix-layout"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "criterion",
  "rendrix-css",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "rendrix-media"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "cpal",
  "mp4parse",
@@ -3445,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "rendrix-runtime"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -3478,7 +3478,7 @@ dependencies = [
 
 [[package]]
 name = "rendrix-web"
-version = "0.6.0"
+version = "0.6.5"
 dependencies = [
  "js-sys",
  "rendrix-core",

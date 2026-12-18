@@ -431,8 +431,44 @@ Do not report a design as finished from the code alone.
   `scroll-behavior: smooth`, `scrollbar-color`, `appearance: none`, `resize`, `object-position` and
   `text-indent`. Use them with intent: gradient text and blend modes read as decoration, so keep them for
   one hero moment, not every heading.
-* **Not available:** 3D transforms and `perspective` (use `<rendrix-scene>`), anchor positioning, view
-  transitions, scroll-driven animations, scroll snapping, `shape-outside` and `font-variation-settings`.
+* **Depth and placement.** Use `perspective`, `transform-style: preserve-3d` and
+  `backface-visibility: hidden` for a flipping card. For popovers, give the trigger an
+  `anchor-name` and use `position-anchor` with `anchor()` on the positioned panel.
+* **Motion.** Use scroll snapping for galleries, scroll-driven animations for reading progress,
+  and view transitions for a shared element moving between screens. For an accordion, keep
+  the content mounted and put padding on the inner child so the outer panel closes fully.
+
+  ```css
+  .details { overflow: hidden; height: 0; transition: height 220ms ease-out; }
+  .details.open { height: auto; }
+  @media (prefers-reduced-motion: reduce) { .details { transition: none; } }
+  ```
+
+* **Motion paths.** For a marker following a route, use SVG path data in CSS. Animate
+  `offset-distance` from `0%` to `100%` to travel the path. Use `offset-rotate: 0deg` to
+  keep a label upright or `auto` to point an arrow along the path.
+  For radial menus, `offset-path: ray(90deg sides contain at 50% 50%)` moves a button
+  from the center toward the right edge as `offset-distance` goes from 0% to 100%.
+
+  ```css
+  .marker {
+    position: absolute;
+    offset-path: path("M20 80 Q120 0 220 80");
+    animation: travel 2s ease-in-out both;
+  }
+  @keyframes travel { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+  @media (prefers-reduced-motion: reduce) { .marker { animation: none; offset-distance: 100%; } }
+  ```
+
+* **Surface details.** Variable fonts accept `font-variation-settings`. Gradient masks accept
+  `mask-size`, `mask-position` and `mask-repeat`. For a hover effect, transition `box-shadow`
+  from `none` to a layered shadow. Keep filter functions in the same order across states
+  so `filter` and `backdrop-filter` interpolate smoothly.
+* **Editorial layouts.** Use `float: left; shape-outside: circle(50%)` on a square portrait
+  to wrap text around its outline. Use `clip-path` to crop the image itself. Explicit-radius
+  ellipses, polygons and insets also work as float shapes. For a transparent cutout, use
+  `shape-outside: url("portrait.png"); shape-image-threshold: 0.5` to wrap around pixels
+  above 50% opacity. If the asset cannot load, the float keeps its rectangular outline.
 * **Scroll columns:** a flex column that scrolls needs `min-height: 0` on itself, and its direct children
   `flex-shrink: 0`. Otherwise children shrink to fit instead of overflowing.
 * **Negative margins with `flex-shrink: 0`** can mis-size the row (overlapping avatars): keep `flex-shrink: 1`
