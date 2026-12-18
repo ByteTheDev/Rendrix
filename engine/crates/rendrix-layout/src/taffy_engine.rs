@@ -175,6 +175,7 @@ impl TaffyEngine {
         n: &LayoutNode,
         parent_id: u64,
         parent_areas: Option<&Vec<Vec<String>>>,
+        parent_col_stretch: bool,
         stats: &mut (usize, usize),
         tmp: &mut Vec<NodeId>,
         dirtied: &mut Vec<(u64, bool)>,
@@ -208,7 +209,7 @@ impl TaffyEngine {
         }
 
         self.last_synced_nodes += 1;
-        let style = to_taffy(&n.style, &n.kind, parent_areas);
+        let style = to_taffy_in(&n.style, &n.kind, parent_areas, parent_col_stretch);
         let kind_sig = Self::kind_signature(&n.kind);
         let ctx = match &n.kind {
             LayoutKind::Box => None,
@@ -223,7 +224,7 @@ impl TaffyEngine {
         // identities, new nodes have no cache entry and always take the full path, and the
         // parent's re-solve reassigns positions without touching the children's styles.
         let areas_changed = match self.nodes.get(&n.id) {
-            Some(c) => c.source_style.grid_template_areas != n.style.grid_template_areas,
+            Some(c) => c.source_style.grid_template_areas != n.style.grid_template_areas || col_stretch(&c.source_style) != col_stretch(&n.style),
             None => true,
         };
         let force_children = force || areas_changed;
@@ -235,7 +236,7 @@ impl TaffyEngine {
         // This node's areas are the containing-block areas for its children.
         let my_areas = if n.style.grid_template_areas.is_empty() { None } else { Some(&n.style.grid_template_areas) };
         for c in &n.children {
-            let id = self.sync(c, n.id, my_areas, stats, tmp, dirtied, dropped, dirty, affected, force_children);
+            let id = self.sync(c, n.id, my_areas, col_stretch(&n.style), stats, tmp, dirtied, dropped, dirty, affected, force_children);
             tmp.push(id);
         }
 
@@ -357,7 +358,7 @@ impl TaffyEngine {
         let mut dirtied: Vec<(u64, bool)> = Vec::new();
         let mut dropped = Vec::new();
         let mut timer = std::time::Instant::now();
-        let root_node = self.sync(root, NO_PARENT, None, &mut stats, &mut tmp, &mut dirtied, &mut dropped, dirty, &affected, false);
+        let root_node = self.sync(root, NO_PARENT, None, false, &mut stats, &mut tmp, &mut dirtied, &mut dropped, dirty, &affected, false);
         self.last_sync_micros = timer.elapsed().as_micros() as u64;
         // Resolve dropped children against this frame's visits, then their subtrees vanish
         // from the Taffy tree, the cache and the collected geometry together.
@@ -385,7 +386,7 @@ impl TaffyEngine {
             // The resolved tree has fresh style Arcs and grid contexts on every node, so the
             // dirty hint is meaningless for it: fall back to a forced, full second sync pass.
             let empty = HashSet::new();
-            let root_node2 = self.sync(&resolved, NO_PARENT, None, &mut stats, &mut tmp, &mut dirtied2, &mut dropped2, None, &empty, true);
+            let root_node2 = self.sync(&resolved, NO_PARENT, None, false, &mut stats, &mut tmp, &mut dirtied2, &mut dropped2, None, &empty, true);
             self.resolve_drops(&dropped2, out);
             compute_with_measure(&mut self.tree, root_node2, avail, measurer);
             // Geometry changed tree-wide: always do a full collect for the second pass.
@@ -681,13 +682,13 @@ fn compute_with_measure(tree: &mut TaffyTree<Ctx>, root_node: NodeId, avail: Siz
 
 /// The ids of every box whose `width` is `fit-content`, children before parents so an inner
 /// box is already pinned when an enclosing one measures it.
-fn fit_content_boxes(n: &LayoutNode, nodes: &HashMap<u64, Cached>) -> Vec<u64> {
-    fn walk(n: &LayoutNode, nodes: &HashMap<u64, Cached>, out: &mut Vec<u64>) {
+fn fit_content_boxes(n: &LayoutNode, nodes: &HashMap<u64, Cached>) -> Vec<(u64, Option<Dim>)> {
+    fn walk(n: &LayoutNode, nodes: &HashMap<u64, Cached>, out: &mut Vec<(u64, Option<Dim>)>) {
         for c in &n.children {
             walk(c, nodes, out);
         }
         if n.style.width == Dim::FitContent && nodes.contains_key(&n.id) {
-            out.push(n.id);
+            out.push((n.id, n.style.fit_content_limit));
         }
     }
     let mut out = Vec::new();
@@ -702,9 +703,9 @@ impl TaffyEngine {
     /// Shrink-to-fit is `max(min-content, min(available, max-content))`; `available` is the
     /// width the box filled in the pass that just ran. A box that resolves the same width as
     /// the previous layout keeps the geometry it already has.
-    fn resolve_fit_content(&mut self, ids: &[u64], measurer: &mut dyn TextMeasurer) -> bool {
+    fn resolve_fit_content(&mut self, ids: &[(u64, Option<Dim>)], measurer: &mut dyn TextMeasurer) -> bool {
         let mut changed = false;
-        for &id in ids {
+        for &(id, limit) in ids {
             let Some(c) = self.nodes.get(&id) else { continue };
             let node = c.node;
             let Ok(laid) = self.tree.layout(node).map(|l| (l.size.width, l.padding, l.border)) else { continue };
@@ -715,13 +716,22 @@ impl TaffyEngine {
             let _ = self.tree.set_style(node, style.clone());
             let max_content = self.measure_extent(node, AvailableSpace::MaxContent, measurer);
             let min_content = self.measure_extent(node, AvailableSpace::MinContent, measurer);
-            let target = min_content.max(available.min(max_content));
+            // `fit-content(L)` swaps the available width for `L` (percentages of the space the box filled).
+            let cap = match limit {
+                Some(Dim::Px(p)) => p,
+                Some(Dim::Percent(q)) => available * q / 100.0,
+                Some(Dim::Calc(q, p)) => available * q / 100.0 + p,
+                _ => available,
+            };
             // `size.width` is the content box under `content-box` sizing.
             let extra = if style.box_sizing == BoxSizing::ContentBox {
                 padding.left + padding.right + border.left + border.right
             } else {
                 0.0
             };
+            // `L` sizes the same box `width` does.
+            let cap = if limit.is_some() { cap + extra } else { cap };
+            let target = min_content.max(cap.min(max_content));
             style.size.width = Dimension::length((target - extra).max(0.0));
             let _ = self.tree.set_style(node, style);
             if self.fit_widths.insert(id, target) != Some(target) {
@@ -745,7 +755,7 @@ impl TaffyEngine {
 // ---------------------------------------------------------------------------------------------
 
 fn is_layout_calc(d: Dim) -> bool {
-    matches!(d, Dim::Calc(..))
+    d.is_calc()
 }
 
 pub fn has_calc_in_style(s: &css::ComputedStyle) -> bool {
@@ -754,6 +764,33 @@ pub fn has_calc_in_style(s: &css::ComputedStyle) -> bool {
         || any(&s.margin)
         || any(&s.padding)
         || any(&s.inset)
+        || tracks_have_calc(&s.grid_template_columns)
+        || tracks_have_calc(&s.grid_template_rows)
+}
+
+fn tracks_have_calc(items: &[TrackItem]) -> bool {
+    items.iter().any(|i| match i {
+        TrackItem::Single(t) => t.has_calc(),
+        TrackItem::Repeat(_, ts) => ts.iter().any(|t| t.has_calc()),
+    })
+}
+
+fn resolve_track(t: &TrackSize, basis: f32) -> TrackSize {
+    match t {
+        TrackSize::Calc(d) => TrackSize::Px(d.resolve(basis).unwrap_or(0.0).max(0.0)),
+        TrackSize::MinMax(a, b) => TrackSize::MinMax(Box::new(resolve_track(a, basis)), Box::new(resolve_track(b, basis))),
+        t => t.clone(),
+    }
+}
+
+fn resolve_tracks(items: &[TrackItem], basis: f32) -> Vec<TrackItem> {
+    items
+        .iter()
+        .map(|i| match i {
+            TrackItem::Single(t) => TrackItem::Single(resolve_track(t, basis)),
+            TrackItem::Repeat(c, ts) => TrackItem::Repeat(*c, ts.iter().map(|t| resolve_track(t, basis)).collect()),
+        })
+        .collect()
 }
 
 fn has_calc_in_tree(n: &LayoutNode) -> bool {
@@ -766,6 +803,7 @@ fn has_calc_in_tree(n: &LayoutNode) -> bool {
 fn resolve_calc_dim(d: Dim, basis: f32) -> Dim {
     match d {
         Dim::Calc(p, px) => Dim::Px(basis * p / 100.0 + px),
+        Dim::Clamp(..) | Dim::Blend(..) => Dim::Px(d.resolve(basis).unwrap_or(0.0)),
         d => d,
     }
 }
@@ -802,8 +840,16 @@ fn content_box_size(b: &BoxLayout) -> (f32, f32) {
 }
 
 fn resolve_tree_calcs(n: &LayoutNode, parent_w: f32, parent_h: f32, boxes: &HashMap<u64, BoxLayout>) -> LayoutNode {
-    let style = std::sync::Arc::new(resolve_style_calcs(&n.style, parent_w, parent_h));
     let (my_w, my_h) = boxes.get(&n.id).map(content_box_size).unwrap_or((parent_w, parent_h));
+    let mut resolved = resolve_style_calcs(&n.style, parent_w, parent_h);
+    // A grid's own tracks resolve against its content box, not its containing block.
+    if tracks_have_calc(&n.style.grid_template_columns) {
+        resolved.grid_template_columns = resolve_tracks(&n.style.grid_template_columns, my_w);
+    }
+    if tracks_have_calc(&n.style.grid_template_rows) {
+        resolved.grid_template_rows = resolve_tracks(&n.style.grid_template_rows, my_h);
+    }
+    let style = std::sync::Arc::new(resolved);
     let children = n.children.iter().map(|c| resolve_tree_calcs(c, my_w, my_h, boxes)).collect();
     LayoutNode { id: n.id, style, kind: n.kind.clone(), children }
 }
@@ -868,6 +914,8 @@ fn dim(d: Dim) -> Dimension {
         // Mixed calc(): first-pass approximation uses the percent part; a second layout
         // pass resolves it to px against the containing-block size (see `layout`).
         Dim::Calc(p, _) => Dimension::percent(p / 100.0),
+        // Mixed min()/max()/clamp(): the middle term for the first pass, exact in the second.
+        Dim::Clamp(_, v, _) | Dim::Blend([_, v, _], _, _) => if v.pct != 0.0 { Dimension::percent(v.pct / 100.0) } else { Dimension::length(v.px) },
         // Shrink-to-fit: the width is measured after the first pass and pinned as px (see
         // `TaffyEngine::resolve_fit_content`); the initial pass lays it out as `auto`.
         Dim::FitContent => Dimension::auto(),
@@ -880,6 +928,7 @@ fn lpa(d: Dim) -> LengthPercentageAuto {
         Dim::Px(v) => LengthPercentageAuto::length(v),
         Dim::Percent(p) => LengthPercentageAuto::percent(p / 100.0),
         Dim::Calc(p, _) => LengthPercentageAuto::percent(p / 100.0),
+        Dim::Clamp(_, v, _) | Dim::Blend([_, v, _], _, _) => if v.pct != 0.0 { LengthPercentageAuto::percent(v.pct / 100.0) } else { LengthPercentageAuto::length(v.px) },
         // A fit-content size resolves to px before the box is asked for an inset value.
         Dim::FitContent => LengthPercentageAuto::auto(),
     }
@@ -891,6 +940,7 @@ fn lp(d: Dim) -> LengthPercentage {
         Dim::Px(v) => LengthPercentage::length(v),
         Dim::Percent(p) => LengthPercentage::percent(p / 100.0),
         Dim::Calc(p, _) => LengthPercentage::percent(p / 100.0),
+        Dim::Clamp(_, v, _) | Dim::Blend([_, v, _], _, _) => if v.pct != 0.0 { LengthPercentage::percent(v.pct / 100.0) } else { LengthPercentage::length(v.px) },
         Dim::FitContent => LengthPercentage::length(0.0),
     }
 }
@@ -942,6 +992,8 @@ fn track_min(t: &TrackSize) -> MinTrackSizingFunction {
         TrackSize::MaxContent => MinTrackSizingFunction::max_content(),
         TrackSize::MinMax(a, _) => track_min(a),
         TrackSize::Auto | TrackSize::Fr(_) | TrackSize::FitContent(_) => MinTrackSizingFunction::auto(),
+        // First pass only; the second pass replaces it with px.
+        TrackSize::Calc(_) => MinTrackSizingFunction::auto(),
     }
 }
 
@@ -954,7 +1006,7 @@ fn track_max(t: &TrackSize) -> MaxTrackSizingFunction {
         TrackSize::Fr(f) => MaxTrackSizingFunction::fr(*f),
         TrackSize::FitContent(px) => MaxTrackSizingFunction::fit_content_px(*px),
         TrackSize::MinMax(_, b) => track_max(b),
-        TrackSize::Auto => MaxTrackSizingFunction::auto(),
+        TrackSize::Auto | TrackSize::Calc(_) => MaxTrackSizingFunction::auto(),
     }
 }
 
@@ -988,7 +1040,20 @@ fn placement(l: css::GridLine) -> GridPlacement<String> {
     }
 }
 
+/// Whether a container stretches its children across a column flex line: the one case where a
+/// child's `aspect-ratio` needs the stretched width made explicit (see `to_taffy_in`).
+fn col_stretch(s: &css::ComputedStyle) -> bool {
+    matches!(s.display, css::Display::Flex | css::Display::InlineFlex)
+        && matches!(s.flex_direction, css::FlexDirection::Column | css::FlexDirection::ColumnReverse)
+        && matches!(s.align_items, css::Align::Stretch | css::Align::Normal | css::Align::Auto)
+}
+
+#[cfg(test)]
 pub(crate) fn to_taffy(s: &css::ComputedStyle, kind: &LayoutKind, parent_areas: Option<&Vec<Vec<String>>>) -> Style {
+    to_taffy_in(s, kind, parent_areas, false)
+}
+
+pub(crate) fn to_taffy_in(s: &css::ComputedStyle, kind: &LayoutKind, parent_areas: Option<&Vec<Vec<String>>>, parent_col_stretch: bool) -> Style {
     use css::Display as D;
     let display = match s.display {
         D::None => Display::None,
@@ -1021,7 +1086,24 @@ pub(crate) fn to_taffy(s: &css::ComputedStyle, kind: &LayoutKind, parent_areas: 
         } else {
             Rect { top: lpa(s.inset[0]), right: lpa(s.inset[1]), bottom: lpa(s.inset[2]), left: lpa(s.inset[3]) }
         },
-        size: Size { width: dim(s.width), height: dim(s.height) },
+        size: Size {
+            // Taffy 0.9 does not derive the main size of a stretched item from its aspect ratio
+            // in a column flexbox, so it collapses to its content. A stretched item is exactly as
+            // wide as the line, so say so and let the ratio give the height.
+            width: if parent_col_stretch
+                && s.aspect_ratio.is_some()
+                && matches!(s.width, Dim::Auto)
+                && matches!(s.height, Dim::Auto)
+                && matches!(s.align_self, css::Align::Auto | css::Align::Stretch | css::Align::Normal)
+                && s.margin[1] == Dim::Px(0.0)
+                && s.margin[3] == Dim::Px(0.0)
+            {
+                Dimension::percent(1.0)
+            } else {
+                dim(s.width)
+            },
+            height: dim(s.height),
+        },
         min_size: Size { width: dim(s.min_width), height: dim(s.min_height) },
         max_size: Size { width: dim(s.max_width), height: dim(s.max_height) },
         aspect_ratio: s.aspect_ratio,
@@ -1033,7 +1115,9 @@ pub(crate) fn to_taffy(s: &css::ComputedStyle, kind: &LayoutKind, parent_areas: 
             bottom: LengthPercentage::length(s.border_width[2]),
             left: LengthPercentage::length(s.border_width[3]),
         },
-        align_items: align_items(s.align_items),
+        // Taffy 0.9 positions grid baseline items at `start` but still runs its unfinished
+        // baseline shim, which can blow a row up to an enormous height. Ask for `start` directly.
+        align_items: if display == Display::Grid && s.align_items == css::Align::Baseline { Some(AlignItems::Start) } else { align_items(s.align_items) },
         align_self: align_items(s.align_self),
         justify_items: align_items(s.justify_items),
         justify_self: align_items(s.justify_self),

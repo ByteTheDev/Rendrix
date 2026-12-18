@@ -512,15 +512,30 @@ class Element extends Node {
   set scrollTop(v) { N('set_scroll', this[ID], undefined, +v || 0); }
   get scrollLeft() { return N('get_scroll', this[ID])[0]; }
   set scrollLeft(v) { N('set_scroll', this[ID], +v || 0, undefined); }
-  scrollTo(x, y) { if (typeof x === 'object') { y = x.top; x = x.left; } N('set_scroll', this[ID], x, y); }
-  scrollBy(x, y) { if (typeof x === 'object') { y = x.top; x = x.left; } const [cx, cy] = N('get_scroll', this[ID]); N('set_scroll', this[ID], cx + (x || 0), cy + (y || 0)); }
-  scrollIntoView() {
+  scrollTo(x, y) { let b = 'auto'; if (x && typeof x === 'object') { b = x.behavior || 'auto'; y = x.top; x = x.left; } N('set_scroll', this[ID], x, y, b); }
+  scroll(x, y) { this.scrollTo(x, y); }
+  scrollBy(x, y) { let b = 'auto'; if (x && typeof x === 'object') { b = x.behavior || 'auto'; y = x.top; x = x.left; } const [cx, cy] = N('get_scroll', this[ID], true); N('set_scroll', this[ID], cx + (x || 0), cy + (y || 0), b); }
+  scrollIntoView(opts) {
+    const b = opts && typeof opts === 'object' ? (opts.behavior || 'auto') : 'auto';
+    const blockMode = opts && typeof opts === 'object' ? (opts.block || 'start') : (opts === false ? 'end' : 'start');
     let p = this.parentElement; const r = this.getBoundingClientRect();
     while (p) {
       const m = N('scroll_metrics', p[ID]);
-      if (m && m[1] > m[3] + 0.5 && /auto|scroll/.test(N('computed', p[ID], 'overflow-y'))) {
-        const pr = p.getBoundingClientRect(); const cur = p.scrollTop;
-        if (r.top < pr.top) p.scrollTop = cur - (pr.top - r.top); else if (r.bottom > pr.bottom) p.scrollTop = cur + (r.bottom - pr.bottom);
+      const isRoot = p === document.documentElement;
+      if (m && (isRoot || (m[1] > m[3] + 0.5 && /auto|scroll/.test(N('computed', p[ID], 'overflow-y'))))) {
+        const pr = isRoot ? { top: 0, bottom: window.innerHeight, height: window.innerHeight } : p.getBoundingClientRect();
+        const cur = N('get_scroll', p[ID], true)[1];
+        // `scroll-margin` on the target and `scroll-padding` on the scroller (e.g. under a sticky header).
+        const len = (v, basis) => { v = String(v || ''); return v.endsWith('%') ? parseFloat(v) / 100 * basis : (parseFloat(v) || 0); };
+        const mt = len(N('computed', this[ID], 'scroll-margin-top')), mb = len(N('computed', this[ID], 'scroll-margin-bottom'));
+        const pt = len(N('computed', p[ID], 'scroll-padding-top'), pr.height), pb = len(N('computed', p[ID], 'scroll-padding-bottom'), pr.height);
+        const top = r.top - mt, bottom = r.bottom + mb, vtop = pr.top + pt, vbottom = pr.bottom - pb;
+        let y = cur;
+        if (blockMode === 'center') y = cur + (top + bottom) / 2 - (vtop + vbottom) / 2;
+        else if (blockMode === 'end') y = cur + (bottom - vbottom);
+        else if (blockMode === 'nearest') { if (top < vtop) y = cur - (vtop - top); else if (bottom > vbottom) y = cur + (bottom - vbottom); }
+        else y = cur + (top - vtop);
+        N('set_scroll', p[ID], undefined, y, b);
         break;
       }
       p = p.parentElement;
@@ -1846,6 +1861,36 @@ class Document extends Node {
     return false;
   }
   _eventParent() { return windowTarget; }
+  // View transitions: the engine holds the old frame while `update` runs, then crossfades it
+  // out and moves elements with a `view-transition-name` from their old boxes to their new ones.
+  startViewTransition(arg) {
+    const update = typeof arg === 'function' ? arg : (arg && typeof arg.update === 'function' ? arg.update : null);
+    const types = new Set((arg && typeof arg === 'object' && arg.types) || []);
+    if (this._vt) this._vt.skipTransition();
+    const id = N('vt_capture');
+    let skipped = false, done = false;
+    let resolveDone, rejectDone, resolveReady, rejectReady, resolveFinished;
+    const updateCallbackDone = new Promise((r, j) => { resolveDone = r; rejectDone = j; });
+    const ready = new Promise((r, j) => { resolveReady = r; rejectReady = j; });
+    const finished = new Promise(r => { resolveFinished = r; });
+    ready.catch(() => {});
+    updateCallbackDone.catch(() => {});
+    const finish = () => { if (done) return; done = true; N('vt_end', id); if (this._vt === vt) this._vt = null; resolveFinished(); };
+    const vt = {
+      updateCallbackDone, ready, finished, types,
+      skipTransition() { if (skipped) return; skipped = true; rejectReady(new DOMException('Transition was skipped', 'AbortError')); finish(); },
+    };
+    this._vt = vt;
+    Promise.resolve().then(() => update && update()).then(() => {
+      resolveDone();
+      if (skipped) return;
+      const dur = N('vt_start', id);
+      resolveReady();
+      setTimeout(finish, dur * 1000 + 16);
+    }, e => { rejectDone(e); rejectReady(e); finish(); });
+    return vt;
+  }
+  get activeViewTransition() { return this._vt || null; }
 }
 parentNodeMixin(Document.prototype);
 

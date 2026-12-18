@@ -1,0 +1,66 @@
+/* Theme: paper — editorial and literary. Warm paper, ink-black type, a vermilion accent,
+ * Instrument Serif for display (big, light, sometimes italic) and Instrument Sans for text.
+ * Crisp 2px corners, rules instead of shadows. For writing, reading, journals, portfolios. */
+@font-face { font-family: "Instrument Serif"; src: url("../fonts/InstrumentSerif-400.woff"); font-weight: 400; }
+@font-face { font-family: "Instrument Serif"; src: url("../fonts/InstrumentSerif-400i.woff"); font-weight: 400; font-style: italic; }
+@font-face { font-family: "Instrument Sans"; src: url("../fonts/InstrumentSans-400.woff"); font-weight: 400; }
+@font-face { font-family: "Instrument Sans"; src: url("../fonts/InstrumentSans-500.woff"); font-weight: 500; }
+@font-face { font-family: "Instrument Sans"; src: url("../fonts/InstrumentSans-600.woff"); font-weight: 600; }
+@font-face { font-family: "JetBrains Mono"; src: url("../fonts/JetBrainsMono-400.woff"); font-weight: 400; }
+@font-face { font-family: "JetBrains Mono"; src: url("../fonts/JetBrainsMono-700.woff"); font-weight: 700; }
+
+:root, [data-theme="paper"] {
+  --font-sans: "Instrument Sans", sans-serif;
+  --font-display: "Instrument Serif", serif;
+  --font-mono: "JetBrains Mono", monospace;
+  --label-font: "Instrument Sans", sans-serif;
+  --weight-display: 400;
+  --tracking-display: -0.01em;
+  --tracking-label: 0.12em;
+  --text-2xl: 28px;
+  --text-3xl: 38px;
+  --text-4xl: 52px;
+  --text-5xl: 76px;
+
+  --bg: #f3eee4;
+  --bg-texture: repeating-linear-gradient(0deg, rgb(60 40 10 / 0.025) 0 1px, transparent 1px 4px);
+  --bg-texture-size: auto;
+  --surface: #faf7f0;
+  --surface-2: #ece5d8;
+  --surface-3: #e0d7c6;
+  --border: #d8cdb9;
+  --border-strong: #1d1a16;
+  --text: #1d1a16;
+  --text-2: #5e564b;
+  --text-3: #8f8574;
+  --accent: oklch(0.58 0.19 34);
+  --accent-2: oklch(0.42 0.06 250);
+  --accent-text: #faf7f0;
+  --success: oklch(0.5 0.11 150);
+  --warning: oklch(0.62 0.13 75);
+  --danger: oklch(0.52 0.19 28);
+  --overlay: rgb(29 26 22 / 0.35);
+  --chart-3: #6f8a6b;
+  --chart-4: #c9a24a;
+  --chart-5: #7d5a83;
+
+  --radius-xs: 1px;
+  --radius-sm: 2px;
+  --radius: 2px;
+  --radius-lg: 3px;
+  --radius-xl: 4px;
+  --shadow-sm: none;
+  --shadow: 0 1px 0 #1d1a16;
+  --shadow-lg: 0 2px 0 #1d1a16, 0 18px 40px rgb(60 40 10 / 0.15);
+  --btn-border: #1d1a16;
+  --btn-bg: transparent;
+  --btn-shadow: none;
+  --card-shadow: none;
+  --input-bg: #fffdf8;
+  --sidebar-bg: transparent;
+  --nav-active-bg: transparent;
+  --nav-active-text: var(--accent);
+  --stat-font: "Instrument Serif", serif;
+  --card-title-size: var(--text-2xl);
+  --badge-radius: 2px;
+}

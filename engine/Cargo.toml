@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor"]
 members = [
     "crates/rendrix-css",
     "crates/rendrix-dom",
@@ -75,3 +76,9 @@ strip = "symbols"
 
 [profile.dev]
 opt-level = 1
+
+# Taffy 0.9.2 with a final-layout cache fix; see vendor/taffy/RENDRIX-PATCHES.md.
+[patch.crates-io]
+taffy = { path = "vendor/taffy" }
+# cosmic-text 0.14.2 with font variations; see vendor/cosmic-text/RENDRIX-PATCHES.md.
+cosmic-text = { path = "vendor/cosmic-text" }

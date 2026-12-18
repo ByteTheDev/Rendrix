@@ -1,0 +1,4 @@
+/* Rendrix UI entry point: structure tokens, then base + components.
+ * Link one theme after this file: ui/themes/<name>.css (`rendrix ui add` does both). */
+@import "tokens.css";
+@import "components.css";

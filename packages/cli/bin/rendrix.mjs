@@ -8,7 +8,7 @@ import { BuildError } from '../src/app/build.mjs';
 import { index as docsIndex, readDoc, search } from '../src/docs.mjs';
 import { serve } from '../src/mcp.mjs';
 import { setup } from '../src/setup.mjs';
-import { build, check, clean, dev, doctor, init, pack, render, run, templateNames } from '../src/app/commands.mjs';
+import { build, check, clean, dev, doctor, init, pack, render, run, templateNames, themeNames, ui } from '../src/app/commands.mjs';
 
 const require = createRequire(import.meta.url);
 const VERSION = require('../package.json').version;
@@ -16,11 +16,12 @@ const VERSION = require('../package.json').version;
 const HELP = `rendrix ${VERSION}: build native apps with TypeScript, DOM and CSS (no Chromium, Electron or WebView)
 
 Usage:
-  rendrix init <dir> [--name N] [--template T]      create a new project (templates: ${templateNames().join(', ')})
+  rendrix init <dir> [--name N] [--template T] [--theme X]  create a new project (templates: ${templateNames().join(', ')})
+  rendrix ui themes | ui add [dir] --theme X        add the rendrix/ui design kit (themes: ${themeNames().join(', ')})
   rendrix dev [dir] [--devtools]                    build, run with the overlay inspector, and rebuild on change
   rendrix build [dir] [--out file] [--no-typecheck] [--check-js] compile to a .rdxapp bundle
   rendrix run [dir] [--devtools]                    build and run once
-  rendrix check [dir] [--check-js]                  type-check only
+  rendrix check [dir] [--check-js] [--strict]       type-check, and flag CSS the engine ignores
   rendrix package [dir] [--out file] [--runtime P] [--target TRIPLE] [--icon FILE] [--installer none|nsis|zip|tarball] [--sign] [--manifest file] [--manifest-key key.pem] [--publish-url url] [--app-version x.y.z]
   build a standalone executable, .app bundle (macOS) or tarball (Linux)
   rendrix render <page.html|dir> -o out.png|out.pdf|frames/ [--size WxH] [--scale S] [--frames N] [--frame-ms MS] [--script steps.json]
@@ -54,6 +55,7 @@ function parse(argv) {
     const a = argv[i];
     if (a === '--no-typecheck') opts.typecheck = false;
     else if (a === '--check-js') opts.checkJs = true;
+    else if (a === '--strict') opts.strict = true;
     else if (a === '--no-hot') opts.hot = false;
     else if (a === '--hot') opts.hot = true;
     else if (a === '--out' || a === '-o') opts.out = argv[++i];
@@ -61,6 +63,7 @@ function parse(argv) {
     else if (a === '--frame-ms') opts.frameMs = argv[++i];
     else if (a === '--name') opts.name = argv[++i];
     else if (a === '--template') opts.template = argv[++i];
+    else if (a === '--theme') opts.theme = argv[++i];
     else if (a === '--runtime') opts.runtime = argv[++i];
     else if (a === '--target') opts.target = argv[++i];
     else if (a === '--icon') opts.icon = argv[++i];
@@ -114,6 +117,7 @@ async function main() {
   const dir = path.resolve(opts._[0] || '.');
   switch (cmd) {
     case 'init': if (!opts._[0]) throw new BuildError('usage: rendrix init <dir>'); return init(opts._[0], opts);
+    case 'ui': return ui(opts._[0], opts._.slice(1), opts);
     case 'build': await build(dir, opts); return 0;
     case 'check': await check(dir, opts); return 0;
     case 'run': return run(dir, opts);

@@ -1,0 +1,111 @@
+/* Rendrix UI — tokens.
+ *
+ * Everything visual is a custom property so a theme (ui/themes/*.css) can change the whole
+ * personality of an app: colour, type, shape, depth, density and texture. Components only
+ * ever read these variables. Override any of them in your own stylesheet after the theme.
+ *
+ * Structure-only defaults live here; colours and fonts come from the theme.
+ */
+:root {
+  /* Spacing: a 4px grid. Use these instead of one-off pixel values. */
+  --space-0: 2px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 40px;
+  --space-9: 56px;
+  --space-10: 72px;
+
+  /* Type scale (a 1.2 ratio around 14px). Themes may swap the display sizes. */
+  --text-2xs: 10px;
+  --text-xs: 11px;
+  --text-sm: 12.5px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 19px;
+  --text-2xl: 23px;
+  --text-3xl: 30px;
+  --text-4xl: 40px;
+  --text-5xl: 56px;
+  --leading-tight: 1.15;
+  --leading: 1.5;
+
+  /* Type personality, overridden per theme. */
+  --font-sans: sans-serif;
+  --font-display: var(--font-sans);
+  --font-mono: monospace;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-strong: 600;
+  --weight-display: 700;
+  --tracking-display: -0.02em;
+  --tracking-label: 0.06em;
+  --label-transform: uppercase;
+  --label-font: var(--font-sans);
+
+  /* Shape. */
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 18px;
+  --radius-pill: 999px;
+  --border-width: 1px;
+  --control-height: 34px;
+  --control-height-sm: 28px;
+  --control-height-lg: 42px;
+
+  /* Depth. Themes replace these wholesale (soft, hard-offset, glow, or none). */
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.12);
+  --shadow: 0 4px 14px rgb(0 0 0 / 0.14);
+  --shadow-lg: 0 18px 48px rgb(0 0 0 / 0.22);
+  --shadow-press: none;
+
+  /* Motion. */
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-1: 90ms;
+  --dur-2: 160ms;
+  --dur-3: 280ms;
+
+  /* Layout. */
+  --sidebar-width: 232px;
+  --topbar-height: 52px;
+  --content-max: 1080px;
+
+  /* Colour roles (themes set real values; these neutral fallbacks keep a bare import usable). */
+  --bg: #f6f6f4;
+  --bg-texture: none;
+  --bg-texture-size: auto;
+  --surface: #ffffff;
+  --surface-2: #f0f0ed;
+  --surface-3: #e6e6e2;
+  --border: #dcdcd6;
+  --border-strong: #b9b9b2;
+  --text: #191917;
+  --text-2: #5f5f59;
+  --text-3: #8d8d86;
+  --accent: #2f6b4f;
+  --accent-2: #b4552d;
+  --accent-text: #ffffff;
+  --accent-soft: color-mix(in oklab, var(--accent) 14%, transparent);
+  --accent-line: color-mix(in oklab, var(--accent) 45%, transparent);
+  --focus: color-mix(in oklab, var(--accent) 55%, transparent);
+  --success: #2f7d4f;
+  --warning: #b7791f;
+  --danger: #c2412d;
+  --info: #2c6aa0;
+  --overlay: rgb(10 10 10 / 0.45);
+  --selection: color-mix(in oklab, var(--accent) 22%, transparent);
+
+  /* Data colours for charts and category tags (in order). */
+  --chart-1: var(--accent);
+  --chart-2: var(--accent-2);
+  --chart-3: #5b7fa6;
+  --chart-4: #a3863a;
+  --chart-5: #8a5a9e;
+}

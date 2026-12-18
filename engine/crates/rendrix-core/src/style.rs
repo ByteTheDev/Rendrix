@@ -11,6 +11,7 @@ pub struct ActiveTransition {
     pub prop: &'static str,
     /// The effective (possibly mid-transition) style when the transition started.
     pub from: Arc<ComputedStyle>,
+    pub auto_target: Option<f32>,
     pub start: f64,
     pub duration: f32,
     pub delay: f32,
@@ -20,6 +21,7 @@ pub struct ActiveTransition {
 pub struct ActiveAnimation {
     pub name: String,
     pub spec_index: usize,
+    pub finished: bool,
     pub start: f64,
 }
 
@@ -82,6 +84,8 @@ impl Engine {
             keyboard_h: self.keyboard_h,
             container_sizes: self.container_sizes.clone(),
             container_basis: (None, None),
+            dark: self.dark,
+            custom_overrides: None,
         }
     }
 
@@ -139,8 +143,44 @@ impl Engine {
                 }
             }
             if !rest.is_empty() {
+                // CSS resolves `url()` against the stylesheet that contains it, so a sheet in
+                // a sub-folder (`ui/theme.css` → `url(../fonts/x.woff)`) must be rebased to a
+                // bundle-root key before its rules join the document's rule set.
+                if let Some(b) = base.filter(|b| !b.is_empty()) {
+                    rest = rest.into_iter().map(|r| rebase_rule(r, b)).collect();
+                }
                 let tmp = rendrix_css::parser::Stylesheet { rules: rest };
                 rules.add_stylesheet(&tmp, Origin::Author, media);
+            }
+        }
+        fn rebase_rule(rule: Rule, base: &str) -> Rule {
+            use rendrix_css::parser::FontFace;
+            let fix = |decls: Vec<rendrix_css::Declaration>| -> Vec<rendrix_css::Declaration> {
+                decls
+                    .into_iter()
+                    .map(|mut d| {
+                        if d.value.contains("url(") {
+                            d.value = rebase_urls(&d.value, base);
+                        }
+                        d
+                    })
+                    .collect()
+            };
+            match rule {
+                Rule::Style(mut sr) => {
+                    sr.declarations = fix(sr.declarations);
+                    Rule::Style(sr)
+                }
+                Rule::FontFace(f) => Rule::FontFace(FontFace { src: rebase_urls(&f.src, base), ..f }),
+                Rule::Media(q, rs) => Rule::Media(q, rs.into_iter().map(|r| rebase_rule(r, base)).collect()),
+                Rule::Supports(c, rs) => Rule::Supports(c, rs.into_iter().map(|r| rebase_rule(r, base)).collect()),
+                Rule::Layer(n, rs) => Rule::Layer(n, rs.into_iter().map(|r| rebase_rule(r, base)).collect()),
+                Rule::Container(n, q, rs) => Rule::Container(n, q, rs.into_iter().map(|r| rebase_rule(r, base)).collect()),
+                Rule::Keyframes(mut k) => {
+                    k.frames = k.frames.into_iter().map(|(o, d)| (o, fix(d))).collect();
+                    Rule::Keyframes(k)
+                }
+                other => other,
             }
         }
         fn base_dir(path: &str) -> Option<String> {
@@ -166,10 +206,10 @@ impl Engine {
             }
             if let Some(b) = base {
                 if !b.is_empty() {
-                    return format!("{}/{}", b.trim_end_matches('/'), u);
+                    return normalize_asset_path(&format!("{}/{}", b.trim_end_matches('/'), u));
                 }
             }
-            u
+            normalize_asset_path(&u)
         }
         for n in self.doc.depth_first(root) {
             match self.doc.tag(n) {
@@ -205,12 +245,18 @@ impl Engine {
         // Register @font-face fonts that point at bundled assets.
         let faces = rules.font_faces.clone();
         for f in faces {
-            if !self.loaded_fonts.insert(f.src.clone()) {
+            let key = format!("{}|{}|{:?}|{}", f.src, f.family, f.weight, f.italic);
+            if !self.loaded_fonts.insert(key) {
                 continue;
             }
-            if let Some(url) = extract_url(&f.src) {
-                if let Some(bytes) = self.assets.read(&url) {
-                    self.text.borrow_mut().load_font(bytes);
+            // `src` may list fallbacks (`url(a.woff2) format("woff2"), url(a.ttf)`): use the
+            // first one that exists in the bundle.
+            for part in rendrix_css::values::split_commas(&f.src) {
+                if let Some(url) = extract_url(&part) {
+                    if let Some(bytes) = self.assets.read(&url) {
+                        self.text.borrow_mut().load_font_face(bytes, &f.family, f.weight, f.italic);
+                        break;
+                    }
                 }
             }
         }
@@ -371,7 +417,24 @@ impl Engine {
                     }
                     if property_differs(prop, old, new) {
                         state.transitions.retain(|x| x.prop != *prop);
-                        state.transitions.push(ActiveTransition { prop, from: before.clone(), start: now, duration: t.duration, delay: t.delay, timing: t.timing.clone() });
+                        let mut from = before.clone();
+                        let mut auto_target = None;
+                        if *prop == "height" {
+                            use rendrix_css::{BoxSizing, Dim};
+                            if let Some(b) = self.layout_result.boxes.get(&(id as u64)) {
+                                let edges = b.border[0] + b.padding[0] + b.padding[2] + b.border[2];
+                                if before.height == Dim::Auto {
+                                    let inset = if before.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
+                                    Arc::make_mut(&mut from).height = Dim::Px((b.height - inset).max(0.0));
+                                }
+                                if new.height == Dim::Auto {
+                                    // Content extent starts at the border edge and excludes bottom padding.
+                                    let content = (b.content_height - b.border[0] - b.padding[0]).max(0.0);
+                                    auto_target = Some(content + if new.box_sizing == BoxSizing::BorderBox { edges } else { 0.0 });
+                                }
+                            }
+                        }
+                        state.transitions.push(ActiveTransition { prop, from, auto_target, start: now, duration: t.duration, delay: t.delay, timing: t.timing.clone() });
                     }
                 }
             }
@@ -380,7 +443,7 @@ impl Engine {
         state.animations.retain(|a| new.animations.iter().any(|s| s.name == a.name));
         for (i, spec) in new.animations.iter().enumerate() {
             if !state.animations.iter().any(|a| a.name == spec.name) && has_keyframes[i] {
-                state.animations.push(ActiveAnimation { name: spec.name.clone(), spec_index: i, start: now });
+                state.animations.push(ActiveAnimation { name: spec.name.clone(), spec_index: i, finished: false, start: now });
             }
         }
         for a in state.animations.iter_mut() {
@@ -396,51 +459,91 @@ impl Engine {
     /// The style as displayed at time `now` (base style plus transitions and animations).
     pub(crate) fn effective_from(&self, id: NodeId, base: &Arc<ComputedStyle>, now: f64) -> Arc<ComputedStyle> {
         let Some(state) = self.anim.get(&id) else { return base.clone() };
-        let mut out = (**base).clone();
-        for t in &state.transitions {
-            let elapsed = (now - t.start) as f32 - t.delay;
-            if elapsed < 0.0 {
-                interpolate_property(t.prop, &t.from, base, 0.0, &mut out);
-                continue;
-            }
-            let p = if t.duration <= 0.0 { 1.0 } else { (elapsed / t.duration).clamp(0.0, 1.0) };
-            if p < 1.0 {
-                interpolate_property(t.prop, &t.from, base, t.timing.eval(p), &mut out);
-            }
-        }
         let parent_style = self.doc.parent(id).and_then(|p| self.styles.get(p as usize).cloned().flatten());
         let default_parent = ComputedStyle::default();
         let mut sc = self.style_context();
         if !sc.container_sizes.is_empty() {
             sc = with_container_basis(&ElRef::new(&self.doc, id), &sc, false);
         }
+        // Animated custom properties (`@keyframes { to { --angle: 360deg } }`) re-cascade the
+        // element with the sampled values, so every property using `var(--angle)` follows.
+        let mut overrides: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         for a in &state.animations {
             let (Some(kf), Some(spec)) = (self.rules.keyframes.get(&a.name), base.animations.get(a.spec_index)) else { continue };
-            let elapsed = (now - a.start) as f32;
-            if let Some(sample) = sample_animation(&out, parent_style.as_deref().unwrap_or(&default_parent), kf, spec, elapsed, &sc) {
+            let Some((spec, elapsed)) = self.animation_time(id, base, spec, a.spec_index, (now - a.start) as f32) else { continue };
+            if let Some(m) = rendrix_css::animation::sample_custom_properties(base, kf, &spec, elapsed, &self.rules.properties, &sc) {
+                overrides.extend(m);
+            }
+        }
+        let recomputed;
+        let base: &Arc<ComputedStyle> = if overrides.is_empty() || self.doc.element(id).is_none() {
+            base
+        } else {
+            let mut sc2 = sc.clone();
+            sc2.custom_overrides = Some(Arc::new(overrides));
+            let inline = self.doc.element(id).unwrap().inline_style.clone();
+            recomputed = Arc::new(compute_style(&ElRef::new(&self.doc, id), &self.rules, &inline, parent_style.as_deref(), &sc2, None));
+            &recomputed
+        };
+        let mut out = (**base).clone();
+        for t in &state.transitions {
+            let elapsed = (now - t.start) as f32 - t.delay;
+            let p = if elapsed < 0.0 { 0.0 } else if t.duration <= 0.0 { 1.0 } else { (elapsed / t.duration).min(1.0) };
+            if p < 1.0 {
+                let progress = if elapsed < 0.0 { 0.0 } else { t.timing.eval(p) };
+                if let Some(height) = t.auto_target {
+                    out.height = rendrix_css::animation::lerp_dim(t.from.height, rendrix_css::Dim::Px(height), progress);
+                } else {
+                    interpolate_property(t.prop, &t.from, base, progress, &mut out);
+                }
+            }
+        }
+        for a in &state.animations {
+            let (Some(kf), Some(spec)) = (self.rules.keyframes.get(&a.name), base.animations.get(a.spec_index)) else { continue };
+            let Some((spec, elapsed)) = self.animation_time(id, base, spec, a.spec_index, (now - a.start) as f32) else { continue };
+            if let Some(sample) = sample_animation(&out, parent_style.as_deref().unwrap_or(&default_parent), kf, &spec, elapsed, &sc) {
                 out = sample.style;
             }
         }
         Arc::new(out)
     }
 
-    /// Drop finished motion and report whether anything is still moving.
-    pub(crate) fn tick_motion(&mut self, now: f64) -> bool {
+    /// Return nodes needing their final sample and whether it can change geometry.
+    pub(crate) fn tick_motion(&mut self, now: f64) -> (Vec<NodeId>, bool) {
+        let mut ended = Vec::new();
+        let mut layout = false;
         let mut done_nodes = Vec::new();
-        let mut any = false;
         for (id, st) in self.anim.iter_mut() {
-            st.transitions.retain(|t| (now - t.start) as f32 - t.delay < t.duration);
+            let mut changed = false;
+            st.transitions.retain(|t| {
+                let running = (now - t.start) as f32 - t.delay < t.duration;
+                if !running {
+                    changed = true;
+                    layout |= ComputedStyle::is_layout_prop(t.prop);
+                }
+                running
+            });
             let base = self.styles.get(*id as usize).cloned().flatten();
-            st.animations.retain(|a| {
+            st.animations.retain_mut(|a| {
                 let Some(spec) = base.as_ref().and_then(|b| b.animations.get(a.spec_index)) else { return false };
+                // Scroll-driven animations live as long as their declaration does.
+                if base.as_ref().is_some_and(|b| Engine::scroll_driven(b, a.spec_index)) {
+                    return true;
+                }
                 let finished = !spec.iterations.is_infinite() && spec.duration > 0.0 && (now - a.start) as f32 - spec.delay >= spec.duration * spec.iterations;
+                if finished && !a.finished {
+                    changed = true;
+                    layout |= self.rules.keyframes.get(&a.name).is_some_and(|kf| {
+                        kf.frames.iter().flat_map(|(_, ds)| ds).any(|d| {
+                            d.name.starts_with("--") || ComputedStyle::decl_affects_layout(&d.name)
+                        })
+                    });
+                }
+                a.finished = finished;
                 !finished || matches!(spec.fill, rendrix_css::FillMode::Forwards | rendrix_css::FillMode::Both)
             });
-            let running_anim = st.animations.iter().any(|a| {
-                base.as_ref().and_then(|b| b.animations.get(a.spec_index)).is_some_and(|s| s.iterations.is_infinite() || (now - a.start) as f32 - s.delay < s.duration * s.iterations)
-            });
-            if !st.transitions.is_empty() || running_anim {
-                any = true;
+            if changed {
+                ended.push(*id);
             }
             if st.transitions.is_empty() && st.animations.is_empty() {
                 done_nodes.push(*id);
@@ -449,7 +552,7 @@ impl Engine {
         for id in done_nodes {
             self.anim.remove(&id);
         }
-        any
+        (ended, layout)
     }
 
     /// True when any currently-running transition or keyframe animation can
@@ -494,7 +597,8 @@ impl Engine {
                     .frames
                     .iter()
                     .flat_map(|(_, decls)| decls.iter())
-                    .any(|d| ComputedStyle::decl_affects_layout(&d.name))
+                    // A custom property can feed any property, so it counts as layout.
+                    .any(|d| d.name.starts_with("--") || ComputedStyle::decl_affects_layout(&d.name))
                 {
                     return true;
                 }
@@ -592,6 +696,56 @@ fn extract_url(src: &str) -> Option<String> {
     let rest = &src[start..];
     let end = rest.find(')')?;
     Some(rest[..end].trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+}
+
+/// Collapse `.` and `..` segments of a bundle-relative asset path (`ui/themes/../fonts/a.woff`
+/// → `ui/fonts/a.woff`). Leading `..` that would escape the bundle root are dropped.
+pub(crate) fn normalize_asset_path(path: &str) -> String {
+    if path.contains("://") || path.starts_with("data:") {
+        return path.to_string();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    out.join("/")
+}
+
+/// Rewrite every relative `url(...)` in a declaration value to a bundle-root key resolved
+/// against the directory of the stylesheet that declared it.
+pub(crate) fn rebase_urls(value: &str, base: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 16);
+    let mut rest = value;
+    loop {
+        let Some(i) = rest.to_ascii_lowercase().find("url(") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..i + 4]);
+        let after = &rest[i + 4..];
+        let Some(close) = after.find(')') else {
+            out.push_str(after);
+            break;
+        };
+        let raw = after[..close].trim();
+        let unq = raw.trim_matches(|c| c == '"' || c == '\'');
+        let absolute = unq.is_empty() || unq.contains("://") || unq.starts_with("data:") || unq.starts_with('/') || unq.starts_with('#');
+        if absolute {
+            out.push_str(&after[..close]);
+        } else {
+            out.push('"');
+            out.push_str(&normalize_asset_path(&format!("{}/{}", base.trim_end_matches('/'), unq)));
+            out.push('"');
+        }
+        rest = &after[close..];
+    }
+    out
 }
 
 #[cfg(test)]

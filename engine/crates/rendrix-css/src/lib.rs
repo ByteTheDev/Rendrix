@@ -7,6 +7,7 @@
 pub mod animation;
 pub mod cascade;
 pub mod color;
+pub mod custom;
 pub mod parser;
 pub mod properties;
 pub mod selector;
@@ -20,4 +21,4 @@ pub use parser::{parse_declarations, Declaration, MediaContext, Stylesheet};
 pub use properties::{apply_declaration, ContainerInfo, StyleContext};
 pub use selector::{ElementState, PseudoElement, Selector, SelectorElement};
 pub use style::*;
-pub use values::{parse_size, Dim, LengthContext};
+pub use values::{parse_size, Dim, LengthContext, Lin};

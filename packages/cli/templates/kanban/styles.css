@@ -1,0 +1,21 @@
+/* App-specific layout. Look and feel come from ui/ (tokens, components and the theme). */
+
+.board-app { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.board-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-4); padding: var(--space-6) var(--space-6) var(--space-4); }
+.board-head h1 { font-size: 52px; }
+.filters { display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-6) var(--space-4); }
+.board { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, minmax(250px, 1fr)); gap: var(--space-5); padding: 0 var(--space-6) var(--space-6); overflow: auto; }
+
+.column { display: flex; flex-direction: column; gap: var(--space-3); min-height: 0; }
+.column-head { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: var(--border-width) solid var(--border); border-radius: var(--radius); background: var(--col-tint, var(--surface)); box-shadow: var(--shadow-sm); }
+.column-head h3 { font-size: var(--text-md); }
+.column-head .count { margin-left: auto; font-family: var(--font-mono); font-size: var(--text-xs); }
+.cards { display: flex; flex-direction: column; gap: var(--space-3); overflow: auto; min-height: 0; padding: 2px 8px 8px 2px; }
+
+.task { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); }
+.task .label { align-self: flex-start; height: 22px; padding: 0 8px; display: flex; align-items: center; border: var(--border-width) solid var(--border); border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: 700; text-transform: uppercase; }
+.task h4 { font-family: var(--font-sans); font-size: var(--text-md); font-weight: 700; letter-spacing: -0.01em; line-height: 1.3; }
+.task .meta-row { display: flex; align-items: center; gap: var(--space-2); }
+.task .move { margin-left: auto; }
+.add { display: flex; gap: var(--space-2); }
+.add .input { flex: 1; min-width: 0; }

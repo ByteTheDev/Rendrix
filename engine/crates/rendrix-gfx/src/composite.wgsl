@@ -25,9 +25,20 @@ struct LayerU {
     rect: vec4<f32>,           // layer bounds in device px
     params: vec4<f32>,         // opacity, content sigma, backdrop sigma, corner radius
     fx: vec4<f32>,         // grayscale, brightness, has-backdrop, polygon point count
-    fx2: vec4<f32>,            // xy = backdrop grayscale / brightness from backdrop-filter
+    fx2: vec4<f32>,            // xy = backdrop grayscale / brightness from backdrop-filter; z = mix-blend-mode code
     mask: vec4<f32>,           // mask box in layer-local device px (xy = origin, zw = size); zw <= 0 = no mask
     mask_uv: vec4<f32>,        // xy = mask texture origin, zw = extent (atlas slots land inside)
+    // Colour matrices for `filter` (cm) and `backdrop-filter` (bcm): rows 0..2 are
+    // [m0, m1, m2, offset] for r/g/b on unpremultiplied colour, row 3.x multiplies alpha.
+    cm: array<vec4<f32>, 4>,
+    bcm: array<vec4<f32>, 4>,
+    // Projected layers (3D transforms with perspective): the quad's four corners as
+    // homogeneous device coordinates (x·w, y·w, w), in vertex order 0..3. `qw.x > 0`
+    // switches the vertex shader to them; uv still spans the layer texture.
+    qx: vec4<f32>,
+    qy: vec4<f32>,
+    qw: vec4<f32>,
+    quv: vec4<f32>,            // uv inset of the content inside the padded texture (x0, y0, x1, y1)
 };
 
 // `viewport.w` selects the compositing mode in fs_main:
@@ -56,8 +67,18 @@ struct VOut {
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {
     let corner = vec2<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u));
-    let p = u.rect.xy + corner * u.rect.zw;
     var o: VOut;
+    if (u.qw.x > 0.0) {
+        // Perspective-correct: hand the rasterizer the homogeneous w, so uv interpolates
+        // in the plane of the box rather than across the screen.
+        let x = u.qx[vi];
+        let y = u.qy[vi];
+        let w = u.qw[vi];
+        o.pos = vec4<f32>(x / u.viewport.x * 2.0 - w, w - y / u.viewport.y * 2.0, 0.0, w);
+        o.uv = mix(u.quv.xy, u.quv.zw, corner);
+        return o;
+    }
+    let p = u.rect.xy + corner * u.rect.zw;
     o.pos = vec4<f32>(p.x / u.viewport.x * 2.0 - 1.0, 1.0 - p.y / u.viewport.y * 2.0, 0.0, 1.0);
     o.uv = corner;
     return o;
@@ -143,9 +164,17 @@ fn point_in_poly(p: vec2<f32>, n: u32) -> bool {
     return inside;
 }
 
-fn pointwise(c: vec4<f32>, g: f32, b: f32) -> vec4<f32> {
-    let l = dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    return vec4<f32>(mix(c.rgb, vec3<f32>(l), clamp(g, 0.0, 1.0)) * b, c.a);
+// Pointwise filter functions (brightness, contrast, saturate, grayscale, sepia, invert,
+// hue-rotate, opacity) folded into one colour matrix on the CPU. Offsets (contrast, invert)
+// only make sense on straight colour, so unpremultiply, transform, clamp and premultiply.
+fn color_matrix(c: vec4<f32>, m: array<vec4<f32>, 4>) -> vec4<f32> {
+    if (c.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let s = vec4<f32>(c.rgb / c.a, 1.0);
+    let rgb = clamp(vec3<f32>(dot(m[0], s), dot(m[1], s), dot(m[2], s)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let a = clamp(c.a * m[3].x, 0.0, 1.0);
+    return vec4<f32>(rgb * a, a);
 }
 
 @fragment
@@ -154,16 +183,21 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     // Polygon is stored in device px relative to the layer rect.
     if (!point_in_poly(v.uv * u.rect.zw, n)) { discard; }
 
-    let g = u.fx.x;
-    let b = u.fx.y;
     let mode = u.viewport.w;
     // Layer content: horizontally blurred intermediate (or the raw layer when sigma~0)
     // sampled vertically. The pass already carries the content's pointwise filters.
-    var out = pointwise(blur_v(layer_tex, v.uv, u.layer_texel.xy, u.params.y), g, b);
+    var out = color_matrix(blur_v(layer_tex, v.uv, u.layer_texel.xy, u.params.y), u.cm);
+
+    // `mix-blend-mode`: blend with the raw backdrop snapshot and write the result (REPLACE).
+    if (u.fx2.z > 0.5) {
+        let dst = textureSampleLevel(raw_backdrop_tex, samp, v.pos.xy / u.viewport.xy, 0.0);
+        let src = out * u.params.x * coverage(v) * mask_alpha(v);
+        return blend_pixels(src, dst, u32(u.fx2.z + 0.5));
+    }
 
     if (u.fx.z > 0.5) {
         let screen_uv = v.pos.xy / u.viewport.xy;
-        let backdrop = pointwise(blur_v(backdrop_tex, screen_uv, u.backdrop_texel.xy, u.params.z), u.fx2.x, u.fx2.y);
+        let backdrop = color_matrix(blur_v(backdrop_tex, screen_uv, u.backdrop_texel.xy, u.params.z), u.bcm);
         // Composite the filtered backdrop under the layer content once. The framebuffer
         // already holds the *unfiltered* backdrop, so this pass uses REPLACE blending and
         // writes the resolved pixel verbatim. `raw_backdrop_tex` is only used for the
@@ -207,4 +241,108 @@ fn coverage(v: VOut) -> f32 {
     let q = abs(v.pos.xy - center) - half + vec2<f32>(r);
     let d = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
     return clamp(0.5 - d, 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------------------
+// mix-blend-mode (Compositing and Blending Level 1). Codes follow `BlendMode`:
+// 1 multiply, 2 screen, 3 overlay, 4 darken, 5 lighten, 6 color-dodge, 7 color-burn,
+// 8 hard-light, 9 soft-light, 10 difference, 11 exclusion, 12 hue, 13 saturation,
+// 14 color, 15 luminosity, 16 plus-lighter. Inputs and output are premultiplied.
+// ---------------------------------------------------------------------------------------
+
+fn hard_light(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let lo = cb * 2.0 * cs;
+    let hi = cb + (2.0 * cs - 1.0) - cb * (2.0 * cs - 1.0);
+    return select(hi, lo, cs <= vec3<f32>(0.5));
+}
+
+fn dodge1(b: f32, s: f32) -> f32 {
+    if (b <= 0.0) { return 0.0; }
+    if (s >= 1.0) { return 1.0; }
+    return min(1.0, b / (1.0 - s));
+}
+
+fn burn1(b: f32, s: f32) -> f32 {
+    if (b >= 1.0) { return 1.0; }
+    if (s <= 0.0) { return 0.0; }
+    return 1.0 - min(1.0, (1.0 - b) / s);
+}
+
+fn soft1(b: f32, s: f32) -> f32 {
+    if (s <= 0.5) {
+        return b - (1.0 - 2.0 * s) * b * (1.0 - b);
+    }
+    var d: f32;
+    if (b <= 0.25) {
+        d = ((16.0 * b - 12.0) * b + 4.0) * b;
+    } else {
+        d = sqrt(b);
+    }
+    return b + (2.0 * s - 1.0) * (d - b);
+}
+
+fn lum(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.3, 0.59, 0.11));
+}
+
+fn clip_color(c: vec3<f32>) -> vec3<f32> {
+    let l = lum(c);
+    let n = min(c.r, min(c.g, c.b));
+    let x = max(c.r, max(c.g, c.b));
+    var o = c;
+    if (n < 0.0) {
+        o = l + (o - l) * l / max(l - n, 1e-6);
+    }
+    if (x > 1.0) {
+        o = l + (o - l) * (1.0 - l) / max(x - l, 1e-6);
+    }
+    return o;
+}
+
+fn set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    return clip_color(c + (l - lum(c)));
+}
+
+fn sat(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+}
+
+fn set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    if (mx <= mn) {
+        return vec3<f32>(0.0);
+    }
+    return (c - mn) * s / (mx - mn);
+}
+
+fn blend_pixels(s: vec4<f32>, d: vec4<f32>, mode: u32) -> vec4<f32> {
+    if (mode == 16u) {
+        return min(s + d, vec4<f32>(1.0));
+    }
+    let sa = s.a;
+    let da = d.a;
+    let cs = select(vec3<f32>(0.0), s.rgb / max(sa, 1e-6), sa > 0.0);
+    let cb = select(vec3<f32>(0.0), d.rgb / max(da, 1e-6), da > 0.0);
+    var b = cs;
+    switch mode {
+        case 1u: { b = cb * cs; }
+        case 2u: { b = cb + cs - cb * cs; }
+        case 3u: { b = hard_light(cs, cb); }
+        case 4u: { b = min(cb, cs); }
+        case 5u: { b = max(cb, cs); }
+        case 6u: { b = vec3<f32>(dodge1(cb.r, cs.r), dodge1(cb.g, cs.g), dodge1(cb.b, cs.b)); }
+        case 7u: { b = vec3<f32>(burn1(cb.r, cs.r), burn1(cb.g, cs.g), burn1(cb.b, cs.b)); }
+        case 8u: { b = hard_light(cb, cs); }
+        case 9u: { b = vec3<f32>(soft1(cb.r, cs.r), soft1(cb.g, cs.g), soft1(cb.b, cs.b)); }
+        case 10u: { b = abs(cb - cs); }
+        case 11u: { b = cb + cs - 2.0 * cb * cs; }
+        case 12u: { b = set_lum(set_sat(cs, sat(cb)), lum(cb)); }
+        case 13u: { b = set_lum(set_sat(cb, sat(cs)), lum(cb)); }
+        case 14u: { b = set_lum(cs, lum(cb)); }
+        case 15u: { b = set_lum(cb, lum(cs)); }
+        default: {}
+    }
+    let rgb = s.rgb * (1.0 - da) + d.rgb * (1.0 - sa) + sa * da * clamp(b, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb, sa + da * (1.0 - sa));
 }

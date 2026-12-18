@@ -191,6 +191,16 @@ fn cursor_icon(c: Cursor) -> CursorIcon {
         Cursor::Help => CursorIcon::Help,
         Cursor::ColResize => CursorIcon::ColResize,
         Cursor::RowResize => CursorIcon::RowResize,
+        Cursor::EwResize => CursorIcon::EwResize,
+        Cursor::NsResize => CursorIcon::NsResize,
+        Cursor::NwseResize => CursorIcon::NwseResize,
+        Cursor::NeswResize => CursorIcon::NeswResize,
+        Cursor::ZoomIn => CursorIcon::ZoomIn,
+        Cursor::ZoomOut => CursorIcon::ZoomOut,
+        Cursor::Progress => CursorIcon::Progress,
+        Cursor::Copy => CursorIcon::Copy,
+        // Hiding the pointer needs window support; show the default arrow.
+        Cursor::None => CursorIcon::Default,
         Cursor::Auto | Cursor::Default => CursorIcon::Default,
     }
 }

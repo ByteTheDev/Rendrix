@@ -4,6 +4,9 @@
 //! Interaction (hit testing, scrolling, text editing) works against the geometry of the last frame.
 //! The engine knows nothing about windows, GPUs or JavaScript; those layers sit above it.
 
+mod anchor;
+mod scrollfx;
+mod viewtx;
 mod assets;
 mod boxtree;
 mod table;
@@ -24,6 +27,9 @@ use rendrix_layout::{InlineContent, LayoutEngine, LayoutNode, LayoutResult, Taff
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Side of the square grip at the bottom-right corner of a `resize`-able element, in CSS px.
+pub const RESIZE_GRIP: f32 = 14.0;
 
 /// Collect the inline content of every text block in a box tree (deduplicated by the
 /// caller's text system, which keys by `InlineContent::key`). Used by the first-frame
@@ -157,6 +163,17 @@ pub struct Engine {
     scrolls: Vec<ScrollInfo>,
     rects: HashMap<NodeId, [f32; 4]>,
     scroll: RefCell<HashMap<NodeId, (f32, f32)>>,
+    /// Smooth scrolls in flight: (from, to, start time).
+    scroll_anim: HashMap<NodeId, ((f32, f32), (f32, f32), f64)>,
+    /// Snap containers a user scroll moved, with the time of the last input.
+    snap_pending: HashMap<NodeId, f64>,
+    /// The captured or running view transition.
+    view_transition: Option<viewtx::ViewTransition>,
+    vt_counter: u32,
+    /// Named elements of the last paint, for capturing a view transition.
+    vt_ranges: Vec<viewtx::NamedRange>,
+    /// The last full box-tree build met CSS counters (incremental patches are then unsafe).
+    pub(crate) counters_seen: std::cell::Cell<bool>,
     input_scroll: RefCell<HashMap<NodeId, f32>>,
     caret_epoch: f64,
     last_caret_visible: bool,
@@ -253,6 +270,12 @@ impl Engine {
             scrolls: Vec::new(),
             rects: HashMap::new(),
             scroll: RefCell::new(HashMap::new()),
+            scroll_anim: HashMap::new(),
+            snap_pending: HashMap::new(),
+            view_transition: None,
+            vt_counter: 0,
+            vt_ranges: Vec::new(),
+            counters_seen: std::cell::Cell::new(false),
             input_scroll: RefCell::new(HashMap::new()),
             caret_epoch: 0.0,
             last_caret_visible: false,
@@ -417,8 +440,58 @@ impl Engine {
     }
 
     pub fn set_scroll(&mut self, id: NodeId, x: f32, y: f32) {
+        self.scroll_anim.remove(&id);
         self.scroll.borrow_mut().insert(id, (x.max(0.0), y.max(0.0)));
         self.force_repaint = true;
+    }
+
+    /// Duration of a smooth scroll, in seconds.
+    const SMOOTH_SCROLL: f64 = 0.3;
+
+    /// Scroll `id` to (x, y) with an eased animation (`behavior: 'smooth'`).
+    pub fn smooth_scroll_to(&mut self, id: NodeId, x: f32, y: f32) {
+        let from = self.get_scroll(id);
+        let max = self.scrolls.iter().find(|s| s.node == id).map(|s| (s.max_x, s.max_y)).unwrap_or((0.0, 0.0));
+        let to = (x.clamp(0.0, max.0), y.clamp(0.0, max.1));
+        if from == to {
+            self.scroll_anim.remove(&id);
+            return;
+        }
+        self.scroll.borrow_mut().insert(id, from);
+        self.scroll_anim.insert(id, (from, to, self.now));
+        self.force_repaint = true;
+    }
+
+    /// Where `id` is headed: the end of a running smooth scroll, else its current offset.
+    pub fn scroll_target(&self, id: NodeId) -> (f32, f32) {
+        self.scroll_anim.get(&id).map(|a| a.1).unwrap_or_else(|| self.get_scroll(id))
+    }
+
+    /// True when `scroll-behavior: smooth` applies to programmatic scrolls of `id`.
+    pub fn prefers_smooth_scroll(&self, id: NodeId) -> bool {
+        self.style_of(id).is_some_and(|s| s.scroll_behavior == rendrix_css::ScrollBehavior::Smooth)
+    }
+
+    /// Advances smooth scrolls; true while any is still running.
+    fn tick_scroll(&mut self, now: f64) -> bool {
+        if self.scroll_anim.is_empty() {
+            return false;
+        }
+        let mut done = Vec::new();
+        for (id, (from, to, start)) in &self.scroll_anim {
+            let t = ((now - start) / Self::SMOOTH_SCROLL).clamp(0.0, 1.0) as f32;
+            // Ease-in-out cubic.
+            let e = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
+            self.scroll.borrow_mut().insert(*id, (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e));
+            if t >= 1.0 {
+                done.push(*id);
+            }
+        }
+        for id in done {
+            self.scroll_anim.remove(&id);
+        }
+        self.force_repaint = true;
+        !self.scroll_anim.is_empty()
     }
 
     pub fn get_scroll(&self, id: NodeId) -> (f32, f32) {
@@ -566,14 +639,18 @@ impl Engine {
             }
         }
         self.stats.last_style_micros = t0.elapsed().as_micros() as u64;
-        let animating = self.tick_motion(now) || !self.anim.is_empty();
+        let snapping = self.tick_snap(now);
+        let transitioning = self.tick_view_transition(now);
+        let scrolling = self.tick_scroll(now) || snapping || transitioning;
+        let (ended, ended_layout) = self.tick_motion(now);
+        let animating = !self.anim.is_empty() || scrolling;
 
         // Caret blink toggles need a repaint without any DOM change.
         let caret_state = self.focused_text_control().is_some() && self.caret_visible();
         let caret_toggled = self.focused_text_control().is_some() && caret_state != self.last_caret_visible;
         self.last_caret_visible = caret_state;
 
-        let needs = restyled || dirty.layout || dirty.paint || self.viewport_changed || self.layout_tree.is_none() || animating || caret_toggled || self.force_repaint;
+        let needs = !ended.is_empty() || restyled || dirty.layout || dirty.paint || self.viewport_changed || self.layout_tree.is_none() || animating || caret_toggled || self.force_repaint;
         if !needs {
             return Some(UpdateInfo { repainted: false, animating: false, next_wake: self.next_wake() });
         }
@@ -581,7 +658,9 @@ impl Engine {
         // for fresh (effective) styles but reuse the last Taffy solution. This skips
         // the ~5 ms full-tree Taffy re-solve on 9k nodes for e.g. background-color
         // toggles and opacity/transform transitions.
-        let anim_layout = self.anim_needs_layout();
+        let anim_layout = ended_layout || self.anim_needs_layout();
+        // A sampled width can mix px and % even when neither base style contains calc().
+        let calc_hint = if anim_layout { None } else { Some(self.has_calc_styles()) };
         let layout_needed = self.viewport_changed
             || dirty.structure
             || dirty.content
@@ -610,6 +689,7 @@ impl Engine {
                     .chain(dirty.state_roots.iter())
                     .copied()
                     .chain(self.anim_paint_ids())
+                    .chain(ended.iter().copied())
                     .collect();
                 roots.retain(|n| self.doc.is_alive(*n) && self.doc.is_connected(*n));
                 if !all && roots.is_empty() {
@@ -673,6 +753,7 @@ impl Engine {
                     let mut roots: Vec<NodeId> =
                         dirty.style_roots.iter().chain(dirty.state_roots.iter()).copied().collect();
                     roots.extend(self.anim_ids());
+                    roots.extend(ended.iter().copied());
                     roots.retain(|n| self.doc.is_alive(*n) && self.doc.is_connected(*n));
                     let mut dirty_boxes: HashSet<u64> = HashSet::new();
                     if roots.is_empty() {
@@ -700,7 +781,7 @@ impl Engine {
                         let box_elapsed = t1.elapsed();
                         self.stats.last_box_build_micros += box_elapsed.as_micros() as u64;
                         let hint = if dirty_boxes.is_empty() { None } else { Some(&dirty_boxes) };
-                        self.layout.calc_hint = Some(self.has_calc_styles());
+                        self.layout.calc_hint = calc_hint;
                         self.layout.layout_incremental_in_place(
                             &tree,
                             self.viewport,
@@ -746,7 +827,7 @@ impl Engine {
                         }
                     }
                     let t_taffy = web_time::Instant::now();
-                    self.layout.calc_hint = Some(self.has_calc_styles());
+                    self.layout.calc_hint = calc_hint;
                     self.layout_result = self.layout.layout(&tree, self.viewport, &mut Measurer(&self.text));
                     self.stats.last_taffy_layout_micros += t_taffy.elapsed().as_micros() as u64;
                     self.stats.last_taffy_sync_micros += self.layout.last_sync_micros;
@@ -761,6 +842,7 @@ impl Engine {
                     self.layout_result = LayoutResult::default();
                 }
             }
+            self.apply_anchor_positioning();
             self.stats.layouts += 1;
             self.stats.last_layout_micros = t1.elapsed().as_micros() as u64;
         }
@@ -809,11 +891,33 @@ impl Engine {
     }
 
     fn next_wake(&self) -> Option<f64> {
-        if self.focused_text_control().is_some() {
+        let caret = self.focused_text_control().is_some().then(|| {
             let phase = (self.now - self.caret_epoch) * 2.0;
-            Some(self.caret_epoch + (phase.floor() + 1.0) / 2.0)
-        } else {
-            None
+            self.caret_epoch + (phase.floor() + 1.0) / 2.0
+        });
+        match (caret, self.snap_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Viewport rects from the layout tree for boxes the painter did not reach, following
+    /// scroll offsets like the painter does (transforms are not applied).
+    fn add_layout_rects(&self, n: &LayoutNode, origin: (f32, f32), rects: &mut HashMap<NodeId, [f32; 4]>, is_root: bool) {
+        let Some(b) = self.layout_result.boxes.get(&n.id) else { return };
+        let r = [origin.0 + b.x, origin.1 + b.y, b.width, b.height];
+        if n.id & boxtree::ANON == 0 {
+            rects.entry(n.id as NodeId).or_insert(r);
+        }
+        let mut child = (r[0], r[1]);
+        if n.style.clips_overflow() || is_root {
+            let inner_w = b.width - b.border[1] - b.border[3];
+            let inner_h = b.height - b.border[0] - b.border[2];
+            let (sx, sy) = self.scroll_offset(n.id as NodeId, (b.content_width - inner_w).max(0.0), (b.content_height.max(if is_root { b.height } else { 0.0 }) - if is_root { self.viewport.1 } else { inner_h }).max(0.0));
+            child = (r[0] - sx, r[1] - sy);
+        }
+        for c in &n.children {
+            self.add_layout_rects(c, child, rects, false);
         }
     }
 
@@ -826,16 +930,18 @@ impl Engine {
         let html = self.doc.document_element().unwrap_or(0);
         let body = self.doc.body();
         let html_bg = self.style_of(html).map(|s| s.background_color).unwrap_or(Color::TRANSPARENT);
+        // `color-scheme: dark` on the root darkens the canvas, as browsers do.
+        let canvas = if self.style_of(html).is_some_and(|s| s.color_scheme.is_dark(self.dark)) { Color::from_u8(18, 18, 18, 1.0) } else { Color::WHITE };
         let (bg, skip_body) = if html_bg.a > 0.0 {
             (html_bg, None)
         } else {
             match body.and_then(|b| self.style_of(b).map(|s| (b, s.background_color))) {
                 Some((b, c)) if c.a > 0.0 => (c, Some(b)),
-                _ => (Color::WHITE, None),
+                _ => (canvas, None),
             }
         };
-        // An opaque canvas colour: composite translucent backgrounds onto white.
-        let bg = if bg.a < 1.0 { Color::WHITE.lerp(Color { a: 1.0, ..bg }, bg.a) } else { bg };
+        // An opaque canvas colour: composite translucent backgrounds onto the canvas.
+        let bg = if bg.a < 1.0 { canvas.lerp(Color { a: 1.0, ..bg }, bg.a) } else { bg };
         let list = DisplayList::new(self.viewport.0, self.viewport.1, bg);
         let mut painter = paint::Painter::new(self, &self.layout_result, list, html);
         painter.set_skip_body_background(skip_body);
@@ -844,11 +950,17 @@ impl Engine {
             let content = self.bubble_content(message);
             painter.push_validation_bubble(rect, &content, self.bubble_colors());
         }
-        let paint::Painter { list, hits, scrolls, .. } = painter;
+        let paint::Painter { mut list, hits, scrolls, vt_ranges, .. } = painter;
+        if self.view_transition.is_some() {
+            self.paint_view_transition(&mut list, &vt_ranges);
+        }
+        self.vt_ranges = vt_ranges;
         let mut rects = HashMap::new();
         for h in &hits {
             rects.entry(h.node).or_insert(h.rect);
         }
+        // Boxes culled from painting (outside a clip or the viewport) still have geometry.
+        self.add_layout_rects(&tree, (0.0, 0.0), &mut rects, true);
         self.display = list;
         self.hits = hits;
         self.scrolls = scrolls;
@@ -880,9 +992,10 @@ impl Engine {
     /// to the returned bounding box.
     pub fn element_rect(&self, id: NodeId) -> Option<[f32; 4]> {
         let r = *self.rects.get(&id)?;
-        // Apply the cumulative transform recorded for hit testing, if any.
-        let h = self.hits.iter().find(|h| h.node == id)?;
-        match h.inv.and_then(rendrix_css::animation::mat_invert) {
+        // Apply the cumulative transform recorded for hit testing, if any. Boxes culled from
+        // painting (scrolled out of view) have no hit entry and keep their layout rect.
+        let inv = self.hits.iter().find(|h| h.node == id).and_then(|h| h.inv);
+        match inv.and_then(rendrix_css::animation::mat_invert) {
             Some(m) => {
                 let cs = [mat_apply(m, r[0], r[1]), mat_apply(m, r[0] + r[2], r[1]), mat_apply(m, r[0], r[1] + r[3]), mat_apply(m, r[0] + r[2], r[1] + r[3])];
                 let x0 = cs.iter().map(|c| c.0).fold(f32::MAX, f32::min);
@@ -933,7 +1046,9 @@ impl Engine {
     /// wrap around a float.
     pub(crate) fn apply_float_clear(&mut self) -> bool {
         match self.layout_tree.as_mut() {
-            Some(tree) => apply_float_clear(tree, &mut self.layout_result),
+            Some(tree) => apply_float_clear(tree, &mut self.layout_result, &|url| {
+                self.images.borrow_mut().get(url, self.assets.as_ref())
+            }),
             None => false,
         }
     }
@@ -1040,6 +1155,62 @@ impl Engine {
         Some((b.width, b.height, cw, ch))
     }
 
+    /// The `resize` an element honours: set, and on a `<textarea>` or a box whose overflow is
+    /// not `visible` (as CSS requires).
+    pub fn resizable(&self, id: NodeId) -> Option<rendrix_css::Resize> {
+        let s = self.style_of(id)?;
+        if s.resize == rendrix_css::Resize::None || matches!(s.display, rendrix_css::Display::Inline | rendrix_css::Display::None) {
+            return None;
+        }
+        let clips = !matches!(s.overflow_x, rendrix_css::Overflow::Visible) || !matches!(s.overflow_y, rendrix_css::Overflow::Visible);
+        (clips || self.doc.tag(id) == Some("textarea")).then_some(s.resize)
+    }
+
+    /// The resizable element whose bottom-right grip is under viewport point `(x, y)`.
+    pub fn resize_grip_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        let mut cur = self.hit_test(x, y);
+        while let Some(n) = cur {
+            if self.resizable(n).is_some() {
+                if let Some(r) = self.element_rect(n) {
+                    let (rx, ry) = (r[0] + r[2], r[1] + r[3]);
+                    if x >= rx - RESIZE_GRIP && x <= rx && y >= ry - RESIZE_GRIP && y <= ry {
+                        return Some(n);
+                    }
+                }
+            }
+            cur = self.doc.parent(n).filter(|p| self.doc.element(*p).is_some());
+        }
+        None
+    }
+
+    /// Set one declaration in an element's `style` attribute, keeping the others.
+    pub fn set_inline_property(&mut self, id: NodeId, name: &str, value: &str) {
+        let Some(el) = self.doc.element(id) else { return };
+        let mut decls: Vec<rendrix_css::Declaration> = el.inline_style.iter().filter(|d| d.name != name).cloned().collect();
+        decls.push(rendrix_css::Declaration { name: name.to_string(), value: value.to_string(), important: false });
+        let text: Vec<String> = decls.iter().map(|d| format!("{}: {}{}", d.name, d.value, if d.important { " !important" } else { "" })).collect();
+        self.doc.set_attr(id, "style", &text.join("; "));
+    }
+
+    /// Resize a `resize`-able element so its border box is `w` x `h` CSS px (along the axes it
+    /// allows), writing `width`/`height` to its inline style the way a grip drag does.
+    pub fn resize_to(&mut self, id: NodeId, w: f32, h: f32) {
+        let Some(mode) = self.resizable(id) else { return };
+        let Some(style) = self.style_of(id) else { return };
+        let Some(b) = self.layout_result.boxes.get(&(id as u64)).cloned() else { return };
+        let (rw, rh) = mode.axes();
+        let content_box = !matches!(style.box_sizing, rendrix_css::BoxSizing::BorderBox);
+        let extra_w = if content_box { b.border[1] + b.border[3] + b.padding[1] + b.padding[3] } else { 0.0 };
+        let extra_h = if content_box { b.border[0] + b.border[2] + b.padding[0] + b.padding[2] } else { 0.0 };
+        let fmt = |v: f32| format!("{}px", (v * 100.0).round() / 100.0);
+        if rw {
+            self.set_inline_property(id, "width", &fmt((w.max(RESIZE_GRIP + 2.0) - extra_w).max(0.0)));
+        }
+        if rh {
+            self.set_inline_property(id, "height", &fmt((h.max(RESIZE_GRIP + 2.0) - extra_h).max(0.0)));
+        }
+    }
+
     /// Topmost element under a viewport point, honouring clips, transforms, z-order and `pointer-events`.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         for h in self.hits.iter().rev() {
@@ -1063,6 +1234,13 @@ impl Engine {
     }
 
     pub fn cursor_at(&self, x: f32, y: f32) -> Cursor {
+        if let Some(g) = self.resize_grip_at(x, y) {
+            return match self.resizable(g).map(|r| r.axes()) {
+                Some((true, false)) => Cursor::EwResize,
+                Some((false, true)) => Cursor::NsResize,
+                _ => Cursor::NwseResize,
+            };
+        }
         let Some(mut n) = self.hit_test(x, y) else { return Cursor::Default };
         loop {
             if let Some(s) = self.style_of(n) {
@@ -1096,8 +1274,10 @@ impl Engine {
             let nx = (cx + dx).clamp(0.0, s.max_x);
             let ny = (cy + dy).clamp(0.0, s.max_y);
             if (nx, ny) != (cx, cy) {
+                self.scroll_anim.remove(&s.node);
                 self.scroll.borrow_mut().insert(s.node, (nx, ny));
                 self.force_repaint = true;
+                self.note_user_scroll(s.node);
                 return true;
             }
         }
@@ -1121,8 +1301,12 @@ impl Engine {
         let b = self.layout_result.boxes.get(&(id as u64))?;
         let r = self.rects.get(&id)?;
         let x = r[0] + b.border[3] + b.padding[3];
-        let y = r[1] + b.border[0] + b.padding[0];
+        let mut y = r[1] + b.border[0] + b.padding[0];
         let w = b.width - b.border[1] - b.border[3] - b.padding[1] - b.padding[3];
+        if self.doc.tag(id) == Some("input") {
+            let h = b.height - b.border[0] - b.border[2] - b.padding[0] - b.padding[2];
+            y += self.style_of(id).map(|s| single_line_offset(&s, h)).unwrap_or(0.0);
+        }
         Some((x, y, w))
     }
 
@@ -1145,12 +1329,26 @@ impl Engine {
     pub fn computed_value(&self, id: NodeId, name: &str) -> String {
         let Some(s) = self.style_of(id) else { return String::new() };
         let px = |v: f32| format!("{}px", (v * 1000.0).round() / 1000.0);
+        let clamp = |[lo, v, hi]: [rendrix_css::Lin; 3]| {
+            let t = |l: rendrix_css::Lin| match (l.pct, l.px) {
+                (p, x) if p == 0.0 => px(x),
+                (p, x) if x == 0.0 => format!("{p}%"),
+                (p, x) => format!("calc({p}% + {})", px(x)),
+            };
+            if lo.px == f32::NEG_INFINITY { format!("min({}, {})", t(v), t(hi)) }
+            else if hi.px == f32::INFINITY { format!("max({}, {})", t(lo), t(v)) }
+            else { format!("clamp({}, {}, {})", t(lo), t(v), t(hi)) }
+        };
         let dim = |d: rendrix_css::Dim| match d {
             rendrix_css::Dim::Auto => "auto".to_string(),
             rendrix_css::Dim::Px(v) => px(v),
             rendrix_css::Dim::Percent(p) => format!("{p}%"),
             rendrix_css::Dim::Calc(p, v) => format!("calc({p}% + {}px)", (v * 1000.0).round() / 1000.0),
             rendrix_css::Dim::FitContent => "fit-content".to_string(),
+            rendrix_css::Dim::Clamp(lo, v, hi) => clamp([lo, v, hi]),
+            rendrix_css::Dim::Blend(a, b, t) => {
+                format!("calc({} * {} + {t} * {})", 1.0 - t, clamp(a), clamp(b))
+            }
         };
         let color = |c: Color| {
             let (r, g, b) = ((c.r * 255.0).round(), (c.g * 255.0).round(), (c.b * 255.0).round());
@@ -1162,6 +1360,14 @@ impl Engine {
         };
         if let Some(v) = name.strip_prefix("--") {
             return s.custom.get(&format!("--{v}")).cloned().unwrap_or_default();
+        }
+        for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+            if name == format!("scroll-margin-{side}") {
+                return px(s.scroll_margin[i]);
+            }
+            if name == format!("scroll-padding-{side}") {
+                return dim(s.scroll_padding[i]);
+            }
         }
         // Compact 4-side shorthands like browsers (`margin: 10px` not `10px 10px 10px 10px`).
         let sides = |vals: [String; 4]| {
@@ -1235,6 +1441,15 @@ impl Engine {
             rendrix_css::Cursor::Help => "help",
             rendrix_css::Cursor::ColResize => "col-resize",
             rendrix_css::Cursor::RowResize => "row-resize",
+            rendrix_css::Cursor::EwResize => "ew-resize",
+            rendrix_css::Cursor::NsResize => "ns-resize",
+            rendrix_css::Cursor::NwseResize => "nwse-resize",
+            rendrix_css::Cursor::NeswResize => "nesw-resize",
+            rendrix_css::Cursor::ZoomIn => "zoom-in",
+            rendrix_css::Cursor::ZoomOut => "zoom-out",
+            rendrix_css::Cursor::Progress => "progress",
+            rendrix_css::Cursor::Copy => "copy",
+            rendrix_css::Cursor::None => "none",
         };
         let pointer_events = match s.pointer_events {
             rendrix_css::PointerEvents::Auto => "auto",
@@ -1298,6 +1513,11 @@ impl Engine {
             rendrix_css::BorderStyle::Dashed => "dashed",
             rendrix_css::BorderStyle::Dotted => "dotted",
             rendrix_css::BorderStyle::Double => "double",
+            rendrix_css::BorderStyle::Groove => "groove",
+            rendrix_css::BorderStyle::Ridge => "ridge",
+            rendrix_css::BorderStyle::Inset => "inset",
+            rendrix_css::BorderStyle::Outset => "outset",
+            rendrix_css::BorderStyle::Auto => "auto",
         };
         let object_fit = match s.object_fit {
             rendrix_css::ObjectFit::Fill => "fill",
@@ -1382,6 +1602,7 @@ impl Engine {
             }
             "box-sizing" => box_sizing.into(),
             "color" => color(s.color),
+            "color-scheme" => s.color_scheme.as_str().into(),
             "background-color" => color(s.background_color),
             "background" => color(s.background_color),
             "background-image" => {
@@ -1392,7 +1613,7 @@ impl Engine {
                         .iter()
                         .map(|img| match img {
                             rendrix_css::BackgroundImage::Url(u) => format!("url(\"{u}\")"),
-                            rendrix_css::BackgroundImage::LinearGradient { angle, stops } => {
+                            rendrix_css::BackgroundImage::LinearGradient { angle, stops, repeating, .. } => {
                                 let deg = angle * 180.0 / std::f32::consts::PI;
                                 let stops = stops
                                     .iter()
@@ -1405,9 +1626,9 @@ impl Engine {
                                     })
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                format!("linear-gradient({deg}deg, {stops})")
+                                format!("{}linear-gradient({deg}deg, {stops})", if *repeating { "repeating-" } else { "" })
                             }
-                            rendrix_css::BackgroundImage::RadialGradient { stops } => {
+                            rendrix_css::BackgroundImage::RadialGradient { stops, repeating, .. } | rendrix_css::BackgroundImage::ConicGradient { stops, repeating, .. } => {
                                 let stops = stops
                                     .iter()
                                     .map(|st| {
@@ -1419,20 +1640,38 @@ impl Engine {
                                     })
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                format!("radial-gradient({stops})")
+                                format!("{}{}-gradient({stops})", if *repeating { "repeating-" } else { "" }, if matches!(img, rendrix_css::BackgroundImage::ConicGradient { .. }) { "conic" } else { "radial" })
                             }
                         })
                         .collect::<Vec<_>>()
                         .join(", ")
                 }
             }
-            "background-repeat" => match s.background_repeat {
-                rendrix_css::BackgroundRepeat::Repeat => "repeat",
-                rendrix_css::BackgroundRepeat::NoRepeat => "no-repeat",
-                rendrix_css::BackgroundRepeat::RepeatX => "repeat-x",
-                rendrix_css::BackgroundRepeat::RepeatY => "repeat-y",
-            }
-            .into(),
+            "background-repeat" => s
+                .background_repeat
+                .iter()
+                .map(|r| match r {
+                    rendrix_css::BackgroundRepeat::Repeat => "repeat",
+                    rendrix_css::BackgroundRepeat::NoRepeat => "no-repeat",
+                    rendrix_css::BackgroundRepeat::RepeatX => "repeat-x",
+                    rendrix_css::BackgroundRepeat::RepeatY => "repeat-y",
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            "background-position" => s
+                .background_position
+                .iter()
+                .map(|(x, y)| {
+                    let d = |d: &rendrix_css::Dim| match d {
+                        rendrix_css::Dim::Px(v) => format!("{v}px"),
+                        rendrix_css::Dim::Percent(p) => format!("{p}%"),
+                        rendrix_css::Dim::Calc(p, v) => format!("calc({p}% + {v}px)"),
+                        _ => "0%".into(),
+                    };
+                    format!("{} {}", d(x), d(y))
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
             "box-shadow" => {
                 if s.box_shadow.is_empty() {
                     "none".into()
@@ -1566,15 +1805,13 @@ impl Engine {
             "border-bottom-right-radius" => dim(s.border_radius[2]),
             "border-bottom-left-radius" => dim(s.border_radius[3]),
             "outline-width" => px(s.outline_width),
-            "outline-style" => {
-                if s.outline_width <= 0.0 { "none".into() } else { "solid".into() }
-            }
+            "outline-style" => border_style(s.outline_style).into(),
             "outline-color" => color(s.outline_color),
             "outline-offset" => px(s.outline_offset),
             "outline" => format!(
                 "{} {} {}",
                 px(s.outline_width),
-                if s.outline_width <= 0.0 { "none" } else { "solid" },
+                border_style(s.outline_style),
                 color(s.outline_color),
             ),
             "z-index" => s.z_index.map(|z| z.to_string()).unwrap_or_else(|| "auto".into()),
@@ -1629,10 +1866,10 @@ impl Engine {
 ///
 /// Returns whether a text block's float wrap changed, in which case the caller has to lay the
 /// tree out once more (the wrap changes line widths, so heights and positions depend on it).
-fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
+fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult, image: &dyn Fn(&str) -> Option<ImageEntry>) -> bool {
     use rendrix_css::{Clear, Float};
 
-    fn adjust(parent: &mut LayoutNode, out: &mut LayoutResult) -> bool {
+    fn adjust(parent: &mut LayoutNode, out: &mut LayoutResult, image: &dyn Fn(&str) -> Option<ImageEntry>) -> bool {
         // Floats and clears only re-arrange a container's own children. When none of this
         // parent's children float or clear, the pass is a no-op for it: skip the child
         // collect + sort entirely (the per-parent sort was a whole-tree cost on every
@@ -1641,7 +1878,7 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
             c.style.float != Float::None || c.style.clear != Clear::None
         });
         if !relevant {
-            return parent.children.iter_mut().fold(false, |changed, c| adjust(c, out) || changed);
+            return parent.children.iter_mut().fold(false, |changed, c| adjust(c, out, image) || changed);
         }
         if let Some(pbox) = out.boxes.get(&parent.id).copied() {
             let cx = pbox.border[3] + pbox.padding[3];
@@ -1697,7 +1934,7 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
                 }
             }
         }
-        let mut changed = wrap_text_around_floats(parent, out);
+        let mut changed = wrap_text_around_floats(parent, out, image);
         // A block that only wrapped floats keeps the content height its in-flow children need,
         // even though the floats now sit beside them (browsers exclude floats from auto height).
         {
@@ -1722,12 +1959,12 @@ fn apply_float_clear(tree: &mut LayoutNode, out: &mut LayoutResult) -> bool {
             }
         }
         for c in &mut parent.children {
-            changed |= adjust(c, out);
+            changed |= adjust(c, out, image);
         }
         changed
     }
 
-    adjust(tree, out)
+    adjust(tree, out, image)
 }
 
 /// A placed float, in containing-block coordinates.
@@ -1780,18 +2017,50 @@ fn place_float(w: f32, h: f32, top: f32, side: rendrix_css::Float, placed: &[Flo
     (x, bottom)
 }
 
+/// Scan each bitmap once per float pass, sharing the silhouette across paragraphs.
+/// Row edges are fractions of image width and scale with the float's used size.
+struct FloatShape {
+    basic: rendrix_css::ClipPath,
+    rows: Option<Vec<Option<(f32, f32)>>>,
+}
+
+impl FloatShape {
+    fn new(style: &rendrix_css::ComputedStyle, image: &dyn Fn(&str) -> Option<ImageEntry>) -> Self {
+        let rows = style.shape_image.as_deref().and_then(image).map(|bitmap| {
+            let width = bitmap.width as usize;
+            let visible = |pixel: &[u8]| pixel[3] as f32 / 255.0 > style.shape_image_threshold;
+            bitmap.rgba.chunks_exact(width * 4).map(|row| {
+                let left = row.chunks_exact(4).position(visible)?;
+                let right = row.chunks_exact(4).rposition(visible)? + 1;
+                Some((left as f32 / width as f32, right as f32 / width as f32))
+            }).collect()
+        });
+        Self { basic: style.shape_outside.clone(), rows }
+    }
+
+    fn span(&self, w: f32, h: f32, y0: f32, y1: f32) -> Option<(f32, f32)> {
+        let Some(rows) = &self.rows else { return shape_span(&self.basic, w, h, y0, y1) };
+        if h <= 0.0 || y1 <= 0.0 || y0 >= h { return None; }
+        let first = (y0.max(0.0) / h * rows.len() as f32).floor() as usize;
+        let end = (y1.min(h) / h * rows.len() as f32).ceil() as usize;
+        rows[first..end].iter().flatten().copied()
+            .reduce(|(l, r), (x, y)| (l.min(x), r.max(y)))
+            .map(|(l, r)| (l * w, r * w))
+    }
+}
+
 /// Give the text inside a block that sits next to floats the exclusion bands its lines flow
 /// around, in paragraph coordinates. Only the `float: left | right` boxes of this block are
 /// considered (floats never reach across containing blocks), which is the common case: text after
 /// a floated image or callout in the same block.
-fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult) -> bool {
+fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult, image: &dyn Fn(&str) -> Option<ImageEntry>) -> bool {
     use rendrix_css::Float;
 
-    let floats: Vec<([f32; 2], f32, f32, Float)> = parent
+    let floats: Vec<([f32; 2], f32, f32, Float, FloatShape)> = parent
         .children
         .iter()
         .filter(|c| c.style.float != Float::None)
-        .filter_map(|c| out.boxes.get(&c.id).map(|b| ([b.x, b.y], b.width, b.height, c.style.float)))
+        .filter_map(|c| out.boxes.get(&c.id).map(|b| ([b.x, b.y], b.width, b.height, c.style.float, FloatShape::new(&c.style, image))))
         .collect();
     if floats.is_empty() {
         return false;
@@ -1803,9 +2072,50 @@ fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult) -> bool 
     changed
 }
 
+/// Horizontal extent of the part of a float shape intersecting a line box.
+fn shape_span(shape: &rendrix_css::ClipPath, w: f32, h: f32, y0: f32, y1: f32) -> Option<(f32, f32)> {
+    use rendrix_css::{ClipPath, Dim};
+    if y1 <= 0.0 || y0 >= h { return None; }
+    let x = |d: Dim| d.resolve(w).unwrap_or_default();
+    let y = |d: Dim| d.resolve(h).unwrap_or_default();
+    let ellipse = |cx: f32, cy: f32, rx: f32, ry: f32| {
+        if rx <= 0.0 || ry <= 0.0 { return None; }
+        let dy = (cy.clamp(y0, y1) - cy) / ry;
+        let dx = rx * (1.0 - dy * dy).max(0.0).sqrt();
+        (dx > 0.0).then_some((cx - dx, cx + dx))
+    };
+    let (l, r) = match shape {
+        ClipPath::None => (0.0, w),
+        ClipPath::Inset { top, right, bottom, left } => {
+            if y1 <= y(*top) || y0 >= h - y(*bottom) { return None; }
+            (x(*left), w - x(*right))
+        }
+        ClipPath::Circle { r, cx, cy } => {
+            let radius = r.resolve(w.hypot(h) / std::f32::consts::SQRT_2)?;
+            ellipse(x(*cx), y(*cy), radius, radius)?
+        }
+        ClipPath::Ellipse { rx, ry, cx, cy } => ellipse(x(*cx), y(*cy), x(*rx), y(*ry))?,
+        ClipPath::Polygon(points) => {
+            let (mut lo, mut hi) = (w, 0.0f32);
+            for (&(ax, ay), &(bx, by)) in points.iter().zip(points.iter().cycle().skip(1)) {
+                let (ax, ay, bx, by) = (x(ax), y(ay), x(bx), y(by));
+                if ay.max(by) < y0 || ay.min(by) > y1 { continue; }
+                for edge in [y0, y1] {
+                    let t = if ay == by { 0.0 } else { ((edge - ay) / (by - ay)).clamp(0.0, 1.0) };
+                    let pos = ax + t * (bx - ax);
+                    lo = lo.min(pos);
+                    hi = hi.max(pos);
+                }
+            }
+            (lo, hi)
+        }
+    };
+    (r.min(w) > l.max(0.0)).then_some((l.max(0.0), r.min(w)))
+}
+
 /// Apply the bands to every text node under `node`, accumulating offsets so the bands land in the
 /// text node's own paragraph coordinates.
-fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_css::Float)], out: &LayoutResult) -> bool {
+fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_css::Float, FloatShape)], out: &LayoutResult) -> bool {
     use rendrix_css::Float;
     use rendrix_layout::{FloatBand, FloatWrap};
 
@@ -1816,7 +2126,30 @@ fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_cs
     match &mut node.kind {
         rendrix_layout::LayoutKind::Text(content) => {
             let mut bands: Vec<FloatBand> = Vec::new();
-            for &([fx, fy], fw, fh, side) in floats {
+            let shaped = floats.iter().any(|f| f.4.rows.is_some() || f.4.basic != rendrix_css::ClipPath::None);
+            if shaped {
+                let line = content.container.line_height.resolve(content.container.font_size).max(1.0);
+                let end = floats.iter().map(|f| f.0[1] + f.2 - content_y).fold(0.0, f32::max);
+                // Include empty bands so a line above an inset shape cannot consume the paragraph.
+                let rows = ((end / line).ceil() as usize).min(4096);
+                for row in 0..rows {
+                    let top = row as f32 * line;
+                    let bottom = (row + 1) as f32 * line;
+                    let mut band = FloatBand { top, bottom, left: 0.0, right: 0.0 };
+                    for &([fx, fy], fw, fh, side, ref shape) in floats {
+                        let y = content_y + top - fy;
+                        if let Some((l, r)) = shape.span(fw, fh, y, y + line) {
+                            if side == Float::Left {
+                                band.left = band.left.max(fx + r - content_x);
+                            } else {
+                                band.right = band.right.max(content_x + b.width - fx - l);
+                            }
+                        }
+                    }
+                    bands.push(band);
+                }
+            }
+            for &([fx, fy], fw, fh, side, _) in floats.iter().filter(|_| !shaped) {
                 let top = fy - content_y;
                 let bottom = top + fh;
                 if bottom <= 0.0 {
@@ -1828,9 +2161,7 @@ fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_cs
                     bands.push(FloatBand { top: top.max(0.0), bottom, left, right });
                 }
             }
-            if bands.is_empty() {
-                return false;
-            }
+
             bands.sort_by(|a, b| a.top.total_cmp(&b.top));
             // Merge overlapping floats into non-overlapping bands: a line beside two floats gets the
             // wider of the two insets on each side.
@@ -1867,6 +2198,13 @@ fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_cs
     changed
 }
 
+/// Single-line text controls centre their line box vertically in the content box, as browsers
+/// do: a 34px-tall `<input>` with 14px text puts the text in the middle, not at the top.
+pub(crate) fn single_line_offset(style: &rendrix_css::ComputedStyle, content_h: f32) -> f32 {
+    let line = style.line_height.resolve(style.font_size);
+    ((content_h - line) * 0.5).max(0.0)
+}
+
 fn serialize_filter(ops: &[rendrix_css::FilterOp]) -> String {
     if ops.is_empty() {
         return "none".into();
@@ -1876,6 +2214,16 @@ fn serialize_filter(ops: &[rendrix_css::FilterOp]) -> String {
             rendrix_css::FilterOp::Blur(r) => format!("blur({}px)", (r * 1000.0).round() / 1000.0),
             rendrix_css::FilterOp::Brightness(b) => format!("brightness({b})"),
             rendrix_css::FilterOp::Grayscale(g) => format!("grayscale({g})"),
+            rendrix_css::FilterOp::Contrast(x) => format!("contrast({x})"),
+            rendrix_css::FilterOp::Saturate(x) => format!("saturate({x})"),
+            rendrix_css::FilterOp::Invert(x) => format!("invert({x})"),
+            rendrix_css::FilterOp::Sepia(x) => format!("sepia({x})"),
+            rendrix_css::FilterOp::Opacity(x) => format!("opacity({x})"),
+            rendrix_css::FilterOp::HueRotate(a) => format!("hue-rotate({}deg)", (a.to_degrees() * 1000.0).round() / 1000.0),
+            rendrix_css::FilterOp::DropShadow { dx, dy, sigma, color } => {
+                let c = |v: f32| (v * 255.0).round();
+                format!("drop-shadow(rgba({}, {}, {}, {}) {dx}px {dy}px {}px)", c(color.r), c(color.g), c(color.b), color.a, sigma * 2.0)
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")

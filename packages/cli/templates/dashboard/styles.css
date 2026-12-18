@@ -1,0 +1,20 @@
+/* App-specific layout. Look and feel come from ui/ (tokens, components and the theme):
+ * change the theme with `rendrix ui theme <name>`, or override tokens in :root below. */
+
+.chart { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: var(--space-2); }
+.chart-axis { display: flex; flex-direction: column; justify-content: space-between; height: 180px; padding-bottom: 18px; font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--text-3); text-align: right; }
+.chart-plot { position: relative; display: flex; flex-direction: column; gap: 6px; }
+.chart-plot .bars { position: relative; z-index: 1; height: 162px; gap: 6px; }
+.chart-plot .bars > span { opacity: 1; transition: background-color var(--dur-1) var(--ease); }
+.chart-plot .bars > span:hover { background: color-mix(in oklab, var(--accent) 80%, white); }
+.chart-grid { position: absolute; left: 0; right: 0; top: 0; height: 162px; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
+.chart-grid > i { display: block; height: 1px; background: var(--border); }
+.chart-x { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--text-3); }
+
+.split { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: var(--space-4); }
+.event { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; gap: var(--space-3); align-items: center; padding: var(--space-3) 0; border-bottom: var(--border-width) solid var(--border); }
+.event:last-child { border-bottom: 0; }
+.spark { display: flex; align-items: flex-end; gap: 2px; height: 22px; }
+.spark > i { display: block; width: 3px; border-radius: 1px; background: var(--text-3); }
+.spark.up > i:last-child { background: var(--success); }
+.spark.down > i:last-child { background: var(--danger); }

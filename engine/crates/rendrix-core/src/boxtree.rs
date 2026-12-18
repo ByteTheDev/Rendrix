@@ -7,7 +7,7 @@
 
 use crate::table::{self, TableSlots};
 use crate::Engine;
-use rendrix_css::{Align, ComputedStyle, Dim, Display, GridLine, RepeatCount, TableLayout, TextAlign, TrackItem, TrackSize, WhiteSpace};
+use rendrix_css::{Align, BorderCollapse, Direction, ListStylePosition, Position, ComputedStyle, Dim, Display, GridLine, RepeatCount, TableLayout, TextAlign, TrackItem, TrackSize, WhiteSpace};
 use rendrix_dom::{NodeId, NodeKind};
 use rendrix_layout::{InlineContent, InlineRun, LayoutKind, LayoutNode};
 use std::collections::{HashMap, HashSet};
@@ -15,6 +15,44 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub const ANON: u64 = 1 << 40;
+
+/// `text-indent`: a zero-width, non-breaking spacer run whose letter-spacing is the indent,
+/// placed before the block's first text, so the first line shifts and wraps around it.
+fn indent_first_line(style: &ComputedStyle, items: &mut Vec<Item>) {
+    let indent = match style.text_indent {
+        Dim::Px(p) => p,
+        Dim::Calc(0.0, p) => p,
+        _ => 0.0,
+    };
+    if indent == 0.0 {
+        return;
+    }
+    let mut at = None;
+    for (i, it) in items.iter().enumerate() {
+        match it {
+            Item::Run(r) if r.is_break || !r.text.trim().is_empty() => {
+                at = Some(i);
+                break;
+            }
+            // An in-flow block first: the first line is not this box's.
+            Item::Block(n) if !n.style.is_out_of_flow() => return,
+            Item::Atomic(_) => {
+                at = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(at) = at else { return };
+    let (node, base) = match &items[at] {
+        Item::Run(r) => (r.node, r.style.clone()),
+        _ => (0, Arc::new(ComputedStyle::inherit_from(style))),
+    };
+    let mut s = (*base).clone();
+    s.letter_spacing = indent;
+    s.text_decoration = Default::default();
+    items.insert(at, Item::Run(InlineRun { text: "\u{2060}".into(), style: Arc::new(s), node, is_break: false }));
+}
 
 pub(crate) fn anon_id(parent: u64, idx: u64) -> u64 {
     ANON | (parent << 8) | (idx & 0xff)
@@ -37,6 +75,13 @@ pub(crate) struct Builder<'a> {
     dirty: HashSet<NodeId>,
     /// Slot grids computed during this build.
     tables: HashMap<NodeId, Rc<TableSlots>>,
+    /// P1: ids of element boxes built fresh (not reused from `taken`) during a patch. Layout
+    /// treats each as dirty: a fresh box deep inside a rebuilt unit can hang under ancestors
+    /// whose own child lists and styles are unchanged, so the unit root alone is not enough.
+    fresh: Vec<u64>,
+    /// CSS counters in scope, outermost first: (name, value, the element whose children
+    /// the instance is scoped to).
+    counters: Vec<(String, i32, NodeId)>,
 }
 
 fn is_text_input(engine: &Engine, id: NodeId) -> bool {
@@ -45,10 +90,11 @@ fn is_text_input(engine: &Engine, id: NodeId) -> bool {
 
 impl<'a> Builder<'a> {
     pub fn new(engine: &'a Engine) -> Self {
-        Builder { engine, abs_stack: vec![Vec::new()], taken: HashMap::new(), dirty: HashSet::new(), tables: HashMap::new() }
+        Builder { engine, abs_stack: vec![Vec::new()], taken: HashMap::new(), dirty: HashSet::new(), tables: HashMap::new(), fresh: Vec::new(), counters: Vec::new() }
     }
 
     pub fn build_root(mut self) -> Option<LayoutNode> {
+        self.engine.counters_seen.set(false);
         let html = self.engine.doc.document_element()?;
         let mut node = self.build_box(html)?;
         // Fixed / viewport-level absolutes hang off the root.
@@ -88,10 +134,73 @@ impl<'a> Builder<'a> {
         if s.grid_template_columns.is_empty() {
             s.grid_template_columns = table::tracks(&self.table_slots(id).widths, s.table_layout, auto_width);
         }
+        if s.border_collapse == BorderCollapse::Collapse {
+            // Collapsed borders: cells touch, and the table's padding does not apply.
+            s.row_gap = Dim::Px(0.0);
+            s.column_gap = Dim::Px(0.0);
+            s.padding = [Dim::Px(0.0); 4];
+        } else if s.border_spacing != [0.0, 0.0] {
+            // `border-spacing` separates cells from each other and from the table's edge.
+            let [h, v] = s.border_spacing;
+            s.column_gap = Dim::Px(h);
+            s.row_gap = Dim::Px(v);
+            for (i, add) in [v, h, v, h].into_iter().enumerate() {
+                if let Dim::Px(p) = s.padding[i] {
+                    s.padding[i] = Dim::Px(p + add);
+                }
+            }
+        }
         if auto_width {
             s.width = Dim::FitContent;
         }
         Arc::new(s)
+    }
+
+    /// `border-collapse: collapse`: each cell overlaps the border it shares with the cell (or
+    /// table edge) on every side by the thinner of the two, so the shared line is as wide as
+    /// the wider border instead of both side by side. A later cell paints over an earlier
+    /// one, so its colour wins where they differ.
+    fn collapsed_margins(&mut self, table: NodeId, id: NodeId, style: &ComputedStyle, slots: &TableSlots) -> Option<[f32; 4]> {
+        let engine = self.engine;
+        let ts = engine.style_of(table)?;
+        if ts.border_collapse != BorderCollapse::Collapse {
+            return None;
+        }
+        let slot = *slots.cells.get(&id)?;
+        let bw = |n: NodeId, side: usize| engine.style_of(n).map(|st| st.border_width[side]).unwrap_or(0.0);
+        // Side order: top, right, bottom, left. The neighbour's opposite side is (side + 2) % 4.
+        let neighbour = |side: usize| -> Option<NodeId> {
+            let (r, c) = match side {
+                0 => (slot.row.checked_sub(1)?, slot.column),
+                1 => (slot.row, slot.column + slot.columns),
+                2 => (slot.row + slot.rows, slot.column),
+                _ => (slot.row, slot.column.checked_sub(1)?),
+            };
+            slots.occupant.get(&(r, c)).copied()
+        };
+        let edge = |side: usize| match side {
+            0 => slot.row == 0,
+            1 => slot.column + slot.columns >= slots.column_count,
+            2 => slot.row + slot.rows >= slots.row_count,
+            _ => slot.column == 0,
+        };
+        let mut m = [0.0f32; 4];
+        for side in 0..4 {
+            let own = style.border_width[side];
+            let other = if edge(side) {
+                ts.border_width[side]
+            } else if let Some(n) = neighbour(side) {
+                // Between two cells only one of them overlaps: the later one (bottom / right).
+                if side == 1 || side == 2 {
+                    continue;
+                }
+                bw(n, (side + 2) % 4)
+            } else {
+                continue;
+            };
+            m[side] = own.min(other);
+        }
+        (m != [0.0; 4]).then_some(m)
     }
 
     /// Adjust a cell or caption for its table: explicit placement when there are spans.
@@ -100,10 +209,26 @@ impl<'a> Builder<'a> {
         let slots = self.table_slots(table);
         // A single-column cell's width belongs to its column (see `table::tracks`).
         let sized = style.display == Display::TableCell && style.width != Dim::Auto && slots.cells.get(&id).is_some_and(|c| c.columns == 1);
-        if !slots.spanned && !sized {
+        let collapse = if style.display == Display::TableCell { self.collapsed_margins(table, id, style, &slots) } else { None };
+        // `vertical-align: middle/bottom` on a cell: the cell still fills its row; its content
+        // is centred or bottom-aligned inside it, as a column flex container.
+        let valign = match style.vertical_align {
+            rendrix_css::VerticalAlign::Middle if style.display == Display::TableCell => Some(Align::Center),
+            rendrix_css::VerticalAlign::Bottom if style.display == Display::TableCell => Some(Align::FlexEnd),
+            _ => None,
+        };
+        if !slots.spanned && !sized && collapse.is_none() && valign.is_none() {
             return None;
         }
         let mut s = (**style).clone();
+        if let Some(a) = valign {
+            s.display = Display::Flex;
+            s.flex_direction = rendrix_css::FlexDirection::Column;
+            s.justify_content = a;
+        }
+        if let Some(m) = collapse {
+            s.margin = m.map(|v| Dim::Px(-v));
+        }
         if sized {
             s.width = Dim::Auto;
         }
@@ -168,6 +293,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        self.fresh.push(id as u64);
         self.build_box(id)
     }
 
@@ -353,7 +479,9 @@ impl<'a> Builder<'a> {
                 let container = Arc::new(container);
                 let (text, run_style) = if value.is_empty() {
                     let mut ph = (*container).clone();
-                    ph.color = rendrix_css::Color::rgba(0.46, 0.46, 0.46, 1.0);
+                    // Placeholder: the field's own text colour, faded (like browsers'
+                    // `::placeholder` default), so it suits light and dark themes alike.
+                    ph.color = style.color.with_alpha_mul(0.5);
                     (doc.get_attr(id, "placeholder").unwrap_or("").to_string(), Arc::new(ph))
                 } else if ty == "password" {
                     ("•".repeat(value.chars().count()), container.clone())
@@ -377,7 +505,9 @@ impl<'a> Builder<'a> {
                 let value = doc.value(id);
                 let (text, rs) = if value.is_empty() {
                     let mut ph = (**style).clone();
-                    ph.color = rendrix_css::Color::rgba(0.46, 0.46, 0.46, 1.0);
+                    // Placeholder: the field's own text colour, faded (like browsers'
+                    // `::placeholder` default), so it suits light and dark themes alike.
+                    ph.color = style.color.with_alpha_mul(0.5);
                     (doc.get_attr(id, "placeholder").unwrap_or("").to_string(), Arc::new(ph))
                 } else {
                     (value, style.clone())
@@ -399,9 +529,14 @@ impl<'a> Builder<'a> {
 
     fn push_generated(&mut self, parent: NodeId, before: bool, flex: bool, items: &mut Vec<Item>) {
         let Some(ps) = self.engine.pseudo_style_of(parent, before) else { return };
-        let Some(text) = ps.content.clone() else { return };
+        let Some(mut text) = ps.content.clone() else { return };
         if ps.display == Display::None {
             return;
+        }
+        // The pseudo-element's own counter operations, scoped to its element.
+        self.counter_ops(parent, &ps);
+        if text.contains(rendrix_css::COUNTER_OPEN) {
+            text = self.resolve_counters(&text);
         }
         let run = InlineRun { text, style: ps.clone(), node: parent as u64, is_break: false };
         if !flex && matches!(ps.display, Display::Inline) {
@@ -413,24 +548,104 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Apply `counter-reset`, `-increment` and `-set` for an element or pseudo-element, in that order.
+    /// Instances it creates are scoped to the children of `scope`.
+    fn counter_ops(&mut self, scope: NodeId, s: &ComputedStyle) {
+        if s.counter_reset.is_empty() && s.counter_increment.is_empty() && s.counter_set.is_empty() {
+            return;
+        }
+        self.engine.counters_seen.set(true);
+        for (name, v) in &s.counter_reset {
+            self.counters.push((name.clone(), *v, scope));
+        }
+        for (name, v) in &s.counter_increment {
+            match self.counters.iter_mut().rev().find(|c| c.0 == *name) {
+                Some(c) => c.1 += v,
+                None => self.counters.push((name.clone(), *v, scope)),
+            }
+        }
+        for (name, v) in &s.counter_set {
+            match self.counters.iter_mut().rev().find(|c| c.0 == *name) {
+                Some(c) => c.1 = *v,
+                None => self.counters.push((name.clone(), *v, scope)),
+            }
+        }
+    }
+
+    /// Replace `counter()` / `counters()` placeholders with the values now in scope.
+    fn resolve_counters(&self, text: &str) -> String {
+        use rendrix_css::{COUNTER_CLOSE, COUNTER_OPEN, COUNTER_SEP};
+        self.engine.counters_seen.set(true);
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(i) = rest.find(COUNTER_OPEN) {
+            out.push_str(&rest[..i]);
+            let after = &rest[i + COUNTER_OPEN.len_utf8()..];
+            let Some(end) = after.find(COUNTER_CLOSE) else { break };
+            let body = &after[..end];
+            rest = &after[end + COUNTER_CLOSE.len_utf8()..];
+            let (all, body) = match body.strip_prefix('*') {
+                Some(b) => (true, b),
+                None => (false, body),
+            };
+            let mut parts = body.split(COUNTER_SEP);
+            let (name, sep, style) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or("decimal"));
+            let ty = rendrix_css::ListStyleType::parse(style).unwrap_or(rendrix_css::ListStyleType::Decimal);
+            let vals: Vec<i32> = self.counters.iter().filter(|c| c.0 == name).map(|c| c.1).collect();
+            if all {
+                let shown: Vec<String> = if vals.is_empty() { vec![ty.format(0)] } else { vals.iter().map(|v| ty.format(*v)).collect() };
+                out.push_str(&shown.join(sep));
+            } else {
+                out.push_str(&ty.format(vals.last().copied().unwrap_or(0)));
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn collect(&mut self, parent: NodeId, parent_style: &Arc<ComputedStyle>, flex: bool, items: &mut Vec<Item>) {
+        self.counter_ops(self.engine.doc.parent(parent).unwrap_or(parent), parent_style);
+        self.collect_inner(parent, parent_style, flex, items);
+        // Counters created by this element's children go out of scope with it.
+        self.counters.retain(|c| c.2 != parent);
+    }
+
+    fn collect_inner(&mut self, parent: NodeId, parent_style: &Arc<ComputedStyle>, flex: bool, items: &mut Vec<Item>) {
         let engine = self.engine;
         let doc = &engine.doc;
         self.push_generated(parent, true, flex, items);
         // List marker.
         if doc.tag(parent) == Some("li") && !parent_style.list_style_none {
             if let Some(list) = doc.parent(parent) {
-                let marker = match doc.tag(list) {
+                let ordinal = match doc.tag(list) {
                     Some("ol") => {
                         let start: i32 = doc.get_attr(list, "start").and_then(|s| s.parse().ok()).unwrap_or(1);
                         let idx = doc.child_elements(list).take_while(|c| *c != parent).filter(|c| doc.tag(*c) == Some("li")).count() as i32;
-                        Some(format!("{}. ", start + idx))
+                        let reversed = doc.has_attr(list, "reversed");
+                        let value: Option<i32> = doc.get_attr(parent, "value").and_then(|s| s.parse().ok());
+                        Some(value.unwrap_or(if reversed { start - idx } else { start + idx }))
                     }
-                    Some("ul") | Some("menu") => Some("\u{2022} ".to_string()),
+                    Some("ul") | Some("menu") => Some(doc.child_elements(list).take_while(|c| *c != parent).filter(|c| doc.tag(*c) == Some("li")).count() as i32 + 1),
                     _ => None,
                 };
-                if let Some(m) = marker {
-                    items.push(Item::Run(InlineRun { text: m, style: parent_style.clone(), node: parent as u64, is_break: false }));
+                if let Some(m) = ordinal.and_then(|n| parent_style.list_style_type.marker(n)) {
+                    if parent_style.list_style_position == ListStylePosition::Inside || flex {
+                        items.push(Item::Run(InlineRun { text: m, style: parent_style.clone(), node: parent as u64, is_break: false }));
+                    } else {
+                        // An outside marker hangs in the item's start gutter, top-aligned with its first line.
+                        let mut ms = ComputedStyle::inherit_from(parent_style);
+                        ms.display = Display::Block;
+                        ms.position = Position::Absolute;
+                        ms.white_space = WhiteSpace::Pre;
+                        ms.text_align = TextAlign::Right;
+                        let rtl = parent_style.direction == Direction::Rtl;
+                        let auto = Dim::Auto;
+                        ms.inset = [parent_style.padding[0], if rtl { auto } else { Dim::Percent(100.0) }, auto, if rtl { Dim::Percent(100.0) } else { auto }];
+                        let ms = Arc::new(ms);
+                        let run = InlineRun { text: m, style: ms.clone(), node: parent as u64, is_break: false };
+                        let content = Arc::new(InlineContent::new(vec![run], ms.clone()));
+                        items.push(Item::Block(LayoutNode { id: anon_id(parent as u64, 252), style: ms, kind: LayoutKind::Text(content), children: vec![] }));
+                    }
                 }
             }
         }
@@ -482,7 +697,20 @@ impl<'a> Builder<'a> {
                     if inline_flow {
                         self.collect(c, &cs, false, items);
                     } else if matches!(cs.display, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid) {
-                        if let Some(n) = self.build_box_cached(c) {
+                        if let Some(mut n) = self.build_box_cached(c) {
+                            // Atomic inlines sit in a centred flex row; `vertical-align` picks
+                            // their own cross-axis placement in it.
+                            let align = match cs.vertical_align {
+                                rendrix_css::VerticalAlign::Top | rendrix_css::VerticalAlign::TextTop => Some(Align::FlexStart),
+                                rendrix_css::VerticalAlign::Bottom | rendrix_css::VerticalAlign::TextBottom => Some(Align::FlexEnd),
+                                rendrix_css::VerticalAlign::Middle => Some(Align::Center),
+                                _ => None,
+                            };
+                            if let Some(a) = align {
+                                let mut s = (*n.style).clone();
+                                s.align_self = a;
+                                n.style = Arc::new(s);
+                            }
                             items.push(Item::Atomic(n));
                         }
                     } else if let Some(n) = self.build_box_cached(c) {
@@ -528,6 +756,8 @@ impl<'a> Builder<'a> {
             return (LayoutKind::Box, children);
         }
 
+        let mut items = items;
+        indent_first_line(style, &mut items);
         let has_block = items.iter().any(|i| matches!(i, Item::Block(_)));
         let has_atomic = items.iter().any(|i| matches!(i, Item::Atomic(_)));
         if !has_block && !has_atomic {
@@ -801,6 +1031,10 @@ fn needs_table_rebuild(engine: &Engine, old_root: &LayoutNode, id: NodeId) -> bo
         return false;
     }
     let Some(t) = table::owning_table(engine, id) else { return false };
+    // A collapsed cell's margins depend on its neighbours' borders.
+    if engine.style_of(t).is_some_and(|ts| ts.border_collapse == rendrix_css::BorderCollapse::Collapse) {
+        return true;
+    }
     let slots = TableSlots::build(engine, t);
     if slots.spanned {
         return true;
@@ -873,6 +1107,11 @@ pub(crate) fn patch_tree(engine: &Engine, old_root: &mut LayoutNode, dirty_ids: 
 /// the changed subtrees (a dirty DOM node may be `display: contents` / pseudo / table internal
 /// and have no box of its own, in which case its containing unit is the real change site).
 pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, dirty_ids: &[NodeId]) -> (bool, Vec<u64>) {
+    // Counter values depend on everything before a box in document order, so a document
+    // that uses them always rebuilds whole.
+    if engine.counters_seen.get() {
+        return (false, Vec::new());
+    }
     // Resolve dirty DOM nodes to rebuild units (innermost candidate present in the old tree),
     // dropping units nested inside another unit.
     let mut units: Vec<NodeId> = Vec::new();
@@ -926,12 +1165,13 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
         } else {
             return (false, Vec::new()); // unit not in the old tree: full rebuild
         }
-        let mut builder = Builder { engine, abs_stack: vec![Vec::new()], taken: std::mem::take(&mut pool), dirty: dirty.clone(), tables: HashMap::new() };
+        let mut builder = Builder { engine, abs_stack: vec![Vec::new()], taken: std::mem::take(&mut pool), dirty: dirty.clone(), counters: Vec::new(), tables: HashMap::new(), fresh: Vec::new() };
         let rebuilt = builder.build_box_cached(u);
         if !builder.abs_stack[0].is_empty() {
             return (false, Vec::new()); // escaping out-of-flow boxes: full rebuild re-hangs them
         }
         pool = std::mem::take(&mut builder.taken);
+        let fresh = std::mem::take(&mut builder.fresh);
         match rebuilt {
             Some(node) => {
                 if old_root.id == u as u64 {
@@ -941,8 +1181,10 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
                 } else {
                     return (false, Vec::new());
                 }
-                // This box id is a real box in the new tree; Taffy must re-sync its subtree.
+                // This box id is a real box in the new tree; Taffy must re-sync its subtree,
+                // and every box rebuilt inside it (see `Builder::fresh`).
                 rebuilt_units.push(u as u64);
+                rebuilt_units.extend(fresh.into_iter().filter(|f| *f != u as u64));
             }
             None => {
                 // The whole unit is now `display: none`: drop it.
