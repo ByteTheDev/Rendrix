@@ -1327,21 +1327,25 @@ impl Engine {
     pub fn computed_value(&self, id: NodeId, name: &str) -> String {
         let Some(s) = self.style_of(id) else { return String::new() };
         let px = |v: f32| format!("{}px", (v * 1000.0).round() / 1000.0);
+        let clamp = |[lo, v, hi]: [rendrix_css::Lin; 3]| {
+            let t = |l: rendrix_css::Lin| match (l.pct, l.px) {
+                (p, x) if p == 0.0 => px(x),
+                (p, x) if x == 0.0 => format!("{p}%"),
+                (p, x) => format!("calc({p}% + {})", px(x)),
+            };
+            if lo.px == f32::NEG_INFINITY { format!("min({}, {})", t(v), t(hi)) }
+            else if hi.px == f32::INFINITY { format!("max({}, {})", t(lo), t(v)) }
+            else { format!("clamp({}, {}, {})", t(lo), t(v), t(hi)) }
+        };
         let dim = |d: rendrix_css::Dim| match d {
             rendrix_css::Dim::Auto => "auto".to_string(),
             rendrix_css::Dim::Px(v) => px(v),
             rendrix_css::Dim::Percent(p) => format!("{p}%"),
             rendrix_css::Dim::Calc(p, v) => format!("calc({p}% + {}px)", (v * 1000.0).round() / 1000.0),
             rendrix_css::Dim::FitContent => "fit-content".to_string(),
-            rendrix_css::Dim::Clamp(lo, v, hi) => {
-                let t = |l: rendrix_css::Lin| match (l.pct, l.px) {
-                    (p, x) if p == 0.0 => px(x),
-                    (p, x) if x == 0.0 => format!("{p}%"),
-                    (p, x) => format!("calc({p}% + {})", px(x)),
-                };
-                if lo.px == f32::NEG_INFINITY { format!("min({}, {})", t(v), t(hi)) }
-                else if hi.px == f32::INFINITY { format!("max({}, {})", t(lo), t(v)) }
-                else { format!("clamp({}, {}, {})", t(lo), t(v), t(hi)) }
+            rendrix_css::Dim::Clamp(lo, v, hi) => clamp([lo, v, hi]),
+            rendrix_css::Dim::Blend(a, b, t) => {
+                format!("calc({} * {} + {t} * {})", 1.0 - t, clamp(a), clamp(b))
             }
         };
         let color = |c: Color| {

@@ -2087,7 +2087,7 @@ fn parse_font_size(v: &str, pcx: &LengthContext, parent_size: f32) -> Option<f32
     match parse_length(v, pcx)? {
         Dim::Px(p) if p >= 0.0 => Some(p),
         Dim::Percent(p) if p >= 0.0 => Some(parent_size * p / 100.0),
-        d @ (Dim::Calc(..) | Dim::Clamp(..)) => d.resolve(parent_size).filter(|r| *r >= 0.0),
+        d @ (Dim::Calc(..) | Dim::Clamp(..) | Dim::Blend(..)) => d.resolve(parent_size).filter(|r| *r >= 0.0),
         _ => None,
     }
 }
@@ -2112,7 +2112,7 @@ fn parse_line_height(v: &str, cx: &LengthContext) -> Option<LineHeight> {
     match parse_length(v, cx)? {
         Dim::Px(p) if p >= 0.0 => Some(LineHeight::Px(p)),
         Dim::Percent(p) if p >= 0.0 => Some(LineHeight::Px(cx.font_size * p / 100.0)),
-        d @ (Dim::Calc(..) | Dim::Clamp(..)) => d.resolve(cx.font_size).filter(|r| *r >= 0.0).map(LineHeight::Px),
+        d @ (Dim::Calc(..) | Dim::Clamp(..) | Dim::Blend(..)) => d.resolve(cx.font_size).filter(|r| *r >= 0.0).map(LineHeight::Px),
         _ => None,
     }
 }
@@ -2150,7 +2150,7 @@ fn parse_track(t: &str, cx: &LengthContext) -> Option<TrackSize> {
         Dim::Percent(p) => Some(TrackSize::Percent(p)),
         Dim::Auto => Some(TrackSize::Auto),
         // Mixed calc()/min()/max()/clamp() resolve in layout against the container size.
-        d @ (Dim::Calc(..) | Dim::Clamp(..)) => Some(TrackSize::Calc(d)),
+        d @ (Dim::Calc(..) | Dim::Clamp(..) | Dim::Blend(..)) => Some(TrackSize::Calc(d)),
         Dim::FitContent => None,
     }
 }

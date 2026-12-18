@@ -755,7 +755,7 @@ impl TaffyEngine {
 // ---------------------------------------------------------------------------------------------
 
 fn is_layout_calc(d: Dim) -> bool {
-    matches!(d, Dim::Calc(..) | Dim::Clamp(..))
+    d.is_calc()
 }
 
 pub fn has_calc_in_style(s: &css::ComputedStyle) -> bool {
@@ -803,7 +803,7 @@ fn has_calc_in_tree(n: &LayoutNode) -> bool {
 fn resolve_calc_dim(d: Dim, basis: f32) -> Dim {
     match d {
         Dim::Calc(p, px) => Dim::Px(basis * p / 100.0 + px),
-        Dim::Clamp(..) => Dim::Px(d.resolve(basis).unwrap_or(0.0)),
+        Dim::Clamp(..) | Dim::Blend(..) => Dim::Px(d.resolve(basis).unwrap_or(0.0)),
         d => d,
     }
 }
@@ -915,7 +915,7 @@ fn dim(d: Dim) -> Dimension {
         // pass resolves it to px against the containing-block size (see `layout`).
         Dim::Calc(p, _) => Dimension::percent(p / 100.0),
         // Mixed min()/max()/clamp(): the middle term for the first pass, exact in the second.
-        Dim::Clamp(_, v, _) => if v.pct != 0.0 { Dimension::percent(v.pct / 100.0) } else { Dimension::length(v.px) },
+        Dim::Clamp(_, v, _) | Dim::Blend([_, v, _], _, _) => if v.pct != 0.0 { Dimension::percent(v.pct / 100.0) } else { Dimension::length(v.px) },
         // Shrink-to-fit: the width is measured after the first pass and pinned as px (see
         // `TaffyEngine::resolve_fit_content`); the initial pass lays it out as `auto`.
         Dim::FitContent => Dimension::auto(),
@@ -928,7 +928,7 @@ fn lpa(d: Dim) -> LengthPercentageAuto {
         Dim::Px(v) => LengthPercentageAuto::length(v),
         Dim::Percent(p) => LengthPercentageAuto::percent(p / 100.0),
         Dim::Calc(p, _) => LengthPercentageAuto::percent(p / 100.0),
-        Dim::Clamp(_, v, _) => if v.pct != 0.0 { LengthPercentageAuto::percent(v.pct / 100.0) } else { LengthPercentageAuto::length(v.px) },
+        Dim::Clamp(_, v, _) | Dim::Blend([_, v, _], _, _) => if v.pct != 0.0 { LengthPercentageAuto::percent(v.pct / 100.0) } else { LengthPercentageAuto::length(v.px) },
         // A fit-content size resolves to px before the box is asked for an inset value.
         Dim::FitContent => LengthPercentageAuto::auto(),
     }
@@ -940,7 +940,7 @@ fn lp(d: Dim) -> LengthPercentage {
         Dim::Px(v) => LengthPercentage::length(v),
         Dim::Percent(p) => LengthPercentage::percent(p / 100.0),
         Dim::Calc(p, _) => LengthPercentage::percent(p / 100.0),
-        Dim::Clamp(_, v, _) => if v.pct != 0.0 { LengthPercentage::percent(v.pct / 100.0) } else { LengthPercentage::length(v.px) },
+        Dim::Clamp(_, v, _) | Dim::Blend([_, v, _], _, _) => if v.pct != 0.0 { LengthPercentage::percent(v.pct / 100.0) } else { LengthPercentage::length(v.px) },
         Dim::FitContent => LengthPercentage::length(0.0),
     }
 }

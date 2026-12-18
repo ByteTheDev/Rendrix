@@ -868,3 +868,21 @@ fn curved_motion_and_closed_paths_support_fixed_rotation_and_wrapping() {
     assert_eq!(e.hit_test(120.0, 132.0), Some(by_id(&e, "curve")));
     assert_eq!(e.hit_test(22.0, 110.0), Some(by_id(&e, "loop")));
 }
+
+#[test]
+fn clamp_motion_resolves_each_endpoint_before_interpolating() {
+    let mut e = engine(
+        r#"<div id="bar"></div>"#,
+        "body{margin:0} div{height:20px;width:clamp(180px,25%,300px);transition:width 1s linear}
+         .wide{width:clamp(100px,90%,320px)}",
+        400.0, 200.0,
+    );
+    let bar = by_id(&e, "bar");
+    e.doc.set_attr(bar, "class", "wide");
+    e.update(1.0);
+    e.update(1.25);
+    assert!(near(rect(&mut e, "bar")[2], 215.0));
+    e.set_viewport(1000.0, 200.0, 1.0);
+    e.update(1.5);
+    assert!(near(rect(&mut e, "bar")[2], 285.0));
+}

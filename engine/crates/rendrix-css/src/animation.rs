@@ -272,6 +272,13 @@ pub fn lerp_dim(a: Dim, b: Dim, t: f32) -> Dim {
             if let (Some(x), Some(y)) = (Lin::of(a), Lin::of(b)) {
                 return Dim::Calc(lerp(x.pct, y.pct, t), lerp(x.px, y.px, t));
             }
+            let terms = |d| match d {
+                Dim::Clamp(lo, v, hi) => Some([lo, v, hi]),
+                _ => Lin::of(d).map(|v| [Lin::NEG_INF, v, Lin::INF]),
+            };
+            if let (Some(x), Some(y)) = (terms(a), terms(b)) {
+                return Dim::Blend(x, y, t);
+            }
             if t < 0.5 {
                 a
             } else {

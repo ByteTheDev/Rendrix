@@ -18,6 +18,8 @@ pub enum Dim {
     /// `clamp(-inf, a, b)` and `max(a, b)` is `clamp(a, b, +inf)`. Resolved against the
     /// containing block like [`Dim::Calc`].
     Clamp(Lin, Lin, Lin),
+    /// Evaluate each endpoint against the same live basis before blending.
+    Blend([Lin; 3], [Lin; 3], f32),
 }
 
 /// A linear length term: `pct`% of the basis plus `px` (which may be infinite for "no bound").
@@ -56,6 +58,11 @@ impl Dim {
             Dim::Px(v) => Some(v),
             Dim::Percent(p) => Some(basis * p / 100.0),
             Dim::Calc(p, px) => Some(basis * p / 100.0 + px),
+            Dim::Blend(a, b, t) => {
+                let eval = |[lo, v, hi]: [Lin; 3]| v.resolve(basis).min(hi.resolve(basis)).max(lo.resolve(basis));
+                let start = eval(a);
+                Some(start + (eval(b) - start) * t)
+            }
             Dim::Clamp(lo, v, hi) => Some(v.resolve(basis).min(hi.resolve(basis)).max(lo.resolve(basis))),
         }
     }
@@ -73,7 +80,7 @@ impl Dim {
     }
     /// True when this value came from a mixed `calc()` and needs a containing-block basis.
     pub fn is_calc(self) -> bool {
-        matches!(self, Dim::Calc(..) | Dim::Clamp(..))
+        matches!(self, Dim::Calc(..) | Dim::Clamp(..) | Dim::Blend(..))
     }
 }
 
