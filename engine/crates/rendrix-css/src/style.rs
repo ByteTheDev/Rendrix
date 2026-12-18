@@ -1006,6 +1006,7 @@ pub struct ComputedStyle {
     pub text_shadow: Vec<Shadow>,
     pub filter: Vec<FilterOp>,
     pub backdrop_filter: Vec<FilterOp>,
+    pub shape_outside: ClipPath,
     pub clip_path: ClipPath,
     /// `mask-image: url(...)` (alpha masking; see paint). `None` = no mask.
     pub mask_image: Option<String>,
@@ -1239,6 +1240,7 @@ impl Default for ComputedStyle {
             text_shadow: Vec::new(),
             filter: Vec::new(),
             backdrop_filter: Vec::new(),
+            shape_outside: ClipPath::None,
             clip_path: ClipPath::None,
             mask_image: None,
             transform: Vec::new(),
@@ -1419,6 +1421,7 @@ impl ComputedStyle {
             && self.position_area == other.position_area
             && self.position_try == other.position_try
             && self.float == other.float
+            && self.shape_outside == other.shape_outside
             && self.clear == other.clear
             && self.overflow_x == other.overflow_x
             && self.overflow_y == other.overflow_y

@@ -185,7 +185,9 @@ Do not report a design as finished from the code alone.
   `mask-size`, `mask-position` and `mask-repeat`. For a hover effect, transition `box-shadow`
   from `none` to a layered shadow. Keep filter functions in the same order across states
   so `filter` and `backdrop-filter` interpolate smoothly.
-* **Floats** wrap as rectangles. Rendrix does not yet support `shape-outside`.
+* **Editorial layouts.** Use `float: left; shape-outside: circle(50%)` on a square portrait
+  to wrap text around its outline. Use `clip-path` to crop the image itself. Explicit-radius
+  ellipses, polygons and insets also work as float shapes.
 * **Scroll columns:** a flex column that scrolls needs `min-height: 0` on itself, and its direct children
   `flex-shrink: 0`. Otherwise children shrink to fit instead of overflowing.
 * **Negative margins with `flex-shrink: 0`** can mis-size the row (overlapping avatars): keep `flex-shrink: 1`

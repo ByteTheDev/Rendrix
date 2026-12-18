@@ -812,3 +812,27 @@ fn text_shadow_blurs_only_the_shadow_glyphs() {
         r > 245 && g < 250
     })));
 }
+
+#[test]
+fn shape_outside_changes_line_insets_on_both_sides() {
+    for (side, shape, first, middle) in [
+        ("left", "circle(50%)", 90.0, 100.0),
+        ("right", "ellipse(50% 50%)", 90.0, 100.0),
+        ("left", "polygon(0 0,100% 0,0 100%)", 100.0, 60.0),
+        ("right", "inset(20px 0 0 30px)", 0.0, 70.0),
+    ] {
+        let css = format!("body{{margin:0;line-height:20px}} #f{{width:100px;height:100px;float:{side};shape-outside:{shape}}}");
+        let e = engine(r#"<div id="f"></div><div>Some text flows around the float.</div>"#, &css, 320.0, 220.0);
+        let wrap = e.display_list().items.iter().find_map(|i| match i {
+            rendrix_gfx::Item::Text(t) => t.content.float_wrap.as_ref(),
+            _ => None,
+        }).unwrap();
+        let inset = |y| {
+            let (l, r) = wrap.insets_at(y);
+            if side == "left" { l } else { r }
+        };
+        assert!(near(inset(0.0), first), "{shape}: {wrap:?}");
+        assert!(near(inset(40.0), middle), "{shape}: {wrap:?}");
+        assert_eq!(inset(100.0), 0.0);
+    }
+}

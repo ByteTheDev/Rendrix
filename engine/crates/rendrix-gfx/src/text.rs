@@ -1120,17 +1120,15 @@ impl TextSystem {
     /// line boxes next to a float. Slices are cut on visual-line boundaries, and the composite
     /// carries per-slice byte ranges so caret, hit and selection stay exact.
     fn build_wrapped(&mut self, content: &InlineContent, width: f32, wrap: &FloatWrap) -> Rc<Paragraph> {
-        /// Guard against a float profile that never advances the text (a degenerate band).
-        const MAX_SLICES: usize = 64;
+        // Each slice must advance the byte offset (checked below).
         let text = content_text(content);
         let mut glyphs: Vec<GlyphInfo> = Vec::new();
-        let mut slices = 0usize;
         let mut segments: Vec<Segment> = Vec::new();
         let mut y = 0.0f32;
         let mut max_w = 0.0f32;
         let mut line_count = 0usize;
         let mut offset = 0usize;
-        while offset < text.len() && slices < MAX_SLICES {
+        while offset < text.len() {
             let (left, right) = wrap.insets_at(y);
             let avail = (width - left - right).max(1.0);
             let sub = slice_content(content, offset);
@@ -1170,7 +1168,6 @@ impl TextSystem {
                 segments.push(Segment { x: s.x + left, line_y: s.line_y + y, line_top: s.line_top + y, line_height: s.line_height, run: s.run, w: s.w });
             }
             line_count += kept;
-            slices += 1;
             y += cut_y;
             if last || end <= offset {
                 break;

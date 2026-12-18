@@ -2018,11 +2018,11 @@ fn place_float(w: f32, h: f32, top: f32, side: rendrix_css::Float, placed: &[Flo
 fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult) -> bool {
     use rendrix_css::Float;
 
-    let floats: Vec<([f32; 2], f32, f32, Float)> = parent
+    let floats: Vec<([f32; 2], f32, f32, Float, rendrix_css::ClipPath)> = parent
         .children
         .iter()
         .filter(|c| c.style.float != Float::None)
-        .filter_map(|c| out.boxes.get(&c.id).map(|b| ([b.x, b.y], b.width, b.height, c.style.float)))
+        .filter_map(|c| out.boxes.get(&c.id).map(|b| ([b.x, b.y], b.width, b.height, c.style.float, c.style.shape_outside.clone())))
         .collect();
     if floats.is_empty() {
         return false;
@@ -2034,9 +2034,50 @@ fn wrap_text_around_floats(parent: &mut LayoutNode, out: &LayoutResult) -> bool 
     changed
 }
 
+/// Horizontal extent of the part of a float shape intersecting a line box.
+fn shape_span(shape: &rendrix_css::ClipPath, w: f32, h: f32, y0: f32, y1: f32) -> Option<(f32, f32)> {
+    use rendrix_css::{ClipPath, Dim};
+    if y1 <= 0.0 || y0 >= h { return None; }
+    let x = |d: Dim| d.resolve(w).unwrap_or_default();
+    let y = |d: Dim| d.resolve(h).unwrap_or_default();
+    let ellipse = |cx: f32, cy: f32, rx: f32, ry: f32| {
+        if rx <= 0.0 || ry <= 0.0 { return None; }
+        let dy = (cy.clamp(y0, y1) - cy) / ry;
+        let dx = rx * (1.0 - dy * dy).max(0.0).sqrt();
+        (dx > 0.0).then_some((cx - dx, cx + dx))
+    };
+    let (l, r) = match shape {
+        ClipPath::None => (0.0, w),
+        ClipPath::Inset { top, right, bottom, left } => {
+            if y1 <= y(*top) || y0 >= h - y(*bottom) { return None; }
+            (x(*left), w - x(*right))
+        }
+        ClipPath::Circle { r, cx, cy } => {
+            let radius = r.resolve(w.hypot(h) / std::f32::consts::SQRT_2)?;
+            ellipse(x(*cx), y(*cy), radius, radius)?
+        }
+        ClipPath::Ellipse { rx, ry, cx, cy } => ellipse(x(*cx), y(*cy), x(*rx), y(*ry))?,
+        ClipPath::Polygon(points) => {
+            let (mut lo, mut hi) = (w, 0.0f32);
+            for (&(ax, ay), &(bx, by)) in points.iter().zip(points.iter().cycle().skip(1)) {
+                let (ax, ay, bx, by) = (x(ax), y(ay), x(bx), y(by));
+                if ay.max(by) < y0 || ay.min(by) > y1 { continue; }
+                for edge in [y0, y1] {
+                    let t = if ay == by { 0.0 } else { ((edge - ay) / (by - ay)).clamp(0.0, 1.0) };
+                    let pos = ax + t * (bx - ax);
+                    lo = lo.min(pos);
+                    hi = hi.max(pos);
+                }
+            }
+            (lo, hi)
+        }
+    };
+    (r.min(w) > l.max(0.0)).then_some((l.max(0.0), r.min(w)))
+}
+
 /// Apply the bands to every text node under `node`, accumulating offsets so the bands land in the
 /// text node's own paragraph coordinates.
-fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_css::Float)], out: &LayoutResult) -> bool {
+fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_css::Float, rendrix_css::ClipPath)], out: &LayoutResult) -> bool {
     use rendrix_css::Float;
     use rendrix_layout::{FloatBand, FloatWrap};
 
@@ -2047,7 +2088,30 @@ fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_cs
     match &mut node.kind {
         rendrix_layout::LayoutKind::Text(content) => {
             let mut bands: Vec<FloatBand> = Vec::new();
-            for &([fx, fy], fw, fh, side) in floats {
+            let shaped = floats.iter().any(|f| f.4 != rendrix_css::ClipPath::None);
+            if shaped {
+                let line = content.container.line_height.resolve(content.container.font_size).max(1.0);
+                let end = floats.iter().map(|f| f.0[1] + f.2 - content_y).fold(0.0, f32::max);
+                // Include empty bands so a line above an inset shape cannot consume the paragraph.
+                let rows = ((end / line).ceil() as usize).min(4096);
+                for row in 0..rows {
+                    let top = row as f32 * line;
+                    let bottom = (row + 1) as f32 * line;
+                    let mut band = FloatBand { top, bottom, left: 0.0, right: 0.0 };
+                    for &([fx, fy], fw, fh, side, ref shape) in floats {
+                        let y = content_y + top - fy;
+                        if let Some((l, r)) = shape_span(shape, fw, fh, y, y + line) {
+                            if side == Float::Left {
+                                band.left = band.left.max(fx + r - content_x);
+                            } else {
+                                band.right = band.right.max(content_x + b.width - fx - l);
+                            }
+                        }
+                    }
+                    bands.push(band);
+                }
+            }
+            for &([fx, fy], fw, fh, side, _) in floats.iter().filter(|_| !shaped) {
                 let top = fy - content_y;
                 let bottom = top + fh;
                 if bottom <= 0.0 {
@@ -2059,9 +2123,7 @@ fn wrap_subtree(node: &mut LayoutNode, floats: &[([f32; 2], f32, f32, rendrix_cs
                     bands.push(FloatBand { top: top.max(0.0), bottom, left, right });
                 }
             }
-            if bands.is_empty() {
-                return false;
-            }
+
             bands.sort_by(|a, b| a.top.total_cmp(&b.top));
             // Merge overlapping floats into non-overlapping bands: a line beside two floats gets the
             // wider of the two insets on each side.

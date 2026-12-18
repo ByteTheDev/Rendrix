@@ -567,6 +567,7 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "text-shadow" => cp!(text_shadow),
         "filter" => cp!(filter),
         "backdrop-filter" => cp!(backdrop_filter),
+        "shape-outside" => cp!(shape_outside),
         "clip-path" => cp!(clip_path),
         "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => cp!(mask_image, mask_gradient, mask_size, mask_position, mask_repeat),
         "caret-color" => cp!(caret_color),
@@ -1695,6 +1696,7 @@ fn apply_inner(
         "text-shadow" => st.text_shadow = parse_text_shadows(v, st.color, cx)?,
         "filter" => st.filter = parse_filter_ops(v, st.color, cx)?,
         "backdrop-filter" | "-webkit-backdrop-filter" => st.backdrop_filter = parse_filter_ops(v, st.color, cx)?,
+        "shape-outside" => st.shape_outside = parse_clip_path(v, cx)?,
         "clip-path" => st.clip_path = parse_clip_path(v, cx)?,
         "mask-image" | "-webkit-mask-image" => {
             st.mask_image = None;
@@ -2562,7 +2564,7 @@ fn parse_clip_path(v: &str, cx: &LengthContext) -> Option<ClipPath> {
                 Some((r, p)) => (r.trim(), Some(p.trim())),
                 None => (inner, None),
             };
-            let r = parse_length(r.trim(), cx).filter(|d| !matches!(d, Dim::Auto))?;
+            let r = parse_length(if r.is_empty() { "50%" } else { r.trim() }, cx).filter(|d| !matches!(d, Dim::Auto))?;
             let (cxp, cyp) = parse_clip_center(pos, cx)?;
             Some(ClipPath::Circle { r, cx: cxp, cy: cyp })
         }

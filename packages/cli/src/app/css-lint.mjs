@@ -13,7 +13,6 @@ const SUPPORTED = new Set(JSON.parse(readFileSync(path.join(here, 'css-support.j
 
 /** Advice for unsupported properties people (and agents) reach for most. */
 const PROPERTY_HINTS = {
-  'shape-outside': 'floats wrap as rectangles; not available.',
   'initial-letter': 'not available; wrap the first letter in a span with a larger font-size and float: left.',
   zoom: 'use transform: scale() or change font-size.',
   'field-sizing': 'not available; size the control with width/height.',
