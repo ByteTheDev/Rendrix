@@ -723,3 +723,28 @@ fn keyframe_final_frame_updates_layout_with_and_without_fill() {
     assert!(near(e.element_rect(by_id(&e, "reset")).unwrap()[3], 10.0));
     assert!(near(e.element_rect(by_id(&e, "keep")).unwrap()[3], 100.0));
 }
+
+#[test]
+fn shadows_fade_between_none_and_multiple_layers() {
+    let mut e = engine(
+        r#"<div id="card">Title</div>"#,
+        "div{transition:box-shadow 1s linear,text-shadow 1s linear}
+         .lift{box-shadow:0 8px 20px 4px red,inset 0 0 6px blue;text-shadow:2px 4px 8px red}",
+        400.0, 400.0,
+    );
+    let card = by_id(&e, "card");
+    for (start, on) in [(1.0, true), (3.0, false)] {
+        e.doc.toggle_class(card, "lift", Some(on));
+        e.update(start);
+        e.update(start + 0.5);
+        let s = e.style_of(card).unwrap();
+        assert_eq!(s.box_shadow.len(), 2);
+        assert_eq!(s.box_shadow[0].dy, 4.0);
+        assert_eq!(s.box_shadow[0].spread, 2.0);
+        assert!(s.box_shadow[1].inset);
+        assert_eq!(s.box_shadow[1].color.a, 0.5);
+        assert_eq!(s.text_shadow[0].dx, 1.0);
+        assert_eq!(s.text_shadow[0].color.a, 0.5);
+        e.update(start + 1.0);
+    }
+}

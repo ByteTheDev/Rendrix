@@ -373,7 +373,28 @@ pub const ANIMATABLE: &[&str] = &[
     "flex-shrink",
     "gap",
     "box-shadow",
+    "text-shadow",
 ];
+
+fn lerp_shadows(from: &[Shadow], to: &[Shadow], t: f32) -> Vec<Shadow> {
+    // An incompatible inset pair makes the entire list discrete.
+    if from.iter().zip(to).any(|(a, b)| a.inset != b.inset) {
+        return if t < 0.5 { from } else { to }.to_vec();
+    }
+    let empty = |inset| Shadow { dx: 0.0, dy: 0.0, blur: 0.0, spread: 0.0, color: Color::TRANSPARENT, inset };
+    (0..from.len().max(to.len())).map(|i| {
+        let a = from.get(i).copied().unwrap_or_else(|| empty(to[i].inset));
+        let b = to.get(i).copied().unwrap_or_else(|| empty(a.inset));
+        Shadow {
+            dx: lerp(a.dx, b.dx, t),
+            dy: lerp(a.dy, b.dy, t),
+            blur: lerp(a.blur, b.blur, t).max(0.0),
+            spread: lerp(a.spread, b.spread, t),
+            color: a.color.lerp(b.color, t),
+            inset: a.inset,
+        }
+    }).collect()
+}
 
 /// Does `prop` hold different values in the two styles?
 pub fn property_differs(prop: &str, a: &ComputedStyle, b: &ComputedStyle) -> bool {
@@ -406,6 +427,7 @@ pub fn property_differs(prop: &str, a: &ComputedStyle, b: &ComputedStyle) -> boo
         "flex-grow" => a.flex_grow != b.flex_grow,
         "flex-shrink" => a.flex_shrink != b.flex_shrink,
         "gap" => a.row_gap != b.row_gap || a.column_gap != b.column_gap,
+        "text-shadow" => a.text_shadow != b.text_shadow,
         "box-shadow" => a.box_shadow != b.box_shadow,
         _ => false,
     }
@@ -460,25 +482,8 @@ pub fn interpolate_property(prop: &str, from: &ComputedStyle, to: &ComputedStyle
             out.row_gap = lerp_dim(from.row_gap, to.row_gap, t);
             out.column_gap = lerp_dim(from.column_gap, to.column_gap, t);
         }
-        "box-shadow" => {
-            if from.box_shadow.len() == to.box_shadow.len() {
-                out.box_shadow = from
-                    .box_shadow
-                    .iter()
-                    .zip(&to.box_shadow)
-                    .map(|(a, b)| Shadow {
-                        dx: lerp(a.dx, b.dx, t),
-                        dy: lerp(a.dy, b.dy, t),
-                        blur: lerp(a.blur, b.blur, t),
-                        spread: lerp(a.spread, b.spread, t),
-                        color: a.color.lerp(b.color, t),
-                        inset: b.inset,
-                    })
-                    .collect();
-            } else if t >= 0.5 {
-                out.box_shadow = to.box_shadow.clone();
-            }
-        }
+        "box-shadow" => out.box_shadow = lerp_shadows(&from.box_shadow, &to.box_shadow, t),
+        "text-shadow" => out.text_shadow = lerp_shadows(&from.text_shadow, &to.text_shadow, t),
         _ => return false,
     }
     true
@@ -520,6 +525,7 @@ fn touched_properties(decls: &[Declaration]) -> Vec<&'static str> {
             "letter-spacing" => &["letter-spacing"],
             "flex-grow" => &["flex-grow"],
             "gap" | "row-gap" | "column-gap" => &["gap"],
+            "text-shadow" => &["text-shadow"],
             "box-shadow" => &["box-shadow"],
             _ => &[],
         };
