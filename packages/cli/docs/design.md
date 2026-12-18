@@ -168,8 +168,24 @@ Do not report a design as finished from the code alone.
   `scroll-behavior: smooth`, `scrollbar-color`, `appearance: none`, `resize`, `object-position` and
   `text-indent`. Use them with intent: gradient text and blend modes read as decoration, so keep them for
   one hero moment, not every heading.
-* **Not available:** 3D transforms and `perspective` (use `<rendrix-scene>`), anchor positioning, view
-  transitions, scroll-driven animations, scroll snapping, `shape-outside` and `font-variation-settings`.
+* **Depth and placement.** Use `perspective`, `transform-style: preserve-3d` and
+  `backface-visibility: hidden` for a flipping card. For popovers, give the trigger an
+  `anchor-name` and use `position-anchor` with `anchor()` on the positioned panel.
+* **Motion.** Use scroll snapping for galleries, scroll-driven animations for reading progress,
+  and view transitions for a shared element moving between screens. For an accordion, keep
+  the content mounted and put padding on the inner child so the outer panel closes fully.
+
+  ```css
+  .details { overflow: hidden; height: 0; transition: height 220ms ease-out; }
+  .details.open { height: auto; }
+  @media (prefers-reduced-motion: reduce) { .details { transition: none; } }
+  ```
+
+* **Surface details.** Variable fonts accept `font-variation-settings`. Gradient masks accept
+  `mask-size`, `mask-position` and `mask-repeat`. For a hover effect, transition `box-shadow`
+  from `none` to a layered shadow. Keep filter functions in the same order across states
+  so `filter` and `backdrop-filter` interpolate smoothly.
+* **Floats** wrap as rectangles. Rendrix does not yet support `shape-outside`.
 * **Scroll columns:** a flex column that scrolls needs `min-height: 0` on itself, and its direct children
   `flex-shrink: 0`. Otherwise children shrink to fit instead of overflowing.
 * **Negative margins with `flex-shrink: 0`** can mis-size the row (overlapping avatars): keep `flex-shrink: 1`

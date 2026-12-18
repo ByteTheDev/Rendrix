@@ -15,29 +15,13 @@ const SUPPORTED = new Set(JSON.parse(readFileSync(path.join(here, 'css-support.j
 const PROPERTY_HINTS = {
   'shape-outside': 'floats wrap as rectangles; not available.',
   'initial-letter': 'not available; wrap the first letter in a span with a larger font-size and float: left.',
-  perspective: '3D transforms are flattened; use rendrix-scene for real 3D.',
-  'backface-visibility': '3D transforms are flattened; use rendrix-scene for real 3D.',
-  'transform-style': '3D transforms are flattened; use rendrix-scene for real 3D.',
-  'anchor-name': 'anchor positioning is not available; position the popover from script (getBoundingClientRect).',
-  'position-anchor': 'anchor positioning is not available; position the popover from script (getBoundingClientRect).',
-  'position-area': 'anchor positioning is not available; position the popover from script (getBoundingClientRect).',
-  'view-transition-name': 'view transitions are not available; animate with transitions or @keyframes.',
-  'scroll-snap-type': 'scroll snapping is not available.',
-  'scroll-snap-align': 'scroll snapping is not available.',
-  'animation-timeline': 'scroll-driven animations are not available; drive them from a scroll listener.',
-  'scroll-timeline': 'scroll-driven animations are not available; drive them from a scroll listener.',
-  'view-timeline': 'scroll-driven animations are not available; drive them from a scroll listener.',
   zoom: 'use transform: scale() or change font-size.',
   'field-sizing': 'not available; size the control with width/height.',
   'interpolate-size': 'not available; transition max-height or grid-template-rows (0fr → 1fr) instead.',
-  'font-variation-settings': 'variable-font axes are not applied; use font-weight / font-stretch.',
   'box-decoration-break': 'not available.',
   'offset-path': 'motion paths are not available; animate transform instead.',
   'text-box-trim': 'not available; tune line-height and padding.',
   'text-box': 'not available; tune line-height and padding.',
-  'mask-size': 'mask-image covers the box; set its size inside the gradient instead.',
-  'mask-position': 'mask-image covers the box; set its position inside the gradient instead.',
-  'mask-repeat': 'mask-image covers the box once.',
 };
 
 const FONT_FACE_DESCRIPTORS = new Set(['font-family', 'src', 'font-weight', 'font-style', 'font-display', 'unicode-range', 'font-stretch', 'ascent-override', 'descent-override', 'line-gap-override', 'size-adjust']);
@@ -51,11 +35,6 @@ const NO_VISIBLE_EFFECT = new Set([
 ]);
 const SUPPORTED_AT_RULES = new Set(['media', 'supports', 'layer', 'container', 'keyframes', '-webkit-keyframes', 'font-face', 'import', 'charset', 'property']);
 const SUPPORTED_PSEUDO_ELEMENTS = new Set(['before', 'after', 'placeholder', 'selection']);
-
-/** Value-level gaps: a regex over the declaration value, with the advice. */
-const VALUE_CHECKS = [
-  { re: /\b(anchor|anchor-size)\(/, msg: 'anchor positioning is not available; position it from script.' },
-];
 
 /** Blank out comments but keep newlines, so offsets still map to lines. */
 function stripComments(css) {
@@ -90,7 +69,6 @@ export function lintCss(source, lineOffset = 0) {
     const colon = text.indexOf(':');
     if (colon < 0) return;
     const name = text.slice(0, colon).trim().toLowerCase();
-    let value = text.slice(colon + 1).trim().replace(/\s*!important\s*$/i, '');
     if (!name || name.startsWith('--')) return;
     const where = at + text.indexOf(name);
     if (top() === 'font-face') {
@@ -101,10 +79,6 @@ export function lintCss(source, lineOffset = 0) {
       const hint = PROPERTY_HINTS[name];
       report(where, `"${name}" is not supported by the Rendrix engine and is ignored${hint ? ': ' + hint : '.'}`);
       return;
-    }
-    for (const c of VALUE_CHECKS) {
-      if (c.prop && !c.prop.test(name)) continue;
-      if (c.re.test(value)) report(where, `${name}: ${c.msg}`);
     }
   };
 

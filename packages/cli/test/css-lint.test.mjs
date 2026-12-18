@@ -46,13 +46,27 @@ test('modern CSS the engine now handles lints clean', () => {
   assert.deepEqual(messages(css), []);
 });
 
-test('unsupported properties, values and at-rules are reported with line numbers', () => {
-  const f = lintCss('.a {\n  anchor-name: --x;\n  colour: red;\n}\n.b { top: anchor(--x bottom) }\n@scope (.card) { .x { color: red } }\n.c { perspective: 400px; }');
-  assert.deepEqual(f.map(x => x.line), [2, 3, 5, 6, 7]);
-  assert.match(f[0].message, /anchor positioning/);
-  assert.match(f[2].message, /anchor positioning/);
-  assert.match(f[3].message, /@scope/);
-  assert.match(f[4].message, /rendrix-scene/);
+test('engine positioning, motion, masks and variable fonts lint clean', () => {
+  assert.deepEqual(messages(`
+    .a { anchor-name: --x; perspective: 400px; transform-style: preserve-3d; backface-visibility: hidden }
+    .b { position-anchor: --x; top: anchor(--x bottom); width: anchor-size(width); view-transition-name: hero }
+    .c { scroll-snap-type: x mandatory; scroll-snap-align: start; animation-timeline: view() }
+    .d { mask-size: 50% 100%; mask-position: center; mask-repeat: no-repeat; font-variation-settings: "wght" 620 }
+  `), []);
+});
+
+test('unsupported properties and at-rules are reported with line numbers', () => {
+  const f = lintCss(`.a {
+  shape-outside: circle();
+  colour: red;
+}
+@scope (.card) { .x { color: red } }
+.c { offset-path: none; }`);
+  assert.deepEqual(f.map(x => x.line), [2, 3, 5, 6]);
+  assert.match(f[0].message, /floats/);
+  assert.match(f[1].message, /colour/);
+  assert.match(f[2].message, /@scope/);
+  assert.match(f[3].message, /motion paths/);
 });
 
 test('comments and strings do not confuse the linter', () => {
