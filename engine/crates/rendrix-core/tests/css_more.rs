@@ -792,3 +792,23 @@ fn mixed_length_motion_tracks_the_containing_block() {
     e.update(3.25);
     assert!(near(rect(&mut e, "bar")[2], 430.0));
 }
+
+#[test]
+fn text_shadow_blurs_only_the_shadow_glyphs() {
+    use rendrix_gfx::Item;
+    let e = engine(
+        "<div>H</div>",
+        "body{margin:0;background:white}div{font: bold 50px sans-serif;line-height:70px;color:black;text-shadow:80px 0 12px red}",
+        180.0, 80.0,
+    );
+    assert!(e.display_list().items.windows(4).any(|items| matches!(items,
+        [Item::PushLayer(layer), Item::Text(_), Item::PopLayer, Item::Text(_)]
+        if layer.filter == [rendrix_css::FilterOp::Blur(6.0)]
+    )));
+    let Some(img) = render_frame(&e) else { return };
+    // A softened red halo extends to the left of the offset glyph's origin.
+    assert!((0..70).any(|y| (72..80).any(|x| {
+        let [r, g, _] = px(&img, 180, x, y);
+        r > 245 && g < 250
+    })));
+}

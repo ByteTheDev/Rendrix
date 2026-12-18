@@ -1150,15 +1150,22 @@ impl<'a> Painter<'a> {
                 };
                 if visible {
                     // `text-shadow` renders as shadow-tinted copies beneath the text
-                    // (blur softens through reduced alpha — a box-blur approximation).
+                    // Blur only the tinted glyph layer, keeping the foreground sharp.
                     for sh in style.text_shadow.iter().rev() {
                         if sh.color.a <= 0.0 || self.text_mask {
                             continue;
                         }
-                        let dim = if sh.blur > 0.0 { 1.0 / (1.0 + sh.blur / 8.0) } else { 1.0 };
-                        let col = Color { a: sh.color.a * dim, ..sh.color };
-                        if col.a <= 0.0 {
-                            continue;
+                        let col = sh.color;
+                        if sh.blur > 0.0 {
+                            let sigma = sh.blur * 0.5;
+                            let pad = (3.0 * sigma).ceil();
+                            self.list.push(Item::PushLayer(LayerInfo {
+                                rect: [content_x + sh.dx - pad, content_y + sh.dy - pad,
+                                       content_w + 2.0 * pad, content_h + 2.0 * pad],
+                                opacity: 1.0,
+                                filter: vec![rendrix_css::FilterOp::Blur(sigma)],
+                                ..Default::default()
+                            }));
                         }
                         let runs = display_content
                             .runs
@@ -1170,8 +1177,12 @@ impl<'a> Painter<'a> {
                                 InlineRun { text: r.text.clone(), style: Arc::new(s), node: r.node, is_break: r.is_break }
                             })
                             .collect::<Vec<_>>();
-                        let shadow = Arc::new(InlineContent::new(runs, display_content.container.clone()));
-                        self.list.push(Item::Text(TextItem { content: shadow, x: tx + sh.dx, y: content_y + sh.dy, width }));
+                        let mut shadow = InlineContent::new(runs, display_content.container.clone());
+                        shadow.float_wrap = display_content.float_wrap.clone();
+                        self.list.push(Item::Text(TextItem { content: Arc::new(shadow), x: tx + sh.dx, y: content_y + sh.dy, width }));
+                        if sh.blur > 0.0 {
+                            self.list.push(Item::PopLayer);
+                        }
                     }
                     if style.text_stroke_width > 0.0 && !self.text_mask {
                         self.paint_text_stroke(style, &display_content, tx, content_y, width, rect);
