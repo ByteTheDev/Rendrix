@@ -393,14 +393,14 @@ impl<'a> Painter<'a> {
     }
 
     pub fn paint_root(&mut self, node: &LayoutNode) {
-        self.paint_node(node, (0.0, 0.0));
+        self.paint_node(node, (0.0, 0.0), (self.list.width, self.list.height));
     }
 
-    fn paint_node(&mut self, node: &LayoutNode, origin: (f32, f32)) {
+    fn paint_node(&mut self, node: &LayoutNode, origin: (f32, f32), containing: (f32, f32)) {
         let Some(b) = self.res.boxes.get(&node.id).copied() else { return };
         let mut style = node.style.clone();
         if let Some(path) = &style.offset_path {
-            let (px, py, tangent) = path.sample(style.offset_distance);
+            let (px, py, tangent) = path.sample_in(style.offset_distance, containing, (b.width, b.height));
             let (follow, angle) = style.offset_rotate;
             let ox = style.transform_origin.0.resolve(b.width).unwrap_or_default();
             let oy = style.transform_origin.1.resolve(b.height).unwrap_or_default();
@@ -1411,7 +1411,7 @@ impl<'a> Painter<'a> {
         }
         order.sort();
         for (_, _, i) in order {
-            self.paint_node(&node.children[i], child_origin);
+            self.paint_node(&node.children[i], child_origin, (b.width, b.height));
         }
 
         if pushed_clip {

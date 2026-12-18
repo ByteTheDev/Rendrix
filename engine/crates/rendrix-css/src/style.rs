@@ -1619,12 +1619,21 @@ impl ComputedStyle {
 
 /// Cache cumulative arc lengths once per parsed SVG path, shared by animation samples.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MotionPath {
+pub enum MotionPath {
+    Path(SvgMotionPath),
+    Ray { angle: f32, size: RaySize, contain: bool, at: (Dim, Dim) },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RaySize { ClosestSide, FarthestSide, ClosestCorner, FarthestCorner, Sides }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SvgMotionPath {
     segments: Vec<(f64, kurbo::PathSeg)>,
     closed: bool,
 }
 
-impl MotionPath {
+impl SvgMotionPath {
     pub(crate) fn parse(data: &str) -> Option<Self> {
         use kurbo::ParamCurveArclen;
         let path = kurbo::BezPath::from_svg(data).ok()?;
@@ -1654,5 +1663,39 @@ impl MotionPath {
         let point = seg.eval(t);
         let tangent = seg.eval((t + 1e-5).min(1.0)) - seg.eval((t - 1e-5).max(0.0));
         (point.x as f32, point.y as f32, tangent.atan2() as f32)
+    }
+}
+
+impl MotionPath {
+    pub fn sample_in(&self, distance: Dim, (w, h): (f32, f32), element: (f32, f32)) -> (f32, f32, f32) {
+        let (angle, size, contain, at) = match self {
+            Self::Path(path) => return path.sample(distance),
+            Self::Ray { angle, size, contain, at } => (*angle, *size, *contain, *at),
+        };
+        let x = at.0.resolve(w).unwrap_or(w * 0.5);
+        let y = at.1.resolve(h).unwrap_or(h * 0.5);
+        let (nx, ny) = (x.abs().min((w - x).abs()), y.abs().min((h - y).abs()));
+        let (fx, fy) = (x.abs().max((w - x).abs()), y.abs().max((h - y).abs()));
+        // CSS angles start at twelve o'clock and increase clockwise.
+        let tangent = angle - std::f32::consts::FRAC_PI_2;
+        let (dy, dx) = tangent.sin_cos();
+        let mut length = match size {
+            RaySize::ClosestSide => nx.min(ny),
+            RaySize::FarthestSide => fx.max(fy),
+            RaySize::ClosestCorner => nx.hypot(ny),
+            RaySize::FarthestCorner => fx.hypot(fy),
+            RaySize::Sides if x <= 0.0 || x >= w || y <= 0.0 || y >= h => 0.0,
+            RaySize::Sides => {
+                let edge = |p: f32, span: f32, dir: f32| {
+                    if dir > 0.0 { (span - p) / dir } else if dir < 0.0 { -p / dir } else { f32::INFINITY }
+                };
+                edge(x, w, dx).min(edge(y, h, dy))
+            }
+        };
+        if contain {
+            length = (length - element.0.max(element.1) * 0.5).max(0.0);
+        }
+        let d = distance.resolve(length).unwrap_or_default();
+        (x + dx * d, y + dy * d, tangent)
     }
 }

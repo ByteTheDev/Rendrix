@@ -371,6 +371,7 @@ pub const ANIMATABLE: &[&str] = &[
     "bottom",
     "left",
     "transform",
+    "offset-path",
     "offset-distance",
     "translate",
     "rotate",
@@ -470,6 +471,7 @@ pub fn property_differs(prop: &str, a: &ComputedStyle, b: &ComputedStyle) -> boo
         "bottom" => a.inset[2] != b.inset[2],
         "left" => a.inset[3] != b.inset[3],
         "transform" => a.transform != b.transform,
+        "offset-path" => a.offset_path != b.offset_path,
         "offset-distance" => a.offset_distance != b.offset_distance,
         "translate" => a.translate != b.translate,
         "rotate" => a.rotate != b.rotate,
@@ -525,6 +527,20 @@ pub fn interpolate_property(prop: &str, from: &ComputedStyle, to: &ComputedStyle
         "bottom" => out.inset[2] = lerp_dim(from.inset[2], to.inset[2], t),
         "left" => out.inset[3] = lerp_dim(from.inset[3], to.inset[3], t),
         "transform" => out.transform = lerp_transform(&from.transform, &to.transform, t),
+        "offset-path" => {
+            use MotionPath::Ray;
+            out.offset_path = match (from.offset_path.as_deref(), to.offset_path.as_deref()) {
+                (Some(Ray { angle: a, size, contain, at }), Some(Ray { angle: b, size: other, contain: c, at: end }))
+                    if size == other && contain == c => Some(std::sync::Arc::new(Ray {
+                        angle: lerp(*a, *b, t),
+                        size: *size,
+                        contain: *contain,
+                        at: (lerp_dim(at.0, end.0, t), lerp_dim(at.1, end.1, t)),
+                    })),
+                _ if t < 0.5 => from.offset_path.clone(),
+                _ => to.offset_path.clone(),
+            };
+        }
         "offset-distance" => out.offset_distance = lerp_dim(from.offset_distance, to.offset_distance, t),
         "translate" => out.translate = lerp_transform(&from.translate, &to.translate, t),
         "rotate" => out.rotate = lerp_transform(&from.rotate, &to.rotate, t),
@@ -575,6 +591,7 @@ fn touched_properties(decls: &[Declaration]) -> Vec<&'static str> {
             "bottom" => &["bottom"],
             "left" => &["left"],
             "transform" => &["transform"],
+            "offset-path" => &["offset-path"],
             "offset-distance" => &["offset-distance"],
             "translate" => &["translate"],
             "rotate" => &["rotate"],

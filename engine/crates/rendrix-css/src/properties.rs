@@ -1215,11 +1215,44 @@ fn apply_inner(
         "offset-path" => {
             st.offset_path = if v.eq_ignore_ascii_case("none") {
                 None
+            } else if let Some(inner) = v.strip_prefix("ray(").and_then(|s| s.strip_suffix(')')) {
+                let parts = split_ws(inner);
+                let mut angle = None;
+                let mut size = None;
+                let mut contain = false;
+                let mut at = (Dim::Percent(50.0), Dim::Percent(50.0));
+                for (i, token) in parts.iter().enumerate() {
+                    let keyword = token.to_ascii_lowercase();
+                    if keyword == "at" {
+                        at = parse_bg_position(&parts[i + 1..], cx)?;
+                        break;
+                    }
+                    if keyword == "contain" && !contain {
+                        contain = true;
+                        continue;
+                    }
+                    if let Some(a) = parse_angle(token) {
+                        if angle.replace(a).is_some() { return None; }
+                        continue;
+                    }
+                    if size.is_some() { return None; }
+                    size = Some(match keyword.as_str() {
+                        "closest-side" => RaySize::ClosestSide,
+                        "farthest-side" => RaySize::FarthestSide,
+                        "closest-corner" => RaySize::ClosestCorner,
+                        "farthest-corner" => RaySize::FarthestCorner,
+                        "sides" => RaySize::Sides,
+                        _ => return None,
+                    });
+                }
+                Some(std::sync::Arc::new(MotionPath::Ray {
+                    angle: angle?, size: size.unwrap_or(RaySize::ClosestSide), contain, at,
+                }))
             } else {
                 let arg = v.strip_prefix("path(")?.strip_suffix(')')?.trim();
                 let quote = arg.chars().next().filter(|c| matches!(c, '"' | '\''))?;
                 let data = arg.strip_prefix(quote)?.strip_suffix(quote)?;
-                Some(std::sync::Arc::new(MotionPath::parse(data)?))
+                Some(std::sync::Arc::new(MotionPath::Path(SvgMotionPath::parse(data)?)))
             };
         }
         "offset-distance" => st.offset_distance = parse_length(v, cx).filter(|d| d.is_definite())?,

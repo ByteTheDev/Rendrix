@@ -886,3 +886,39 @@ fn clamp_motion_resolves_each_endpoint_before_interpolating() {
     e.update(1.5);
     assert!(near(rect(&mut e, "bar")[2], 285.0));
 }
+
+#[test]
+fn ray_paths_resolve_against_the_parent_and_follow_distance() {
+    let mut e = engine(
+        r#"<section><div id="dot"></div></section>"#,
+        "body{margin:0} section{position:relative;width:300px;height:200px}
+         div{position:absolute;width:20px;height:10px;background:red;
+             offset-path:ray(90deg sides contain at 20% 50%);transition:offset-distance 1s linear}
+         .go{offset-distance:100%}",
+        600.0, 400.0,
+    );
+    let dot = by_id(&e, "dot");
+    assert_eq!(e.hit_test(60.0, 100.0), Some(dot));
+    e.doc.set_attr(dot, "class", "go");
+    e.update(1.0);
+    e.update(1.5);
+    assert_eq!(e.hit_test(175.0, 100.0), Some(dot));
+    e.update(2.0);
+    assert_eq!(e.hit_test(290.0, 100.0), Some(dot));
+    e.doc.set_attr(dot, "style", "offset-path:ray(0deg);offset-distance:50%;transition:none");
+    e.update(3.0);
+    assert_eq!(e.hit_test(150.0, 58.0), Some(dot));
+}
+
+#[test]
+fn ray_angle_keyframes_sweep_through_intermediate_positions() {
+    let mut e = engine(
+        r#"<div id="hand"></div>"#,
+        "body{margin:0;height:200px} div{width:12px;height:12px;background:red;
+         offset-distance:80%;animation:sweep 1s linear}
+         @keyframes sweep{from{offset-path:ray(0deg)}to{offset-path:ray(180deg)}}",
+        200.0, 200.0,
+    );
+    e.update(0.5);
+    assert_eq!(e.hit_test(180.0, 100.0), Some(by_id(&e, "hand")));
+}

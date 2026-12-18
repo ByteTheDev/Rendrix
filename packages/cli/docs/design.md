@@ -184,6 +184,8 @@ Do not report a design as finished from the code alone.
 * **Motion paths.** For a marker following a route, use SVG path data in CSS. Animate
   `offset-distance` from `0%` to `100%` to travel the path. Use `offset-rotate: 0deg` to
   keep a label upright or `auto` to point an arrow along the path.
+  For radial menus, `offset-path: ray(90deg sides contain at 50% 50%)` moves a button
+  from the center toward the right edge as `offset-distance` goes from 0% to 100%.
 
   ```css
   .marker {
