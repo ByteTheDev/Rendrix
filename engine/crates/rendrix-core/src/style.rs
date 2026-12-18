@@ -11,6 +11,7 @@ pub struct ActiveTransition {
     pub prop: &'static str,
     /// The effective (possibly mid-transition) style when the transition started.
     pub from: Arc<ComputedStyle>,
+    pub auto_target: Option<f32>,
     pub start: f64,
     pub duration: f32,
     pub delay: f32,
@@ -20,6 +21,7 @@ pub struct ActiveTransition {
 pub struct ActiveAnimation {
     pub name: String,
     pub spec_index: usize,
+    pub finished: bool,
     pub start: f64,
 }
 
@@ -415,7 +417,24 @@ impl Engine {
                     }
                     if property_differs(prop, old, new) {
                         state.transitions.retain(|x| x.prop != *prop);
-                        state.transitions.push(ActiveTransition { prop, from: before.clone(), start: now, duration: t.duration, delay: t.delay, timing: t.timing.clone() });
+                        let mut from = before.clone();
+                        let mut auto_target = None;
+                        if *prop == "height" {
+                            use rendrix_css::{BoxSizing, Dim};
+                            if let Some(b) = self.layout_result.boxes.get(&(id as u64)) {
+                                let edges = b.border[0] + b.padding[0] + b.padding[2] + b.border[2];
+                                if before.height == Dim::Auto {
+                                    let inset = if before.box_sizing == BoxSizing::ContentBox { edges } else { 0.0 };
+                                    Arc::make_mut(&mut from).height = Dim::Px((b.height - inset).max(0.0));
+                                }
+                                if new.height == Dim::Auto {
+                                    // Content extent starts at the border edge and excludes bottom padding.
+                                    let content = (b.content_height - b.border[0] - b.padding[0]).max(0.0);
+                                    auto_target = Some(content + if new.box_sizing == BoxSizing::BorderBox { edges } else { 0.0 });
+                                }
+                            }
+                        }
+                        state.transitions.push(ActiveTransition { prop, from, auto_target, start: now, duration: t.duration, delay: t.delay, timing: t.timing.clone() });
                     }
                 }
             }
@@ -424,7 +443,7 @@ impl Engine {
         state.animations.retain(|a| new.animations.iter().any(|s| s.name == a.name));
         for (i, spec) in new.animations.iter().enumerate() {
             if !state.animations.iter().any(|a| a.name == spec.name) && has_keyframes[i] {
-                state.animations.push(ActiveAnimation { name: spec.name.clone(), spec_index: i, start: now });
+                state.animations.push(ActiveAnimation { name: spec.name.clone(), spec_index: i, finished: false, start: now });
             }
         }
         for a in state.animations.iter_mut() {
@@ -469,13 +488,14 @@ impl Engine {
         let mut out = (**base).clone();
         for t in &state.transitions {
             let elapsed = (now - t.start) as f32 - t.delay;
-            if elapsed < 0.0 {
-                interpolate_property(t.prop, &t.from, base, 0.0, &mut out);
-                continue;
-            }
-            let p = if t.duration <= 0.0 { 1.0 } else { (elapsed / t.duration).clamp(0.0, 1.0) };
+            let p = if elapsed < 0.0 { 0.0 } else if t.duration <= 0.0 { 1.0 } else { (elapsed / t.duration).min(1.0) };
             if p < 1.0 {
-                interpolate_property(t.prop, &t.from, base, t.timing.eval(p), &mut out);
+                let progress = if elapsed < 0.0 { 0.0 } else { t.timing.eval(p) };
+                if let Some(height) = t.auto_target {
+                    out.height = rendrix_css::animation::lerp_dim(t.from.height, rendrix_css::Dim::Px(height), progress);
+                } else {
+                    interpolate_property(t.prop, &t.from, base, progress, &mut out);
+                }
             }
         }
         for a in &state.animations {
@@ -488,27 +508,42 @@ impl Engine {
         Arc::new(out)
     }
 
-    /// Drop finished motion and report whether anything is still moving.
-    pub(crate) fn tick_motion(&mut self, now: f64) -> bool {
+    /// Return nodes needing their final sample and whether it can change geometry.
+    pub(crate) fn tick_motion(&mut self, now: f64) -> (Vec<NodeId>, bool) {
+        let mut ended = Vec::new();
+        let mut layout = false;
         let mut done_nodes = Vec::new();
-        let mut any = false;
         for (id, st) in self.anim.iter_mut() {
-            st.transitions.retain(|t| (now - t.start) as f32 - t.delay < t.duration);
+            let mut changed = false;
+            st.transitions.retain(|t| {
+                let running = (now - t.start) as f32 - t.delay < t.duration;
+                if !running {
+                    changed = true;
+                    layout |= ComputedStyle::is_layout_prop(t.prop);
+                }
+                running
+            });
             let base = self.styles.get(*id as usize).cloned().flatten();
-            st.animations.retain(|a| {
+            st.animations.retain_mut(|a| {
                 let Some(spec) = base.as_ref().and_then(|b| b.animations.get(a.spec_index)) else { return false };
                 // Scroll-driven animations live as long as their declaration does.
                 if base.as_ref().is_some_and(|b| Engine::scroll_driven(b, a.spec_index)) {
                     return true;
                 }
                 let finished = !spec.iterations.is_infinite() && spec.duration > 0.0 && (now - a.start) as f32 - spec.delay >= spec.duration * spec.iterations;
+                if finished && !a.finished {
+                    changed = true;
+                    layout |= self.rules.keyframes.get(&a.name).is_some_and(|kf| {
+                        kf.frames.iter().flat_map(|(_, ds)| ds).any(|d| {
+                            d.name.starts_with("--") || ComputedStyle::decl_affects_layout(&d.name)
+                        })
+                    });
+                }
+                a.finished = finished;
                 !finished || matches!(spec.fill, rendrix_css::FillMode::Forwards | rendrix_css::FillMode::Both)
             });
-            let running_anim = st.animations.iter().any(|a| {
-                base.as_ref().and_then(|b| b.animations.get(a.spec_index)).is_some_and(|s| s.iterations.is_infinite() || (now - a.start) as f32 - s.delay < s.duration * s.iterations)
-            });
-            if !st.transitions.is_empty() || running_anim {
-                any = true;
+            if changed {
+                ended.push(*id);
             }
             if st.transitions.is_empty() && st.animations.is_empty() {
                 done_nodes.push(*id);
@@ -517,7 +552,7 @@ impl Engine {
         for id in done_nodes {
             self.anim.remove(&id);
         }
-        any
+        (ended, layout)
     }
 
     /// True when any currently-running transition or keyframe animation can

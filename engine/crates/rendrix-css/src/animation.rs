@@ -262,7 +262,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-fn lerp_dim(a: Dim, b: Dim, t: f32) -> Dim {
+pub fn lerp_dim(a: Dim, b: Dim, t: f32) -> Dim {
     match (a, b) {
         (Dim::Px(x), Dim::Px(y)) => Dim::Px(lerp(x, y, t)),
         (Dim::Percent(x), Dim::Percent(y)) => Dim::Percent(lerp(x, y, t)),

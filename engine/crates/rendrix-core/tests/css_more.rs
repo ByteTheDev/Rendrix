@@ -183,7 +183,8 @@ fn mix_blend_mode_blends_with_the_backdrop() {
 
 #[test]
 fn background_clip_text_paints_a_gradient_through_the_glyphs() {
-    let html = r#"<div id="t" style="font: bold 60px sans-serif; line-height: 70px; width: 300px; background: linear-gradient(90deg, rgb(255,0,0), rgb(0,0,255)); background-clip: text; -webkit-background-clip: text; color: transparent">WWW</div>"#;
+    // Center the glyphs across the gradient midpoint regardless of platform font metrics.
+    let html = r#"<div id="t" style="font: bold 60px sans-serif; line-height: 70px; text-align:center; width: 300px; background: linear-gradient(90deg, rgb(255,0,0), rgb(0,0,255)); background-clip: text; -webkit-background-clip: text; color: transparent">WWW</div>"#;
     let mut e = engine(html, "body { margin: 0; background: white }", 320.0, 80.0);
     e.update(0.0);
     let Some(img) = render_frame(&e) else { return };
@@ -679,4 +680,46 @@ fn gradient_masks_fade_and_tile() {
     // A centred 100px no-repeat tile: blue in the middle, nothing at the sides.
     assert!(close(px(&img, 200, 100, 60), [0, 0, 255], 10));
     assert!(close(px(&img, 200, 20, 60), [255, 255, 255], 10) && close(px(&img, 200, 180, 60), [255, 255, 255], 10));
+}
+
+#[test]
+fn height_transitions() {
+    let mut e = engine(
+        r#"<div id="panel"><div style="height:100px"></div></div><div id="after"></div>"#,
+        "body{margin:0} #panel{height:0;overflow:hidden;padding:7px 0 13px;border:2px solid;transition:height 1s linear}
+         #panel.open{height:auto} #after{height:10px}",
+        400.0, 400.0,
+    );
+    let panel = by_id(&e, "panel");
+    let after = by_id(&e, "after");
+    for (start, open, initial, end) in [(1.0, true, 24.0, 124.0), (3.0, false, 124.0, 24.0)] {
+        e.doc.toggle_class(panel, "open", Some(open));
+        e.update(start);
+        assert!(near(e.element_rect(panel).unwrap()[3], initial));
+        e.update(start + 0.5);
+        let mid = e.element_rect(panel).unwrap()[3];
+        assert!(near(mid, 74.0), "open={open}, midpoint={mid}");
+        let info = e.update(start + 1.0);
+        assert!(info.repainted && !info.animating);
+        // Inspect this very frame, without ensure_layout or another update.
+        assert!(near(e.element_rect(panel).unwrap()[3], end));
+        assert!(near(e.element_rect(after).unwrap()[1], end));
+    }
+}
+
+#[test]
+fn keyframe_final_frame_updates_layout_with_and_without_fill() {
+    let mut e = engine(
+        r#"<div id="reset"></div><div id="keep"></div>"#,
+        "@keyframes grow {from{height:20px}to{height:100px}}
+         div{height:10px;animation:grow 1s linear} #keep{animation-fill-mode:forwards}",
+        400.0, 400.0,
+    );
+    e.update(0.5);
+    for id in ["reset", "keep"] {
+        assert!(near(e.element_rect(by_id(&e, id)).unwrap()[3], 60.0));
+    }
+    e.update(1.0);
+    assert!(near(e.element_rect(by_id(&e, "reset")).unwrap()[3], 10.0));
+    assert!(near(e.element_rect(by_id(&e, "keep")).unwrap()[3], 100.0));
 }

@@ -642,14 +642,15 @@ impl Engine {
         let snapping = self.tick_snap(now);
         let transitioning = self.tick_view_transition(now);
         let scrolling = self.tick_scroll(now) || snapping || transitioning;
-        let animating = self.tick_motion(now) || !self.anim.is_empty() || scrolling;
+        let (ended, ended_layout) = self.tick_motion(now);
+        let animating = !self.anim.is_empty() || scrolling;
 
         // Caret blink toggles need a repaint without any DOM change.
         let caret_state = self.focused_text_control().is_some() && self.caret_visible();
         let caret_toggled = self.focused_text_control().is_some() && caret_state != self.last_caret_visible;
         self.last_caret_visible = caret_state;
 
-        let needs = restyled || dirty.layout || dirty.paint || self.viewport_changed || self.layout_tree.is_none() || animating || caret_toggled || self.force_repaint;
+        let needs = !ended.is_empty() || restyled || dirty.layout || dirty.paint || self.viewport_changed || self.layout_tree.is_none() || animating || caret_toggled || self.force_repaint;
         if !needs {
             return Some(UpdateInfo { repainted: false, animating: false, next_wake: self.next_wake() });
         }
@@ -657,7 +658,7 @@ impl Engine {
         // for fresh (effective) styles but reuse the last Taffy solution. This skips
         // the ~5 ms full-tree Taffy re-solve on 9k nodes for e.g. background-color
         // toggles and opacity/transform transitions.
-        let anim_layout = self.anim_needs_layout();
+        let anim_layout = ended_layout || self.anim_needs_layout();
         let layout_needed = self.viewport_changed
             || dirty.structure
             || dirty.content
@@ -686,6 +687,7 @@ impl Engine {
                     .chain(dirty.state_roots.iter())
                     .copied()
                     .chain(self.anim_paint_ids())
+                    .chain(ended.iter().copied())
                     .collect();
                 roots.retain(|n| self.doc.is_alive(*n) && self.doc.is_connected(*n));
                 if !all && roots.is_empty() {
@@ -749,6 +751,7 @@ impl Engine {
                     let mut roots: Vec<NodeId> =
                         dirty.style_roots.iter().chain(dirty.state_roots.iter()).copied().collect();
                     roots.extend(self.anim_ids());
+                    roots.extend(ended.iter().copied());
                     roots.retain(|n| self.doc.is_alive(*n) && self.doc.is_connected(*n));
                     let mut dirty_boxes: HashSet<u64> = HashSet::new();
                     if roots.is_empty() {
