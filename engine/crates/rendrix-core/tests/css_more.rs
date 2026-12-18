@@ -769,3 +769,26 @@ fn filter_transitions_and_backdrop_keyframes() {
     let DropShadow { dx, dy, color, .. } = s.filter[2] else { panic!("missing drop-shadow") };
     assert_eq!((dx, dy, color.a), (2.0, 4.0, 0.5));
 }
+
+#[test]
+fn mixed_length_motion_tracks_the_containing_block() {
+    let mut e = engine(
+        r#"<div id="bar"></div>"#,
+        "body{margin:0} div{width:40px;height:10px;transition:width 1s linear}
+         .wide{width:80%} .inset{width:calc(50% - 20px)}",
+        400.0, 200.0,
+    );
+    let bar = by_id(&e, "bar");
+    e.doc.set_attr(bar, "class", "wide");
+    e.update(1.0);
+    e.update(1.25);
+    assert!(near(rect(&mut e, "bar")[2], 110.0));
+    e.set_viewport(600.0, 200.0, 1.0);
+    e.update(1.5);
+    assert!(near(rect(&mut e, "bar")[2], 260.0));
+    e.update(2.0);
+    e.doc.set_attr(bar, "class", "inset");
+    e.update(3.0);
+    e.update(3.25);
+    assert!(near(rect(&mut e, "bar")[2], 430.0));
+}

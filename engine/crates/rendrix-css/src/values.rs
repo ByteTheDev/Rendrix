@@ -33,7 +33,7 @@ impl Lin {
     pub fn resolve(self, basis: f32) -> f32 {
         if self.pct == 0.0 { self.px } else { basis * self.pct / 100.0 + self.px }
     }
-    fn of(d: Dim) -> Option<Lin> {
+    pub(crate) fn of(d: Dim) -> Option<Lin> {
         match d {
             Dim::Px(v) => Some(Lin { pct: 0.0, px: v }),
             Dim::Percent(p) => Some(Lin { pct: p, px: 0.0 }),

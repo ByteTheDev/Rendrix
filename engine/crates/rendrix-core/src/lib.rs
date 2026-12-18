@@ -659,6 +659,8 @@ impl Engine {
         // the ~5 ms full-tree Taffy re-solve on 9k nodes for e.g. background-color
         // toggles and opacity/transform transitions.
         let anim_layout = ended_layout || self.anim_needs_layout();
+        // A sampled width can mix px and % even when neither base style contains calc().
+        let calc_hint = if anim_layout { None } else { Some(self.has_calc_styles()) };
         let layout_needed = self.viewport_changed
             || dirty.structure
             || dirty.content
@@ -779,7 +781,7 @@ impl Engine {
                         let box_elapsed = t1.elapsed();
                         self.stats.last_box_build_micros += box_elapsed.as_micros() as u64;
                         let hint = if dirty_boxes.is_empty() { None } else { Some(&dirty_boxes) };
-                        self.layout.calc_hint = Some(self.has_calc_styles());
+                        self.layout.calc_hint = calc_hint;
                         self.layout.layout_incremental_in_place(
                             &tree,
                             self.viewport,
@@ -825,7 +827,7 @@ impl Engine {
                         }
                     }
                     let t_taffy = web_time::Instant::now();
-                    self.layout.calc_hint = Some(self.has_calc_styles());
+                    self.layout.calc_hint = calc_hint;
                     self.layout_result = self.layout.layout(&tree, self.viewport, &mut Measurer(&self.text));
                     self.stats.last_taffy_layout_micros += t_taffy.elapsed().as_micros() as u64;
                     self.stats.last_taffy_sync_micros += self.layout.last_sync_micros;
