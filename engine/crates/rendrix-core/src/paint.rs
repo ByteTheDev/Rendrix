@@ -398,7 +398,19 @@ impl<'a> Painter<'a> {
 
     fn paint_node(&mut self, node: &LayoutNode, origin: (f32, f32)) {
         let Some(b) = self.res.boxes.get(&node.id).copied() else { return };
-        let style = node.style.clone();
+        let mut style = node.style.clone();
+        if let Some(path) = &style.offset_path {
+            let (px, py, tangent) = path.sample(style.offset_distance);
+            let (follow, angle) = style.offset_rotate;
+            let ox = style.transform_origin.0.resolve(b.width).unwrap_or_default();
+            let oy = style.transform_origin.1.resolve(b.height).unwrap_or_default();
+            // Apply motion after individual transforms and before the transform list.
+            let s = Arc::make_mut(&mut style);
+            s.transform.splice(0..0, [
+                rendrix_css::TransformOp::Translate(Dim::Px(px - b.x - ox), Dim::Px(py - b.y - oy)),
+                rendrix_css::TransformOp::Rotate(angle + if follow { tangent } else { 0.0 }),
+            ]);
+        }
         let (x, y) = (origin.0 + b.x, origin.1 + b.y);
         // `position: sticky` behaves as relative clamped inside the nearest scrollport.
         let rect = self.sticky_rect(node.id, &style, [x, y, b.width, b.height]);

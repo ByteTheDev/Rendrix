@@ -515,6 +515,9 @@ fn copy_property(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "text-indent" => cp!(text_indent),
         "scale" => cp!(scale),
         "rotate" => cp!(rotate),
+        "offset-path" => cp!(offset_path),
+        "offset-distance" => cp!(offset_distance),
+        "offset-rotate" => cp!(offset_rotate),
         "translate" => cp!(translate),
         "border-image-repeat" => cp!(border_image),
         "border-image-outset" => cp!(border_image),
@@ -1209,6 +1212,31 @@ fn apply_inner(
         }
         "box-shadow" => st.box_shadow = parse_shadows(v, st.color, cx)?,
         "transform" => st.transform = parse_transform(v, cx)?,
+        "offset-path" => {
+            st.offset_path = if v.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                let arg = v.strip_prefix("path(")?.strip_suffix(')')?.trim();
+                let quote = arg.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+                let data = arg.strip_prefix(quote)?.strip_suffix(quote)?;
+                Some(std::sync::Arc::new(MotionPath::parse(data)?))
+            };
+        }
+        "offset-distance" => st.offset_distance = parse_length(v, cx).filter(|d| d.is_definite())?,
+        "offset-rotate" => {
+            let mut follow = None;
+            let mut angle = None;
+            for part in split_ws(v) {
+                match part.to_ascii_lowercase().as_str() {
+                    "auto" if follow.is_none() => follow = Some(0.0),
+                    "reverse" if follow.is_none() => follow = Some(std::f32::consts::PI),
+                    _ if angle.is_none() => angle = Some(parse_angle(&part)?),
+                    _ => return None,
+                }
+            }
+            if follow.is_none() && angle.is_none() { return None; }
+            st.offset_rotate = (follow.is_some(), follow.unwrap_or_default() + angle.unwrap_or_default());
+        }
         // Individual transforms: `translate: x [y [z]]`, `rotate: [z] <angle>`, `scale: x [y [z]]`.
         "translate" => {
             let p = split_ws(v);

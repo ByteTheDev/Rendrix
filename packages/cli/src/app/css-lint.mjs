@@ -18,7 +18,6 @@ const PROPERTY_HINTS = {
   'field-sizing': 'not available; size the control with width/height.',
   'interpolate-size': 'not available; transition max-height or grid-template-rows (0fr → 1fr) instead.',
   'box-decoration-break': 'not available.',
-  'offset-path': 'motion paths are not available; animate transform instead.',
   'text-box-trim': 'not available; tune line-height and padding.',
   'text-box': 'not available; tune line-height and padding.',
 };

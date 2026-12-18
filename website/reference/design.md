@@ -181,6 +181,20 @@ Do not report a design as finished from the code alone.
   @media (prefers-reduced-motion: reduce) { .details { transition: none; } }
   ```
 
+* **Motion paths.** For a marker following a route, use SVG path data in CSS. Animate
+  `offset-distance` from `0%` to `100%` to travel the path. Use `offset-rotate: 0deg` to
+  keep a label upright or `auto` to point an arrow along the path.
+
+  ```css
+  .marker {
+    position: absolute;
+    offset-path: path("M20 80 Q120 0 220 80");
+    animation: travel 2s ease-in-out both;
+  }
+  @keyframes travel { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+  @media (prefers-reduced-motion: reduce) { .marker { animation: none; offset-distance: 100%; } }
+  ```
+
 * **Surface details.** Variable fonts accept `font-variation-settings`. Gradient masks accept
   `mask-size`, `mask-position` and `mask-repeat`. For a hover effect, transition `box-shadow`
   from `none` to a layered shadow. Keep filter functions in the same order across states

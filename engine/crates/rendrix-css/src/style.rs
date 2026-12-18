@@ -1097,6 +1097,10 @@ pub struct ComputedStyle {
     pub scale: Vec<TransformOp>,
     /// `rotate`.
     pub rotate: Vec<TransformOp>,
+    pub offset_path: Option<Arc<MotionPath>>,
+    pub offset_distance: Dim,
+    /// Follow the tangent plus an angle, or use an absolute angle.
+    pub offset_rotate: (bool, f32),
     /// `translate` (applied before `rotate`, `scale` and `transform`).
     pub translate: Vec<TransformOp>,
     /// `border-image` and its longhands.
@@ -1295,6 +1299,9 @@ impl Default for ComputedStyle {
             text_indent: Dim::Px(0.0),
             scale: Vec::new(),
             rotate: Vec::new(),
+            offset_path: None,
+            offset_distance: Dim::Px(0.0),
+            offset_rotate: (true, 0.0),
             translate: Vec::new(),
             border_image: BorderImage::default(),
             fit_content_limit: None,
@@ -1391,7 +1398,7 @@ impl ComputedStyle {
     }
 
     pub fn has_transform(&self) -> bool {
-        !self.transform.is_empty() || !self.translate.is_empty() || !self.rotate.is_empty() || !self.scale.is_empty()
+        self.offset_path.is_some() || !self.transform.is_empty() || !self.translate.is_empty() || !self.rotate.is_empty() || !self.scale.is_empty()
     }
 
     /// The whole transform: `translate`, `rotate`, `scale`, then `transform`, as CSS composes them.
@@ -1546,7 +1553,7 @@ impl ComputedStyle {
         }
         match n.as_str() {
             "opacity" | "color" | "background-color" | "background" | "border-color" | "border-radius"
-            | "outline-color" | "transform" | "translate" | "rotate" | "scale" | "box-shadow" | "text-shadow" | "filter"
+            | "offset-distance" | "offset-path" | "offset-rotate" | "outline-color" | "transform" | "translate" | "rotate" | "scale" | "box-shadow" | "text-shadow" | "filter"
             | "backdrop-filter" | "clip-path" | "mask-image" | "mask" | "visibility"
             | "z-index" | "pointer-events" | "cursor" | "object-fit" => false,
             _ => true,
@@ -1607,5 +1614,45 @@ impl ComputedStyle {
             || (self.mask_image.is_some() || self.mask_gradient.is_some())
             || self.perspective.is_some()
             || self.transform_style == TransformStyle::Preserve3d
+    }
+}
+
+/// Cache cumulative arc lengths once per parsed SVG path, shared by animation samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotionPath {
+    segments: Vec<(f64, kurbo::PathSeg)>,
+    closed: bool,
+}
+
+impl MotionPath {
+    pub(crate) fn parse(data: &str) -> Option<Self> {
+        use kurbo::ParamCurveArclen;
+        let path = kurbo::BezPath::from_svg(data).ok()?;
+        if !path.is_finite() { return None; }
+        let mut segments = Vec::new();
+        let mut total = 0.0;
+        for seg in path.segments() {
+            let length = seg.arclen(0.01);
+            if length > 0.0 {
+                total += length;
+                segments.push((total, seg));
+            }
+        }
+        let closed = matches!(path.elements().last(), Some(kurbo::PathEl::ClosePath));
+        (!segments.is_empty() && total.is_finite()).then_some(Self { segments, closed })
+    }
+
+    pub fn sample(&self, distance: Dim) -> (f32, f32, f32) {
+        use kurbo::{ParamCurve, ParamCurveArclen};
+        let total = self.segments.last().unwrap().0;
+        let d = distance.resolve(total as f32).unwrap_or_default() as f64;
+        let d = if self.closed { d.rem_euclid(total) } else { d.clamp(0.0, total) };
+        let i = self.segments.partition_point(|(end, _)| *end <= d).min(self.segments.len() - 1);
+        let start = if i == 0 { 0.0 } else { self.segments[i - 1].0 };
+        let seg = self.segments[i].1;
+        let t = seg.inv_arclen(d - start, 0.01);
+        let point = seg.eval(t);
+        let tangent = seg.eval((t + 1e-5).min(1.0)) - seg.eval((t - 1e-5).max(0.0));
+        (point.x as f32, point.y as f32, tangent.atan2() as f32)
     }
 }

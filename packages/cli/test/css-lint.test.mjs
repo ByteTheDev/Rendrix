@@ -49,6 +49,7 @@ test('modern CSS the engine now handles lints clean', () => {
 test('engine positioning, motion, masks and variable fonts lint clean', () => {
   assert.deepEqual(messages(`
     .a { shape-outside: circle(50%); anchor-name: --x; perspective: 400px; transform-style: preserve-3d; backface-visibility: hidden }
+    .path { offset-path: path("M0 0 L20 20"); offset-distance: 50%; offset-rotate: auto }
     .b { position-anchor: --x; top: anchor(--x bottom); width: anchor-size(width); view-transition-name: hero }
     .c { scroll-snap-type: x mandatory; scroll-snap-align: start; animation-timeline: view() }
     .d { mask-size: 50% 100%; mask-position: center; mask-repeat: no-repeat; font-variation-settings: "wght" 620 }
@@ -61,12 +62,12 @@ test('unsupported properties and at-rules are reported with line numbers', () =>
   colour: red;
 }
 @scope (.card) { .x { color: red } }
-.c { offset-path: none; }`);
+.c { field-sizing: content; }`);
   assert.deepEqual(f.map(x => x.line), [2, 3, 5, 6]);
   assert.match(f[0].message, /first letter/);
   assert.match(f[1].message, /colour/);
   assert.match(f[2].message, /@scope/);
-  assert.match(f[3].message, /motion paths/);
+  assert.match(f[3].message, /size the control/);
 });
 
 test('comments and strings do not confuse the linter', () => {

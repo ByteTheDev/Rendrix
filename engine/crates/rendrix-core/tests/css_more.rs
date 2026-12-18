@@ -836,3 +836,35 @@ fn shape_outside_changes_line_insets_on_both_sides() {
         assert_eq!(inset(100.0), 0.0);
     }
 }
+
+#[test]
+fn motion_path_uses_arc_length_and_rotates_hit_regions() {
+    let mut e = engine(
+        r#"<div id="dot"></div>"#,
+        "body{margin:0} div{position:absolute;width:40px;height:10px;background:red;
+         offset-path:path('M20 20 H120 V220');animation:travel 3s linear forwards}
+         @keyframes travel{from{offset-distance:0px}to{offset-distance:100%}}",
+        320.0, 300.0,
+    );
+    let dot = by_id(&e, "dot");
+    e.update(0.5);
+    assert_eq!(e.hit_test(85.0, 20.0), Some(dot));
+    e.update(2.0);
+    assert_eq!(e.hit_test(120.0, 135.0), Some(dot));
+    assert_ne!(e.hit_test(135.0, 120.0), Some(dot));
+    e.update(3.0);
+    assert_eq!(e.hit_test(120.0, 220.0), Some(dot));
+}
+
+#[test]
+fn curved_motion_and_closed_paths_support_fixed_rotation_and_wrapping() {
+    let e = engine(
+        r#"<div id="curve"></div><div id="loop"></div>"#,
+        "body{margin:0}div{position:absolute;width:30px;height:6px;background:blue}
+         #curve{offset-path:path('M20 20 Q120 220 220 20');offset-distance:50%;offset-rotate:90deg}
+         #loop{offset-path:path('M10 10 h100 v100 h-100 Z');offset-distance:-25%;offset-rotate:0deg}",
+        300.0, 240.0,
+    );
+    assert_eq!(e.hit_test(120.0, 132.0), Some(by_id(&e, "curve")));
+    assert_eq!(e.hit_test(22.0, 110.0), Some(by_id(&e, "loop")));
+}
