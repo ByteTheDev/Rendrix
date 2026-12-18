@@ -372,9 +372,52 @@ pub const ANIMATABLE: &[&str] = &[
     "flex-grow",
     "flex-shrink",
     "gap",
+    "filter",
+    "backdrop-filter",
     "box-shadow",
     "text-shadow",
 ];
+
+fn lerp_filters(from: &[FilterOp], to: &[FilterOp], t: f32) -> Vec<FilterOp> {
+    use FilterOp::*;
+    // Pad shorter lists with the identity function of each missing operation.
+    let identity = |op| match op {
+        Blur(_) => Blur(0.0),
+        Brightness(_) => Brightness(1.0),
+        Contrast(_) => Contrast(1.0),
+        Saturate(_) => Saturate(1.0),
+        Opacity(_) => Opacity(1.0),
+        Grayscale(_) => Grayscale(0.0),
+        HueRotate(_) => HueRotate(0.0),
+        Invert(_) => Invert(0.0),
+        Sepia(_) => Sepia(0.0),
+        DropShadow { .. } => DropShadow { dx: 0.0, dy: 0.0, sigma: 0.0, color: Color::TRANSPARENT },
+    };
+    let mut result = Vec::with_capacity(from.len().max(to.len()));
+    for i in 0..from.len().max(to.len()) {
+        let a = from.get(i).copied().unwrap_or_else(|| identity(to[i]));
+        let b = to.get(i).copied().unwrap_or_else(|| identity(a));
+        result.push(match (a, b) {
+            (Blur(x), Blur(y)) => Blur(lerp(x, y, t).max(0.0)),
+            (Brightness(x), Brightness(y)) => Brightness(lerp(x, y, t).max(0.0)),
+            (Contrast(x), Contrast(y)) => Contrast(lerp(x, y, t).max(0.0)),
+            (Saturate(x), Saturate(y)) => Saturate(lerp(x, y, t).max(0.0)),
+            (Opacity(x), Opacity(y)) => Opacity(lerp(x, y, t).clamp(0.0, 1.0)),
+            (Grayscale(x), Grayscale(y)) => Grayscale(lerp(x, y, t).clamp(0.0, 1.0)),
+            (HueRotate(x), HueRotate(y)) => HueRotate(lerp(x, y, t)),
+            (Invert(x), Invert(y)) => Invert(lerp(x, y, t).clamp(0.0, 1.0)),
+            (Sepia(x), Sepia(y)) => Sepia(lerp(x, y, t).clamp(0.0, 1.0)),
+            (DropShadow { dx, dy, sigma, color }, DropShadow { dx: x, dy: y, sigma: s, color: c }) => DropShadow {
+                dx: lerp(dx, x, t),
+                dy: lerp(dy, y, t),
+                sigma: lerp(sigma, s, t).max(0.0),
+                color: color.lerp(c, t),
+            },
+            _ => return if t < 0.5 { from } else { to }.to_vec(),
+        });
+    }
+    result
+}
 
 fn lerp_shadows(from: &[Shadow], to: &[Shadow], t: f32) -> Vec<Shadow> {
     // An incompatible inset pair makes the entire list discrete.
@@ -428,6 +471,8 @@ pub fn property_differs(prop: &str, a: &ComputedStyle, b: &ComputedStyle) -> boo
         "flex-shrink" => a.flex_shrink != b.flex_shrink,
         "gap" => a.row_gap != b.row_gap || a.column_gap != b.column_gap,
         "text-shadow" => a.text_shadow != b.text_shadow,
+        "filter" => a.filter != b.filter,
+        "backdrop-filter" => a.backdrop_filter != b.backdrop_filter,
         "box-shadow" => a.box_shadow != b.box_shadow,
         _ => false,
     }
@@ -482,6 +527,8 @@ pub fn interpolate_property(prop: &str, from: &ComputedStyle, to: &ComputedStyle
             out.row_gap = lerp_dim(from.row_gap, to.row_gap, t);
             out.column_gap = lerp_dim(from.column_gap, to.column_gap, t);
         }
+        "filter" => out.filter = lerp_filters(&from.filter, &to.filter, t),
+        "backdrop-filter" => out.backdrop_filter = lerp_filters(&from.backdrop_filter, &to.backdrop_filter, t),
         "box-shadow" => out.box_shadow = lerp_shadows(&from.box_shadow, &to.box_shadow, t),
         "text-shadow" => out.text_shadow = lerp_shadows(&from.text_shadow, &to.text_shadow, t),
         _ => return false,
@@ -526,6 +573,8 @@ fn touched_properties(decls: &[Declaration]) -> Vec<&'static str> {
             "flex-grow" => &["flex-grow"],
             "gap" | "row-gap" | "column-gap" => &["gap"],
             "text-shadow" => &["text-shadow"],
+            "filter" => &["filter"],
+            "backdrop-filter" => &["backdrop-filter"],
             "box-shadow" => &["box-shadow"],
             _ => &[],
         };

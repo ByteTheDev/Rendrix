@@ -748,3 +748,24 @@ fn shadows_fade_between_none_and_multiple_layers() {
         e.update(start + 1.0);
     }
 }
+
+#[test]
+fn filter_transitions_and_backdrop_keyframes() {
+    use rendrix_css::FilterOp::*;
+    let mut e = engine(
+        r#"<div id="glass"></div>"#,
+        "@keyframes frost{from{backdrop-filter:none}to{backdrop-filter:blur(16px) saturate(2)}}
+         div{transition:filter 1s linear;animation:frost 1s linear}
+         .active{filter:brightness(1.5) grayscale(1) drop-shadow(4px 8px 6px red)}",
+        400.0, 400.0,
+    );
+    let glass = by_id(&e, "glass");
+    e.doc.toggle_class(glass, "active", Some(true));
+    e.update(0.0);
+    e.update(0.5);
+    let s = e.style_of(glass).unwrap();
+    assert_eq!(s.backdrop_filter, [Blur(8.0), Saturate(1.5)]);
+    assert_eq!(s.filter[..2], [Brightness(1.25), Grayscale(0.5)]);
+    let DropShadow { dx, dy, color, .. } = s.filter[2] else { panic!("missing drop-shadow") };
+    assert_eq!((dx, dy, color.a), (2.0, 4.0, 0.5));
+}
