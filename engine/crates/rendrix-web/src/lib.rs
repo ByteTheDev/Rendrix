@@ -170,6 +170,15 @@ fn cursor_css(c: rendrix_css::Cursor) -> &'static str {
         Help => "help",
         ColResize => "col-resize",
         RowResize => "row-resize",
+        EwResize => "ew-resize",
+        NsResize => "ns-resize",
+        NwseResize => "nwse-resize",
+        NeswResize => "nesw-resize",
+        ZoomIn => "zoom-in",
+        ZoomOut => "zoom-out",
+        Progress => "progress",
+        Copy => "copy",
+        None => "none",
         Auto | Default => "default",
     }
 }
