@@ -15,6 +15,10 @@ machine only; macOS/Linux have not been measured.
 
 ## Executive summary
 
+- **Latest (2026-12-18, non-LTO interleaved A/B):** per-frame whole-tree work outside layout was
+  removed; every scenario is 40–66% faster and a one-item text edit is 1.08 ms, under the `< 3 ms`
+  goal. See "Per-frame whole-tree work removed outside layout" below; the bullets that follow
+  predate it.
 - **Interactive scenarios fit a 60 FPS budget (16.7 ms).** Quiet-machine medians (2026-12-10): hover
   1.74 ms, scroll 1.97 ms, a one-item text edit 4.01 ms, add/remove of ten items 3.17 ms, viewport resize
   9.84 ms. 120 FPS (8.3 ms) is met for hover and scrolling; mutations are not under the 3 ms goal, and the
@@ -435,6 +439,84 @@ Same window, same binary: **first frame 99.5 ms median** (samples 91.5, 92.1, 99
 **startup 454.3 ms median** (409.5–526.3). This replaces the 81.0 ms concurrent-load figure as the
 number to quote for this machine: the goal (`< 200 ms`) is met with margin, and the quiet number is
 *larger* than the loaded one because the loaded runs had a warmer font cache, not a faster frame.
+
+## Per-frame whole-tree work removed outside layout (2026-12-18)
+
+**Conditions.** Same machine (Windows 11, RTX 3060, Vulkan, 1000x700 @1x). Both binaries built with
+the *non-LTO* release overrides (`CARGO_PROFILE_RELEASE_LTO=false`, 16 codegen units) so the A/B
+could be rebuilt quickly; absolute numbers are therefore not comparable with the fat-LTO tables above,
+only the before/after ratio is. Five baseline and five optimised runs were **interleaved**; medians of
+the five below. Another agent's build was running on the machine for part of the window, which
+interleaving spreads over both sides. "Before" is `f52163f7` plus the bench change described below,
+so both sides measure the same thing.
+
+### What the profile showed
+
+Timing every step of `Session::frame` showed that after a DOM mutation, most of the frame was not
+style, layout or paint at all:
+
+- **`sync_focus` (~0.6 ms per DOM change).** `modal_scope` walked all 9,009 nodes looking for
+  `aria-modal`, on every frame whose `tree_epoch` moved.
+- **The JS `afterTask` hook (~0.35 ms per task after a detach).** `nodesFreed` → native
+  `take_freed` → `Document::collect_garbage`, a whole-arena mark-and-sweep with two full-size
+  allocations, ran after *every* JS task once anything had been detached. A frame runs several tasks.
+- **The canvas upload pass (~0.3 ms every rendered frame, windowed too).** `doc_canvases` walked the
+  whole document for `<canvas>` elements before each render, through `depth_first`, which allocated
+  a child vector per node. This was being counted in the bench's `GPU` column.
+- **Box patching (~25 µs per patched unit).** Each lookup of a unit in the box tree was a whole-tree
+  DFS, run several times per unit.
+- **Viewport resize sync (1.3 ms).** A viewport-only resize reuses every box, but passed no dirty
+  hint, so the Taffy sync re-converted all ~9k boxes.
+
+### What changed
+
+1. `Document::collect_garbage` inspects only the trees holding a node that was created, detached or
+   released since the last sweep (each such event records the node). A detached tree can only become
+   garbage through one of those events, so the freed set is the same as the full sweep's;
+   `garbage_collection_matches_a_full_sweep` checks that against a reference whole-arena sweep.
+2. `Document::depth_first` follows the sibling/parent links with no per-node allocation, and the new
+   lazy `Document::walk` lets `getElementById`/`querySelector` stop at the first match.
+3. Sticky `Document::has_aria_modal` / `has_canvas` flags (set when such an attribute or element is
+   first created, never cleared) let `modal_scope` and the canvas pass skip their walks in documents
+   that never had either. A stale `true` only costs the old walk.
+4. Box-unit lookups in `patch_tree_with_units` descend along the DOM ancestors of the unit (box ids
+   are node ids), falling back to the exhaustive search when that misses.
+5. A viewport-only resize hints the root box to the Taffy sync; the sync's source-`Arc` check still
+   re-syncs any box whose style changed. `viewport_only_resize_syncs_the_root_and_matches_a_fresh_layout`
+   pins both the one-node sync and the geometry.
+6. Layout maps keyed by box id (`LayoutResult.boxes`, the Taffy node cache, the collect sets) and the
+   paragraph cache use an Fx-style integer hasher (`rendrix_layout::IdHasher`) instead of SipHash.
+   The keys are engine-generated integers, so DoS resistance buys nothing there.
+
+**Bench methodology fix.** Each scenario now calls `settle` first. Previously the 150 ms
+`transition` left running by the class-toggle scenario was still running during the next scenarios,
+adding ~30 animating units to each of their frames. Once frames got faster it showed up as phantom
+box work in "hover". The "before" column below includes this fix too.
+
+### Before / after (medians of 5 interleaved runs, non-LTO build)
+
+| Scenario | before ms | after ms | Δ | CPU (total − GPU column) |
+|---|---:|---:|---:|---:|
+| Idle frame | 0.66 | **0.33** | −51% | 0.03 → 0.02 |
+| Toggle a class on 1 item | 1.69 | **0.67** | −61% | 1.00 → 0.33 |
+| Change text of 1 item | 2.79 | **1.08** | −61% | 2.00 → 0.71 |
+| Hover change | 0.72 | **0.40** | −44% | 0.05 → 0.04 |
+| Scroll one notch | 0.86 | **0.48** | −44% | 0.17 → 0.15 |
+| Add + remove 10 items | 2.67 | **0.94** | −65% | 1.89 → 0.60 |
+| Viewport resize | 8.58 | **5.11** | −40% | 7.50 → 4.56 |
+| JS `classList.toggle` | 1.74 | **0.59** | −66% | 0.94 → 0.26 |
+| Startup | 423.9 | 429.6 | +1% (noise) | |
+| First frame | 90.8 | 88.1 | −3% (noise) | |
+
+The `GPU` column also halved (e.g. idle 0.64 → 0.30 ms). The renderer did not change: that column
+times `Headless::render_timed`, which includes the canvas walk from item 3. The display list is
+unchanged (119 items / 1 batch / 773 instances).
+
+**`< 3 ms` mutation goal: met on this build** (text edit 1.08 ms, add/remove of ten items 0.94 ms). What is
+left of a text edit is mostly Taffy re-solving the 1,000-item flex column (~0.43 ms); of a resize,
+Taffy's own solve (~3.0 ms, of which ~0.35 ms is text measurement). Neither moves without the
+upstream Taffy cache change described in the 2026-12-10 section. Re-measure on a fat-LTO build on a
+quiet machine before quoting absolutes.
 
 ## What has not been measured
 

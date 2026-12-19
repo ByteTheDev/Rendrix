@@ -1,6 +1,6 @@
 //! Taffy-backed [`LayoutEngine`] with a persistent tree.
 
-use crate::{BoxLayout, InlineContent, LayoutEngine, LayoutKind, LayoutNode, LayoutResult, TextMeasurer};
+use crate::{BoxLayout, IdMap, IdSet, InlineContent, LayoutEngine, LayoutKind, LayoutNode, LayoutResult, TextMeasurer};
 use rendrix_css as css;
 use rendrix_css::{Dim, TrackItem, TrackSize};
 use std::collections::{HashMap, HashSet};
@@ -40,7 +40,7 @@ struct Cached {
 
 pub struct TaffyEngine {
     tree: TaffyTree<Ctx>,
-    nodes: HashMap<u64, Cached>,
+    nodes: IdMap<Cached>,
     /// Monotonic visit epoch; bumped once per layout.
     epoch: u32,
     /// Box id of the most recent root. A different root id drops the whole cached tree.
@@ -85,7 +85,7 @@ impl TaffyEngine {
     pub fn new() -> Self {
         TaffyEngine {
             tree: TaffyTree::new(),
-            nodes: HashMap::new(),
+            nodes: IdMap::default(),
             epoch: 0,
             root_id: None,
             last_new_nodes: 0,
@@ -129,7 +129,7 @@ impl TaffyEngine {
     /// subtree that contains a dirty node, otherwise a deep mutation would never be reached
     /// (its clean ancestors would short-circuit first). The hint's ids are box-tree ids, so
     /// generated/anonymous boxes in between are covered through the cached chain.
-    fn expand_affected(&self, dirty: &HashSet<u64>, affected: &mut HashSet<u64>) {
+    fn expand_affected(&self, dirty: &HashSet<u64>, affected: &mut IdSet) {
         for id in dirty {
             let mut cur = *id;
             loop {
@@ -181,7 +181,7 @@ impl TaffyEngine {
         dirtied: &mut Vec<(u64, bool)>,
         dropped: &mut Vec<u64>,
         dirty: Option<&HashSet<u64>>,
-        affected: &HashSet<u64>,
+        affected: &IdSet,
         force: bool,
     ) -> NodeId {
         // Dirty-aware fast path. A whole subtree can reuse its cached Taffy node when
@@ -341,7 +341,7 @@ impl TaffyEngine {
         // prevent us from ever reaching a changed descendant via the Arc backstop below.
         let dirty = dirty.filter(|d| !d.is_empty());
         // Expand dirty box ids to every ancestor so `sync` can always reach a changed node.
-        let mut affected = HashSet::new();
+        let mut affected = IdSet::default();
         if let Some(d) = dirty {
             self.expand_affected(d, &mut affected);
         }
@@ -385,7 +385,7 @@ impl TaffyEngine {
             let mut dropped2 = Vec::new();
             // The resolved tree has fresh style Arcs and grid contexts on every node, so the
             // dirty hint is meaningless for it: fall back to a forced, full second sync pass.
-            let empty = HashSet::new();
+            let empty = IdSet::default();
             let root_node2 = self.sync(&resolved, NO_PARENT, None, false, &mut stats, &mut tmp, &mut dirtied2, &mut dropped2, None, &empty, true);
             self.resolve_drops(&dropped2, out);
             compute_with_measure(&mut self.tree, root_node2, avail, measurer);
@@ -435,11 +435,11 @@ impl TaffyEngine {
     /// Ids missing from `out` are always re-read, so a caller with an empty result degrades
     /// to a full collect.
     fn collect_touched(&mut self, dirtied: &[(u64, bool)], out: &mut LayoutResult) {
-        let mut must: HashSet<u64> = HashSet::with_capacity(dirtied.len().saturating_mul(2) + 1);
+        let mut must: IdSet = IdSet::with_capacity_and_hasher(dirtied.len().saturating_mul(2) + 1, Default::default());
         if let Some(root) = self.root_id {
             must.insert(root);
         }
-        let mut visited: HashSet<u64> = HashSet::with_capacity(must.len().saturating_mul(4) + 8);
+        let mut visited: IdSet = IdSet::with_capacity_and_hasher(must.len().saturating_mul(4) + 8, Default::default());
         let mut collected = 0usize;
         // Read every dirtied node first (they were re-solved, so their caches are gone).
         for &(id, inputs_changed) in dirtied {
@@ -466,7 +466,7 @@ impl TaffyEngine {
 
     /// Read one node's fresh geometry into `out`. Returns whether it differs from the
     /// previously carried value (a missing entry counts as changed: it must be re-read).
-    fn collect_read(&self, id: u64, visited: &mut HashSet<u64>, out: &mut LayoutResult, collected: &mut usize) -> bool {
+    fn collect_read(&self, id: u64, visited: &mut IdSet, out: &mut LayoutResult, collected: &mut usize) -> bool {
         let Some(c) = self.nodes.get(&id) else { return false };
         if !visited.insert(id) {
             // Already read this frame (a node can be dirtied twice, e.g. style + children).
@@ -483,8 +483,8 @@ impl TaffyEngine {
     fn collect_node(
         &self,
         id: u64,
-        must: &HashSet<u64>,
-        visited: &mut HashSet<u64>,
+        must: &IdSet,
+        visited: &mut IdSet,
         out: &mut LayoutResult,
         collected: &mut usize,
     ) {
@@ -616,7 +616,7 @@ impl LayoutEngine for TaffyEngine {
 
 /// Full recursive collect for paths with no incremental information (the mixed-calc second
 /// pass, whose geometry changes tree-wide). Every reachable box is re-read from Taffy.
-fn collect_full(tree: &TaffyTree<Ctx>, n: &LayoutNode, nodes: &HashMap<u64, Cached>, out: &mut LayoutResult, collected: &mut usize) {
+fn collect_full(tree: &TaffyTree<Ctx>, n: &LayoutNode, nodes: &IdMap<Cached>, out: &mut LayoutResult, collected: &mut usize) {
     if let Some(c) = nodes.get(&n.id) {
         let l = tree.layout(c.node).unwrap();
         *collected += 1;
@@ -682,8 +682,8 @@ fn compute_with_measure(tree: &mut TaffyTree<Ctx>, root_node: NodeId, avail: Siz
 
 /// The ids of every box whose `width` is `fit-content`, children before parents so an inner
 /// box is already pinned when an enclosing one measures it.
-fn fit_content_boxes(n: &LayoutNode, nodes: &HashMap<u64, Cached>) -> Vec<(u64, Option<Dim>)> {
-    fn walk(n: &LayoutNode, nodes: &HashMap<u64, Cached>, out: &mut Vec<(u64, Option<Dim>)>) {
+fn fit_content_boxes(n: &LayoutNode, nodes: &IdMap<Cached>) -> Vec<(u64, Option<Dim>)> {
+    fn walk(n: &LayoutNode, nodes: &IdMap<Cached>, out: &mut Vec<(u64, Option<Dim>)>) {
         for c in &n.children {
             walk(c, nodes, out);
         }
@@ -839,7 +839,7 @@ fn content_box_size(b: &BoxLayout) -> (f32, f32) {
     (w, h)
 }
 
-fn resolve_tree_calcs(n: &LayoutNode, parent_w: f32, parent_h: f32, boxes: &HashMap<u64, BoxLayout>) -> LayoutNode {
+fn resolve_tree_calcs(n: &LayoutNode, parent_w: f32, parent_h: f32, boxes: &IdMap<BoxLayout>) -> LayoutNode {
     let (my_w, my_h) = boxes.get(&n.id).map(content_box_size).unwrap_or((parent_w, parent_h));
     let mut resolved = resolve_style_calcs(&n.style, parent_w, parent_h);
     // A grid's own tracks resolve against its content box, not its containing block.

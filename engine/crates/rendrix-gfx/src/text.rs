@@ -152,9 +152,10 @@ pub struct TextSystem {
     fonts: FontSystem,
     font_state: FontState,
     swash: SwashCache,
-    cache: HashMap<ParaKey, CacheEntry>,
+    // Integer keys hashed once per text measurement: a fast hasher (see `IdHasher`).
+    cache: HashMap<ParaKey, CacheEntry, rendrix_layout::IdBuildHasher>,
     /// One fully shaped paragraph per content key (the rewrap clone source).
-    templates: HashMap<u64, TemplateEntry>,
+    templates: rendrix_layout::IdMap<TemplateEntry>,
     clock: u64,
     installed: HashSet<String>,
     /// Stats for tests/profiling.
@@ -275,7 +276,7 @@ impl TextSystem {
         FONT_DB_LOAD_NANOS.with(|c| c.set(start.elapsed().as_nanos() as u64));
         let fonts = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
         let installed = build_installed(&fonts);
-        TextSystem { fonts, font_state: FontState::Loaded, swash: SwashCache::new(), cache: HashMap::new(), templates: HashMap::new(), clock: 0, installed, shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0 }
+        TextSystem { fonts, font_state: FontState::Loaded, swash: SwashCache::new(), cache: HashMap::default(), templates: rendrix_layout::IdMap::default(), clock: 0, installed, shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0 }
     }
 
     /// Native: the font database loads on a background thread (disk cache hit or full
@@ -299,7 +300,7 @@ impl TextSystem {
         // A placeholder font system: cheap to build (empty database), replaced by
         // `ensure_loaded` before anything can consume it.
         let fonts = FontSystem::new_with_locale_and_db(sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string()), fontdb::Database::new());
-        TextSystem { fonts, font_state: FontState::Loading(rx), swash: SwashCache::new(), cache: HashMap::new(), templates: HashMap::new(), clock: 0, installed: HashSet::new(), shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0 }
+        TextSystem { fonts, font_state: FontState::Loading(rx), swash: SwashCache::new(), cache: HashMap::default(), templates: rendrix_layout::IdMap::default(), clock: 0, installed: HashSet::new(), shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0 }
     }
 
     /// Block until the background font-DB load (if any) finished and install the result.

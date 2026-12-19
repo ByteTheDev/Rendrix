@@ -195,9 +195,51 @@ pub struct BoxLayout {
     pub padding: [f32; 4],
 }
 
+/// A fast hasher for box ids. Box ids are engine-generated integers (never attacker-chosen
+/// keys), so SipHash's DoS resistance buys nothing here, while per-frame geometry sync and
+/// collect do one lookup per box: an Fx-style multiply hash keeps those lookups cheap.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(*b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+/// `BuildHasher` for [`IdHasher`].
+pub type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
+/// A map keyed by box id.
+pub type IdMap<V> = HashMap<u64, V, IdBuildHasher>;
+/// A set of box ids.
+pub type IdSet = HashSet<u64, IdBuildHasher>;
+
 #[derive(Debug, Default)]
 pub struct LayoutResult {
-    pub boxes: HashMap<u64, BoxLayout>,
+    pub boxes: IdMap<BoxLayout>,
 }
 
 pub trait LayoutEngine {

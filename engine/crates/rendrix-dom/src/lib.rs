@@ -159,6 +159,17 @@ pub struct Document {
     mutations: Vec<MutationRecord>,
     freed: Vec<NodeId>,
     gc_pending: bool,
+    /// Nodes that may root an unreferenced detached tree: every node that was created, detached or
+    /// released since the last sweep. A detached tree can only become garbage through one of those
+    /// three events, so `collect_garbage` inspects the trees holding these nodes instead of marking
+    /// the whole arena (which cost ~0.4 ms per JS task on a 9k-node document).
+    gc_candidates: Vec<NodeId>,
+    /// Sticky: some element has had an `aria-modal` attribute. Lets the frame driver skip its
+    /// whole-tree modal-scope walk in the common case of a document without modal dialogs.
+    pub has_aria_modal: bool,
+    /// Sticky: a `<canvas>` element has been created in this document. Lets the per-frame canvas
+    /// upload pass skip its whole-tree walk for documents that never had a canvas.
+    pub has_canvas: bool,
     /// A `<style>`/`<link>` element or its content changed; stylesheets must be re-collected.
     pub sheets_dirty: bool,
     /// Whether any inline `style=""` attribute in the document may depend on the viewport
@@ -184,6 +195,42 @@ pub struct Document {
     /// The focused element, or `None`. `Document::focused` reads this instead of scanning the
     /// tree, so focus queries cost O(depth) rather than O(nodes).
     focused_node: Option<NodeId>,
+}
+
+/// Pre-order iterator over a subtree, following the sibling/parent links (no allocation).
+pub struct Walk<'a> {
+    doc: &'a Document,
+    start: NodeId,
+    next: Option<NodeId>,
+}
+
+impl Iterator for Walk<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        let cur = self.next?;
+        let nodes = &self.doc.nodes;
+        self.next = match nodes[cur as usize].first_child {
+            Some(c) => Some(c),
+            None => {
+                let mut n = cur;
+                loop {
+                    if n == self.start {
+                        break None;
+                    }
+                    let node = &nodes[n as usize];
+                    if let Some(s) = node.next {
+                        break Some(s);
+                    }
+                    match node.parent {
+                        Some(p) => n = p,
+                        None => break None,
+                    }
+                }
+            }
+        };
+        Some(cur)
+    }
 }
 
 impl Default for Document {
@@ -221,6 +268,9 @@ impl Document {
             mutations: Vec::new(),
             freed: Vec::new(),
             gc_pending: false,
+            gc_candidates: Vec::new(),
+            has_aria_modal: false,
+            has_canvas: false,
             sheets_dirty: true,
             inline_viewport_units: false,
             inline_container_units: false,
@@ -259,12 +309,23 @@ impl Document {
 
     fn alloc(&mut self, kind: NodeKind) -> NodeId {
         let node = Node { kind, parent: None, first_child: None, last_child: None, prev: None, next: None, refs: 0 };
-        if let Some(id) = self.free.pop() {
+        let id = if let Some(id) = self.free.pop() {
             self.nodes[id as usize] = node;
             id
         } else {
             self.nodes.push(node);
             (self.nodes.len() - 1) as NodeId
+        };
+        self.note_gc_candidate(id);
+        id
+    }
+
+    fn note_gc_candidate(&mut self, id: NodeId) {
+        self.gc_candidates.push(id);
+        // Between sweeps the list only grows; keep it bounded by the arena size.
+        if self.gc_candidates.len() > 2 * self.nodes.len() + 1024 {
+            self.gc_candidates.sort_unstable();
+            self.gc_candidates.dedup();
         }
     }
 
@@ -272,6 +333,9 @@ impl Document {
 
     pub fn create_element(&mut self, tag: &str) -> NodeId {
         let tag = tag.to_ascii_lowercase();
+        if tag == "canvas" {
+            self.has_canvas = true;
+        }
         let mut form = FormState::default();
         if tag == "input" {
             form.value = String::new();
@@ -392,15 +456,13 @@ impl Document {
     }
 
     pub fn depth_first(&self, start: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let mut stack = vec![start];
-        while let Some(n) = stack.pop() {
-            out.push(n);
-            let mut kids: Vec<NodeId> = self.children(n).collect();
-            kids.reverse();
-            stack.extend(kids);
-        }
-        out
+        self.walk(start).collect()
+    }
+
+    /// `start` and its descendants in pre-order (document order), lazily: a search can stop at
+    /// its first match instead of materializing the whole subtree.
+    pub fn walk(&self, start: NodeId) -> Walk<'_> {
+        Walk { doc: self, start, next: Some(start) }
     }
 
     /// Target → root ancestors, the order events bubble through.
@@ -509,6 +571,7 @@ impl Document {
         n.parent = None;
         n.prev = None;
         n.next = None;
+        self.note_gc_candidate(id);
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<NodeId, DomError> {
@@ -696,6 +759,9 @@ impl Document {
             None => e.attrs.push((name.clone(), value.to_string())),
         }
         Self::sync_cached_attr(e, &name, Some(value));
+        if name == "aria-modal" {
+            self.has_aria_modal = true;
+        }
         // P3: remember viewport-dependent inline styles so resize can decide whether
         // computed styles are provably unaffected (html.rs parses through here too).
         if name == "style" && rendrix_css::values::value_uses_viewport_units(value) {
@@ -1111,6 +1177,7 @@ impl Document {
     pub fn release(&mut self, id: NodeId) {
         if let Some(n) = self.nodes.get_mut(id as usize) {
             n.refs = n.refs.saturating_sub(1);
+            self.note_gc_candidate(id);
         }
         self.gc_pending = true;
     }
@@ -1121,14 +1188,20 @@ impl Document {
             return Vec::new();
         }
         self.gc_pending = false;
-        let mut reachable = vec![false; self.nodes.len()];
-        for n in self.depth_first(self.root) {
-            reachable[n as usize] = true;
-        }
+        // Every unreferenced detached tree holds a node that was created, detached or released
+        // since it was last found alive, so only the trees of those candidates need a look.
+        let candidates = std::mem::take(&mut self.gc_candidates);
+        let mut seen: HashSet<NodeId> = HashSet::new();
         let mut freed = Vec::new();
-        for id in 0..self.nodes.len() as NodeId {
-            let node = &self.nodes[id as usize];
-            if reachable[id as usize] || matches!(node.kind, NodeKind::Free) || node.parent.is_some() {
+        for c in candidates {
+            if !self.nodes.get(c as usize).is_some_and(|n| !matches!(n.kind, NodeKind::Free)) {
+                continue;
+            }
+            let mut id = c;
+            while let Some(p) = self.nodes[id as usize].parent {
+                id = p;
+            }
+            if id == self.root || !seen.insert(id) {
                 continue;
             }
             // `id` is the root of a detached tree.
@@ -1349,6 +1422,69 @@ mod tests {
         assert!(!d.is_alive(dropped) && d.is_alive(kept));
         let reused = el(&mut d, "p");
         assert!(freed.contains(&reused), "freed slots are reused");
+    }
+
+    #[test]
+    fn garbage_collection_matches_a_full_sweep() {
+        // The sweep only inspects trees holding a created, detached or released node; check it
+        // still frees exactly what the old whole-arena mark-and-sweep freed.
+        let mut d = Document::new();
+        let body = d.body().unwrap();
+        d.set_inner_html(body, "<div id=a><p><b>x</b></p></div><div id=b><i>y</i></div><span id=c>z</span>");
+        let a = d.get_element_by_id("a").unwrap();
+        let b = d.get_element_by_id("b").unwrap();
+        let c = d.get_element_by_id("c").unwrap();
+        // Created and never attached; no wrapper.
+        let orphan = el(&mut d, "em");
+        let orphan_kid = el(&mut d, "u");
+        d.append_child(orphan, orphan_kid).unwrap();
+        // Detached but referenced: survives.
+        d.retain(b);
+        d.remove_child(body, b).unwrap();
+        // Moved, not detached for good: survives.
+        d.remove_child(body, c).unwrap();
+        d.append_child(a, c).unwrap();
+        // Detached, unreferenced: freed with its whole subtree.
+        let a_tree = d.depth_first(a);
+        d.remove_child(body, a).unwrap();
+        // Reference: the whole-arena sweep (every parentless, unreachable tree with no refs).
+        let reachable: HashSet<NodeId> = d.depth_first(d.root()).into_iter().collect();
+        let mut want: Vec<NodeId> = Vec::new();
+        for id in 0..d.nodes.len() as NodeId {
+            let n = &d.nodes[id as usize];
+            if reachable.contains(&id) || matches!(n.kind, NodeKind::Free) || n.parent.is_some() {
+                continue;
+            }
+            let tree = d.depth_first(id);
+            if tree.iter().all(|m| d.nodes[*m as usize].refs == 0) {
+                want.extend(tree);
+            }
+        }
+        want.sort_unstable();
+        for n in a_tree.iter().chain([orphan, orphan_kid].iter()) {
+            assert!(want.contains(n), "the reference sweep frees {n}");
+        }
+        let mut freed = d.collect_garbage();
+        freed.sort_unstable();
+        assert_eq!(freed, want);
+        assert!(d.is_alive(b) && d.is_alive(body));
+        assert!(d.collect_garbage().is_empty(), "nothing pending: no sweep");
+        d.release(b);
+        assert_eq!(d.collect_garbage().len(), 3, "b, its <i> and the text once the wrapper is gone");
+        // The live tree is untouched.
+        assert!(d.depth_first(d.root()).iter().all(|n| d.is_alive(*n)));
+    }
+
+    #[test]
+    fn depth_first_is_pre_order_and_stays_inside_the_start() {
+        let mut d = Document::new();
+        let body = d.body().unwrap();
+        d.set_inner_html(body, "<div id=a><p id=p><b id=b></b></p><i id=i></i></div><div id=z></div>");
+        let id = |d: &Document, s: &str| d.get_element_by_id(s).unwrap();
+        let order: Vec<NodeId> = ["a", "p", "b", "i"].iter().map(|s| id(&d, s)).collect();
+        assert_eq!(d.depth_first(id(&d, "a")), order, "a following sibling is never visited");
+        assert_eq!(d.depth_first(id(&d, "b")), vec![id(&d, "b")]);
+        assert_eq!(d.depth_first(id(&d, "i")), vec![id(&d, "i")]);
     }
 
     #[test]
