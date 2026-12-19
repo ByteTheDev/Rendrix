@@ -49,6 +49,9 @@ jobs:
       - name: Docs are regenerated
         run: node website/build-docs.mjs --check
 
+      - name: Install workspace dependencies
+        run: npm install --no-audit --no-fund --package-lock=false
+
       - name: CLI tests
         run: node --test packages/cli/test/*.test.mjs
 

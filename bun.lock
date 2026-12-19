@@ -31,7 +31,7 @@
     },
     "packages/cli": {
       "name": "@renasine-studios/rendrix",
-      "version": "0.6.0",
+      "version": "0.6.5",
       "bin": {
         "rendrix": "bin/rendrix.mjs",
       },
@@ -57,7 +57,7 @@
     },
     "packages/types": {
       "name": "rendrix",
-      "version": "0.6.0",
+      "version": "0.6.5",
     },
     "packages/vue-adapter": {
       "name": "rendrix-vue-adapter",

@@ -52,6 +52,22 @@
       "file": "project.md"
     },
     {
+      "id": "design",
+      "title": "Designing apps",
+      "group": "Start",
+      "summary": "Designed templates, the rendrix/ui kit and themes, and checking the result visually.",
+      "sections": [
+        "Start from a designed template",
+        "The design kit",
+        "Components",
+        "Tokens and theme hooks",
+        "Making it not look generic",
+        "The visual check loop",
+        "CSS the engine handles differently"
+      ],
+      "file": "design.md"
+    },
+    {
       "id": "pipeline",
       "title": "Build pipeline",
       "group": "How it works",

@@ -49,6 +49,9 @@ pub(crate) struct TableSlots {
     pub cells: HashMap<NodeId, Slot>,
     /// Captions, in document order. They occupy the rows above the cells.
     pub captions: Vec<NodeId>,
+    /// The cell covering each `(row, column)` slot, for collapsed borders.
+    pub occupant: HashMap<(usize, usize), NodeId>,
+    pub row_count: usize,
 }
 
 /// A cell's declared `colspan` and `rowspan` (`rowspan="0"` means "to the end of the row group").
@@ -220,6 +223,7 @@ impl TableSlots {
                     for y in r..r + rows {
                         for x in column..column + columns {
                             taken.insert((y, x));
+                            out.occupant.insert((first_row + y, x), cell);
                         }
                     }
                     out.cells.insert(cell, Slot { row: first_row + r, rows, column, columns });
@@ -229,6 +233,7 @@ impl TableSlots {
             }
             first_row += height;
         }
+        out.row_count = first_row;
         out.column_count = out.column_count.max(declared.len()).max(1);
         declared.resize(out.column_count, ColumnWidth::default());
         for (cell, slot) in &out.cells {

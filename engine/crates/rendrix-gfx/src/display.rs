@@ -1,7 +1,7 @@
 //! The display list: what to draw, in paint order, independent of how the GPU draws it.
 
 use rendrix_css::animation::Matrix;
-use rendrix_css::{Color, FilterOp};
+use rendrix_css::{BlendMode, Color, FilterOp};
 use rendrix_layout::InlineContent;
 use std::sync::Arc;
 
@@ -30,6 +30,28 @@ pub enum Fill {
     /// Angle in radians (CSS convention: 0 = to top). Up to four stops are rendered.
     Linear { angle: f32, stops: Vec<(Color, f32)> },
     Radial { stops: Vec<(Color, f32)> },
+    /// A CSS gradient with any number of stops, in any of the three shapes, optionally
+    /// repeating. Stops are `(colour, position)` with positions already fixed up
+    /// (monotonic; fractions of the gradient line, or of a turn for conic).
+    Gradient(Gradient),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    pub shape: GradientShape,
+    pub stops: Vec<(Color, f32)>,
+    /// `repeating-*-gradient`: the stop range tiles along the gradient line.
+    pub repeating: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientShape {
+    /// Angle in radians (0 = to top, clockwise); the line spans the rect like CSS.
+    Linear { angle: f32 },
+    /// Centre and radii in the same (logical, pre-transform) coordinates as the rect.
+    Radial { center: [f32; 2], radii: [f32; 2] },
+    /// Centre in rect coordinates; `from` in radians (0 = up, clockwise).
+    Conic { center: [f32; 2], from: f32 },
 }
 
 /// A rectangle's border, with independent width, colour and style per side.
@@ -118,7 +140,7 @@ pub struct MaskInfo {
     pub rect: [f32; 4],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LayerInfo {
     /// Border box in logical pixels. The offscreen target is sized from its device-space AABB.
     pub rect: [f32; 4],
@@ -136,6 +158,16 @@ pub struct LayerInfo {
     /// Per-pixel clip polygon, points in logical pixels relative to `rect.xy`.
     /// Empty means no polygon clip.
     pub polygon: Vec<[f32; 2]>,
+    /// How the composited layer combines with what is beneath it (`mix-blend-mode`, and the
+    /// `source-in`/`destination-out` operators behind `background-clip: text` and text strokes).
+    pub blend: BlendMode,
+    /// Force an offscreen group even with no other effect (`isolation: isolate`), so blending
+    /// inside it stays inside it.
+    pub isolate: bool,
+    /// A 3D transform with perspective: the content is drawn flat (in the coordinates of
+    /// `rect`) and composited as a quad through this homography, row-major
+    /// `[x', y', w] = H · [x, y, 1]`, into the parent's coordinates.
+    pub projection: Option<[f32; 9]>,
 }
 
 impl LayerInfo {
@@ -147,8 +179,11 @@ impl LayerInfo {
         self.mask.is_some()
             || self.opacity < 1.0
             || !self.backdrop.is_empty()
-            || self.filter.iter().any(|op| matches!(op, FilterOp::Blur(r) if *r > 0.0))
+            || self.filter.iter().any(|op| !op.is_instance_foldable())
             || !self.polygon.is_empty()
+            || self.blend != BlendMode::Normal
+            || self.isolate
+            || self.projection.is_some()
     }
 }
 

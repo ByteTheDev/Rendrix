@@ -1,0 +1,39 @@
+/* App-specific layout. Look and feel come from ui/ (tokens, components and the theme). */
+
+.chat { display: grid; grid-template-columns: 320px minmax(0, 1fr) 260px; height: 100vh; overflow: hidden; }
+
+.inbox { display: flex; flex-direction: column; min-height: 0; border-right: var(--border-width) solid var(--border); background: var(--surface); }
+.inbox header { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-5) var(--space-4) var(--space-3); }
+.inbox header .input-group { width: 100%; }
+.convos { flex: 1; overflow: auto; min-height: 0; padding: 0 var(--space-2) var(--space-3); }
+.convo { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: var(--space-3); align-items: center; padding: var(--space-3); border-radius: var(--radius-lg); cursor: pointer; }
+.convo:hover { background: var(--surface-2); }
+.convo.active { background: var(--accent-soft); }
+.convo .avatar { width: 40px; height: 40px; }
+.unread { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: var(--text-2xs); font-weight: 700; display: flex; align-items: center; justify-content: center; }
+
+.thread { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.thread-head { display: flex; align-items: center; gap: var(--space-3); height: 68px; padding: 0 var(--space-6); border-bottom: var(--border-width) solid var(--border); flex-shrink: 0; }
+.messages { flex: 1; overflow: auto; min-height: 0; padding: var(--space-6); display: flex; flex-direction: column; gap: var(--space-2); }
+.day { align-self: center; margin: var(--space-3) 0; }
+.msg { display: flex; gap: var(--space-2); align-items: flex-end; max-width: 72%; }
+.msg.me { align-self: flex-end; flex-direction: row-reverse; }
+.bubble { padding: 10px 14px; border-radius: 20px 20px 20px 6px; background: var(--surface); border: var(--border-width) solid var(--border); line-height: 1.45; box-shadow: var(--shadow-sm); }
+.msg.me .bubble { border-radius: 20px 20px 6px 20px; background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.msg .time { font-size: var(--text-2xs); color: var(--text-3); white-space: nowrap; padding-bottom: 4px; }
+.attachment { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: var(--space-3); align-items: center; margin-top: 8px; padding: 8px; border-radius: 14px; background: rgb(255 255 255 / 0.6); color: var(--text); }
+.attachment .thumb { width: 44px; height: 44px; border-radius: 10px; background: conic-gradient(from 45deg, #ff7a59, #ffd166, #7bdff2, #b388ff, #ff7a59); }
+.typing { display: flex; gap: 4px; padding: 14px; }
+.typing > i { display: block; width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); animation: bob 1s ease-in-out infinite; }
+.typing > i:nth-child(2) { animation-delay: 0.15s; }
+.typing > i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes bob { 0%, 60%, 100% { transform: translateY(0); } 30% { transform: translateY(-4px); } }
+
+.composer { display: flex; align-items: center; gap: var(--space-2); margin: 0 var(--space-6) var(--space-5); padding: 6px 6px 6px var(--space-4); border: var(--border-width) solid var(--border); border-radius: var(--radius-pill); background: var(--surface); box-shadow: var(--shadow); }
+.composer .input { flex: 1; border: 0; padding: 0; background: transparent; box-shadow: none; }
+.composer .input:focus { box-shadow: none; }
+
+.details { display: flex; flex-direction: column; gap: var(--space-5); padding: var(--space-6) var(--space-5); border-left: var(--border-width) solid var(--border); overflow: auto; min-height: 0; }
+.details .avatar-xl { width: 76px; height: 76px; font-size: 26px; }
+.shared { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.shared > span { aspect-ratio: 1; border-radius: var(--radius); }

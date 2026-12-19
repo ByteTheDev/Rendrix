@@ -221,6 +221,9 @@ struct TargetTex {
 }
 
 /// Fixed-size uniform block for the composite shader (7 vec4s, 112 bytes).
+/// Identity colour matrix for [`LayerU::cm`] / [`LayerU::bcm`].
+const IDENTITY_CM: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LayerU {
@@ -233,6 +236,15 @@ struct LayerU {
     fx2: [f32; 4],            // xy = backdrop grayscale / brightness (backdrop-filter ops)
     mask: [f32; 4],           // mask box in layer-local device px (zw <= 0 = no mask)
     mask_uv: [f32; 4],        // xy = mask texture origin, zw = mask texture extent
+    /// Content colour matrix (`filter`), rows `[m0, m1, m2, offset]` for r/g/b, then `[alpha, ..]`.
+    cm: [[f32; 4]; 4],
+    /// Backdrop colour matrix (`backdrop-filter`), same layout.
+    bcm: [[f32; 4]; 4],
+    /// Projected quad corners (x·w, y·w, w) for perspective layers; `qw[0] <= 0` = unused.
+    qx: [f32; 4],
+    qy: [f32; 4],
+    qw: [f32; 4],
+    quv: [f32; 4],
 }
 
 /// Per-draw-chunk GPU state. Every pass of a top-level frame is recorded into a single
@@ -278,6 +290,8 @@ struct Composite {
     /// REPLACE-blend variant used for backdrop-filter layers: the shader resolves the
     /// backdrop itself, so the old destination must not be blended in a second time.
     replace_pipeline: wgpu::RenderPipeline,
+    src_in_pipeline: wgpu::RenderPipeline,
+    dst_out_pipeline: wgpu::RenderPipeline,
     /// Horizontal Gaussian pass into a layer-sized intermediate target.
     blur_pipeline: wgpu::RenderPipeline,
     /// Exact 1:1 copy of the finished offscreen frame into the caller's target view.
@@ -402,6 +416,12 @@ fn make_composite(device: &wgpu::Device, format: wgpu::TextureFormat) -> Composi
     let strip = wgpu::PrimitiveTopology::TriangleStrip;
     let pipeline = make_pipeline("rendrix composite pipeline", "vs_main", "fs_main", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), strip);
     let replace_pipeline = make_pipeline("rendrix composite replace", "vs_main", "fs_main", Some(wgpu::BlendState::REPLACE), strip);
+    // `source-in`: keep the layer only where the target already has alpha.
+    let src_in = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::DstAlpha, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add };
+    let src_in_pipeline = make_pipeline("rendrix composite source-in", "vs_main", "fs_main", Some(wgpu::BlendState { color: src_in, alpha: src_in }), strip);
+    // `destination-out`: erase the target where the layer has alpha.
+    let dst_out = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+    let dst_out_pipeline = make_pipeline("rendrix composite destination-out", "vs_main", "fs_main", Some(wgpu::BlendState { color: dst_out, alpha: dst_out }), strip);
     let blur_pipeline = make_pipeline("rendrix composite blur-h", "vs_main", "fs_blur_h", Some(wgpu::BlendState::REPLACE), strip);
     let blit_pipeline = make_pipeline("rendrix composite blit", "vs_blit", "fs_blit", Some(wgpu::BlendState::REPLACE), wgpu::PrimitiveTopology::TriangleList);
     let u_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -431,7 +451,7 @@ fn make_composite(device: &wgpu::Device, format: wgpu::TextureFormat) -> Composi
         address_mode_v: wgpu::AddressMode::ClampToEdge,
         ..Default::default()
     });
-    Composite { pipeline, replace_pipeline, blur_pipeline, blit_pipeline, u_layout, t_layout, u_buf, u_bind, sampler, slots: Vec::new(), slot_used: 0 }
+    Composite { pipeline, replace_pipeline, src_in_pipeline, dst_out_pipeline, blur_pipeline, blit_pipeline, u_layout, t_layout, u_buf, u_bind, sampler, slots: Vec::new(), slot_used: 0 }
 }
 
 /// Order resident glyphs newest-first for LRU repack (pure helper, unit-tested).
@@ -1696,7 +1716,7 @@ impl Renderer {
         // re-rasterising the whole prefix, so N backdrop layers cost O(N) work, not O(N^2).
         // The finished frame is published to the caller's view once, with a 1:1 blit.
         let segments = plan_segments(&list.items);
-        let need_acc = segments.iter().any(|s| matches!(s, Segment::Layer { info, .. } if !info.backdrop.is_empty()));
+        let need_acc = segments.iter().any(|s| matches!(s, Segment::Layer { info, .. } if !info.backdrop.is_empty() || info.blend.reads_backdrop()));
         let frame = self.target(size_px.0, size_px.1);
         let acc = if need_acc { Some(self.target(size_px.0, size_px.1)) } else { None };
         // Fold the clear into the first flat pass when one exists; only a layers-only
@@ -1721,7 +1741,7 @@ impl Renderer {
                     self.active_draw_slots.push(slot);
                 }
                 Segment::Layer { info, open, children } => {
-                    let backdrop = if !info.backdrop.is_empty() {
+                    let backdrop = if !info.backdrop.is_empty() || info.blend.reads_backdrop() {
                         if let Some(a) = acc.as_ref() {
                             self.snapshot_frame(enc, &frame, a);
                             acc.as_ref()
@@ -1784,7 +1804,7 @@ impl Renderer {
             });
             // The globals bind group references the instance buffer, so it must
             // be recreated — once per regrow, not once per frame.
-            slot.globals_bind = Self::make_globals_bind(&self.device, &self.g_layout, &self.globals_buf, &slot.inst_buf, self.webgl2);
+            slot.globals_bind = Self::make_globals_bind(&self.device, &self.g_layout, &slot.globals_buf, &slot.inst_buf, self.webgl2);
         }
         if !insts.is_empty() {
             self.queue.write_buffer(&slot.inst_buf, 0, bytemuck::cast_slice(&insts));
@@ -2039,8 +2059,14 @@ impl Renderer {
             params: [1.0, 0.0, 0.0, 0.0],
             filter: [0.0, 1.0, 0.0, 0.0],
             fx2: [0.0; 4],
+            cm: IDENTITY_CM,
+            bcm: IDENTITY_CM,
             mask: [0.0; 4],
             mask_uv: [0.0; 4],
+            qx: [0.0; 4],
+            qy: [0.0; 4],
+            qw: [0.0; 4],
+            quv: [0.0, 0.0, 1.0, 1.0],
         };
         self.queue.write_buffer(&self.comp.u_buf, 0, bytemuck::bytes_of(&u));
         let tb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2104,8 +2130,14 @@ impl Renderer {
             params: [0.0; 4],
             filter: [0.0; 4],
             fx2: [0.0; 4],
+            cm: IDENTITY_CM,
+            bcm: IDENTITY_CM,
             mask: [0.0; 4],
             mask_uv: [0.0; 4],
+            qx: [0.0; 4],
+            qy: [0.0; 4],
+            qw: [0.0; 4],
+            quv: [0.0, 0.0, 1.0, 1.0],
         };
         let slot = self.take_comp_slot();
         self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
@@ -2140,6 +2172,136 @@ impl Renderer {
         }
     }
 
+    /// A layer under a 3D transform with perspective: its children render flat, in the
+    /// coordinates of `info.rect`, into a padded target; the target then composites as a
+    /// quad whose corners go through the homography and the ancestors' 2D transforms, with
+    /// the homogeneous `w` handed to the rasterizer for perspective-correct sampling.
+    #[allow(clippy::too_many_arguments)]
+    fn render_projected_layer(
+        &mut self,
+        info: &LayerInfo,
+        h: [f32; 9],
+        open: &[Item],
+        children: &[Item],
+        list: &DisplayList,
+        text: &mut TextSystem,
+        target: &wgpu::TextureView,
+        enc: &mut wgpu::CommandEncoder,
+        size_px: (u32, u32),
+        scale: f32,
+    ) {
+        let mut xf = [scale, 0.0, 0.0, scale, 0.0, 0.0];
+        for item in open {
+            if let Item::PushTransform(m) = item {
+                xf = mat_mul(xf, *m);
+            }
+        }
+        let r = info.rect;
+        if r[2] <= 0.0 || r[3] <= 0.0 {
+            return;
+        }
+        // Plane point -> homogeneous device point; ancestors' 2D transforms act on (px, py, pw).
+        let corner = |x: f32, y: f32| {
+            let (px, py, pw) = (h[0] * x + h[1] * y + h[2], h[3] * x + h[4] * y + h[5], h[6] * x + h[7] * y + h[8]);
+            (xf[0] * px + xf[2] * py + xf[4] * pw, xf[1] * px + xf[3] * py + xf[5] * pw, pw)
+        };
+        let cs = [corner(r[0], r[1]), corner(r[0] + r[2], r[1]), corner(r[0], r[1] + r[3]), corner(r[0] + r[2], r[1] + r[3])];
+        // A corner at or behind the eye cannot be drawn as one quad.
+        if cs.iter().any(|c| c.2 <= 1e-4) {
+            return;
+        }
+        let dev: Vec<(f32, f32)> = cs.iter().map(|c| (c.0 / c.2, c.1 / c.2)).collect();
+        let span = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        // Texture resolution follows how large the plane gets on screen (capped).
+        let k = (span(dev[0], dev[1]).max(span(dev[2], dev[3])) / r[2]).max(span(dev[0], dev[2]).max(span(dev[1], dev[3])) / r[3]).clamp(scale, scale * 3.0);
+        let pad = 2u32;
+        let lw = ((r[2] * k).ceil() as u32 + 2 * pad).min(4096);
+        let lh = ((r[3] * k).ceil() as u32 + 2 * pad).min(4096);
+        let k = ((lw - 2 * pad) as f32 / r[2]).min((lh - 2 * pad) as f32 / r[3]);
+        self.last_layers += 1;
+        let ex = pad as f32 / k;
+        let mut child_items = vec![Item::PushTransform([1.0, 0.0, 0.0, 1.0, -r[0] + ex, -r[1] + ex])];
+        child_items.extend_from_slice(children);
+        child_items.push(Item::PopTransform);
+        let child_list = DisplayList {
+            width: list.width,
+            height: list.height,
+            background: Color::from_u8(0, 0, 0, 0.0),
+            items: child_items,
+            has_3d: children.iter().any(|i| matches!(i, Item::Scene3D(_))),
+            has_layers: children.iter().any(|i| matches!(i, Item::PushLayer(_))),
+        };
+        let layer_tex = self.target(lw, lh);
+        self.clear_target(enc, &layer_tex.view, Color::from_u8(0, 0, 0, 0.0));
+        let prev = self.rendering_layer;
+        self.rendering_layer = true;
+        self.render_inner(&child_list, text, &layer_tex.view, (lw, lh), k, enc);
+        self.rendering_layer = prev;
+        // The quad covers the whole padded texture (the plane grown by the pad), so the
+        // transparent ring fades the edges under bilinear sampling.
+        let (tw, th) = (lw as f32 / k, lh as f32 / k);
+        let cs = [corner(r[0] - ex, r[1] - ex), corner(r[0] - ex + tw, r[1] - ex), corner(r[0] - ex, r[1] - ex + th), corner(r[0] - ex + tw, r[1] - ex + th)];
+        if cs.iter().any(|c| c.2 <= 1e-4) {
+            self.release_target(layer_tex);
+            return;
+        }
+        let (bx0, by0, bx1, by1) = cs.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, c| (a.0.min(c.0 / c.2), a.1.min(c.1 / c.2), a.2.max(c.0 / c.2), a.3.max(c.1 / c.2)));
+        let u = LayerU {
+            viewport: [size_px.0 as f32, size_px.1 as f32, 0.0, 0.0],
+            layer_texel: [1.0 / lw as f32, 1.0 / lh as f32, 0.0, 0.0],
+            backdrop_texel: [1.0 / size_px.0 as f32, 1.0 / size_px.1 as f32, 0.0, 0.0],
+            // The quad's device bounds: inside them the rounded-corner coverage is 1.
+            rect: [bx0 - 1.0, by0 - 1.0, bx1 - bx0 + 2.0, by1 - by0 + 2.0],
+            params: [info.opacity, 0.0, 0.0, 0.0],
+            filter: [0.0, 1.0, 0.0, 0.0],
+            fx2: [0.0, 1.0, 0.0, 0.0],
+            mask: [0.0; 4],
+            mask_uv: [0.0, 0.0, 1.0, 1.0],
+            cm: rendrix_css::filter_color_matrix(&[]),
+            bcm: rendrix_css::filter_color_matrix(&[]),
+            qx: [cs[0].0, cs[1].0, cs[2].0, cs[3].0],
+            qy: [cs[0].1, cs[1].1, cs[2].1, cs[3].1],
+            qw: [cs[0].2, cs[1].2, cs[2].2, cs[3].2],
+            quv: [0.0, 0.0, 1.0, 1.0],
+        };
+        let slot = self.take_comp_slot();
+        self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
+        let ub = self.comp.slots[slot].bind.clone();
+        let tbind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rendrix projected layer bind"),
+            layout: &self.comp.t_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&layer_tex.view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.comp.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+            ],
+        });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("rendrix projected layer pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            // Ancestor clips (overflow) still cut the projected quad: their device AABB scissors it.
+            if let Some([sx, sy, sw, sh]) = open_clip_px(open, scale, size_px) {
+                pass.set_scissor_rect(sx, sy, sw, sh);
+            }
+            pass.set_pipeline(&self.comp.pipeline);
+            pass.set_bind_group(0, &ub, &[]);
+            pass.set_bind_group(1, &tbind, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        self.release_target(layer_tex);
+    }
+
     /// Render one isolated layer: children into a transparent target, then composite it
     /// (optionally over the already-captured `backdrop`) into the offscreen frame.
     fn render_layer(
@@ -2155,6 +2317,10 @@ impl Renderer {
         size_px: (u32, u32),
         scale: f32,
     ) {
+        if let Some(h) = info.projection {
+            self.render_projected_layer(info, h, open, children, list, text, target, enc, size_px, scale);
+            return;
+        }
         // Ancestor transforms replayed around the layer give its device-space rect.
         let mut xf = [scale, 0.0, 0.0, scale, 0.0, 0.0];
         for item in open {
@@ -2175,7 +2341,14 @@ impl Renderer {
         let (cb, bb) = (blur(&info.filter), blur(&info.backdrop));
         // The separable kernel reaches +/-3.5 sigma in each direction; pad enough that
         // the blurred halo is not clipped by the offscreen target bounds.
-        let reach = (cb + bb) * 3.5 * scale + 2.0;
+        // `drop-shadow()` paints the content again, offset and blurred: pad for that too.
+        let shadows: Vec<(f32, f32, f32, Color)> = info
+            .filter
+            .iter()
+            .filter_map(|op| if let FilterOp::DropShadow { dx, dy, sigma, color } = *op { (color.a > 0.0).then_some((dx, dy, sigma, color)) } else { None })
+            .collect();
+        let shadow_reach = shadows.iter().map(|(dx, dy, s, _)| dx.abs().max(dy.abs()) + s * 3.5).fold(0.0f32, f32::max);
+        let reach = ((cb + bb) * 3.5 + shadow_reach) * scale + 2.0;
         let x0 = (x0f - reach).floor().max(0.0);
         let y0 = (y0f - reach).floor().max(0.0);
         let x1 = (x1f + reach).ceil().min(size_px.0 as f32);
@@ -2218,6 +2391,8 @@ impl Renderer {
         // written to), so the REPLACE composite can cross-fade antialiased edges with it.
         let raw_view = backdrop.map(|b| b.view.clone()).unwrap_or_else(|| self.white_view.clone());
         let backdrop_needed = !info.backdrop.is_empty() && backdrop.is_some();
+        // `mix-blend-mode`: the shader blends with the raw backdrop snapshot and replaces.
+        let blend_code = if backdrop.is_some() { info.blend.code() } else { 0 };
         let (csig, bsig) = (cb * scale, bb * scale);
         // Separable blur: horizontal half into a layer-sized / full-viewport intermediate,
         // vertical half in the composite fragment shader. No-blur layers skip both passes.
@@ -2291,9 +2466,15 @@ impl Renderer {
             rect: [x0, y0, lw as f32, lh as f32],
             params: [info.opacity, csig, bsig, info.radius * scale],
             filter: [gray, bright, if backdrop_needed { 1.0 } else { 0.0 }, poly_px.len().min(MAX_POLY_POINTS) as f32],
-            fx2: [bg_gray, bg_bright, 0.0, 0.0],
+            fx2: [bg_gray, bg_bright, blend_code as f32, 0.0],
             mask: mask_rect,
             mask_uv,
+            cm: rendrix_css::filter_color_matrix(&info.filter),
+            bcm: rendrix_css::filter_color_matrix(&info.backdrop),
+            qx: [0.0; 4],
+            qy: [0.0; 4],
+            qw: [0.0; 4],
+            quv: [0.0, 0.0, 1.0, 1.0],
         };
         let slot = self.take_comp_slot();
         self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
@@ -2320,7 +2501,73 @@ impl Renderer {
             layer_tex.comp_bind = Some((sig, bind));
         }
         let tbind = layer_tex.comp_bind.as_ref().unwrap().1.clone();
-        let pipeline = if backdrop_needed { &self.comp.replace_pipeline } else { &self.comp.pipeline };
+        // Drop shadows first, beneath the content: the raw layer's alpha, blurred, recoloured
+        // by a colour matrix (no colour rows, the shadow colour as offset, alpha scaled) and
+        // drawn shifted by the offset. The first shadow in the list ends up on top.
+        for &(dx, dy, sigma, color) in shadows.iter().rev() {
+            let ssig = sigma * scale;
+            let blurred = (ssig > 0.05).then(|| self.target(lw, lh));
+            if let Some(h) = blurred.as_ref() {
+                self.blur_horizontal(enc, h, ssig, false, &layer_tex.view, &raw_view);
+            }
+            let src = blurred.as_ref().map(|t| t.view.clone()).unwrap_or_else(|| layer_tex.view.clone());
+            let mut su = u;
+            su.viewport[3] = 0.0;
+            su.rect = [x0 + dx * scale, y0 + dy * scale, lw as f32, lh as f32];
+            su.params[1] = if blurred.is_some() { ssig } else { 0.0 };
+            su.filter = [0.0, 1.0, 0.0, u.filter[3]];
+            su.cm = [[0.0, 0.0, 0.0, color.r], [0.0, 0.0, 0.0, color.g], [0.0, 0.0, 0.0, color.b], [color.a, 0.0, 0.0, 0.0]];
+            let sslot = self.take_comp_slot();
+            self.queue.write_buffer(&self.comp.slots[sslot].u_buf, 0, bytemuck::bytes_of(&su));
+            if !poly_px.is_empty() {
+                let mut data = vec![[0.0f32, 0.0f32, 0.0f32, 0.0f32]; MAX_POLY_POINTS];
+                for (d, p) in data.iter_mut().zip(poly_px.iter().take(MAX_POLY_POINTS)) {
+                    *d = [p[0], p[1], 0.0, 0.0];
+                }
+                self.queue.write_buffer(&self.comp.slots[sslot].poly_buf, 0, bytemuck::cast_slice(&data));
+            }
+            let sbind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rendrix drop-shadow textures bind"),
+                layout: &self.comp.t_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.white_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.comp.sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                ],
+            });
+            {
+                let ub = self.comp.slots[sslot].bind.clone();
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rendrix drop-shadow pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.comp.pipeline);
+                pass.set_bind_group(0, &ub, &[]);
+                pass.set_bind_group(1, &sbind, &[]);
+                pass.draw(0..4, 0..1);
+            }
+            if let Some(h) = blurred {
+                self.release_target(h);
+            }
+        }
+        let pipeline = if backdrop_needed || blend_code != 0 {
+            &self.comp.replace_pipeline
+        } else {
+            match info.blend {
+                rendrix_css::BlendMode::SourceIn => &self.comp.src_in_pipeline,
+                rendrix_css::BlendMode::DestinationOut => &self.comp.dst_out_pipeline,
+                _ => &self.comp.pipeline,
+            }
+        };
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rendrix composite pass"),
@@ -2446,6 +2693,25 @@ impl Renderer {
                         Fill::Solid(c) => i.c[0] = mul_alpha(*c, op),
                         Fill::Linear { angle, stops } => set_gradient(&mut i, 1.0, *angle, stops, op),
                         Fill::Radial { stops } => set_gradient(&mut i, 2.0, 0.0, stops, op),
+                        Fill::Gradient(_) => {}
+                    }
+                    if let Fill::Gradient(g) = &r.fill {
+                        // A border on a gradient box draws once, underneath, from its own
+                        // instance: chunk instances reuse the border fields for geometry.
+                        if let Some(b) = &r.border {
+                            let mut bi = i;
+                            bi.border = b.widths;
+                            bi.bcolor = mul_alpha(b.colors[0], op);
+                            for k in 0..4 {
+                                bi.bcolors[k] = mul_alpha(b.colors[k], op);
+                                bi.bstyle[k] = b.styles[k] as f32;
+                            }
+                            push_inst(insts, batches, Tex::Atlas, bi, blur_local);
+                        }
+                        for gi in gradient_insts(&i, &r.rect, g, op) {
+                            push_inst(insts, batches, Tex::Atlas, gi, blur_local);
+                        }
+                        continue;
                     }
                     if let Some(b) = &r.border {
                         i.border = b.widths;
@@ -2511,7 +2777,7 @@ impl Renderer {
                     let sc = (xf[0] * xf[3] - xf[1] * xf[2]).abs().sqrt().max(1e-3);
                     for g in &para.glyphs {
                         let run = &t.content.runs[g.run.min(t.content.runs.len() - 1)];
-                        let color = mul_alpha(run.style.color, op);
+                        let color = mul_alpha(run.style.text_fill_color.unwrap_or(run.style.color), op);
                         if color[3] <= 0.0 {
                             continue;
                         }
@@ -2556,27 +2822,62 @@ impl Renderer {
                         if !(deco.underline || deco.line_through || deco.overline) {
                             continue;
                         }
-                        let thick = (run.style.font_size / 14.0).max(1.0);
+                        let fs = run.style.font_size;
+                        let thick = deco.thickness.and_then(|d| d.resolve(fs)).unwrap_or((fs / 14.0).max(1.0)).max(0.5);
+                        let under = run.style.text_underline_offset.and_then(|d| d.resolve(fs)).unwrap_or(fs * 0.12);
                         let mut lines = Vec::new();
                         if deco.underline {
-                            lines.push(seg.line_y + run.style.font_size * 0.12);
+                            lines.push(seg.line_y + under);
                         }
                         if deco.line_through {
-                            lines.push(seg.line_y - run.style.font_size * 0.3);
+                            lines.push(seg.line_y - fs * 0.3);
                         }
                         if deco.overline {
-                            lines.push(seg.line_y - run.style.font_size * 0.85);
+                            lines.push(seg.line_y - fs * 0.85);
                         }
+                        let color = mul_alpha(deco.color.unwrap_or(run.style.color), op);
+                        let (x0, w) = (t.x + seg.x, seg.w);
                         for y in lines {
-                            let mut i = base([t.x + seg.x, t.y + y, seg.w, thick], 0.0);
-                            i.c[0] = mul_alpha(run.style.color, op);
-                            push_inst(insts, batches, Tex::Atlas, i, blur_local);
+                            let y = t.y + y;
+                            let mut put = |r: [f32; 4]| {
+                                let mut i = base(r, 0.0);
+                                i.c[0] = color;
+                                push_inst(insts, batches, Tex::Atlas, i, blur_local);
+                            };
+                            match deco.style {
+                                rendrix_css::DecorationStyle::Solid => put([x0, y, w, thick]),
+                                rendrix_css::DecorationStyle::Double => {
+                                    put([x0, y, w, thick]);
+                                    put([x0, y + thick * 2.0, w, thick]);
+                                }
+                                rendrix_css::DecorationStyle::Dotted | rendrix_css::DecorationStyle::Dashed => {
+                                    let (on, off) = if deco.style == rendrix_css::DecorationStyle::Dotted { (thick, thick) } else { (thick * 3.0, thick * 2.0) };
+                                    let mut x = x0;
+                                    while x < x0 + w {
+                                        put([x, y, on.min(x0 + w - x), thick]);
+                                        x += on + off;
+                                    }
+                                }
+                                rendrix_css::DecorationStyle::Wavy => {
+                                    // A sine drawn as short columns: amplitude and period grow with thickness.
+                                    let (amp, period, step) = (thick * 1.5, thick * 6.0 + 4.0, 1.0f32);
+                                    let mut x = x0;
+                                    while x < x0 + w {
+                                        let dy = amp * (std::f32::consts::TAU * (x - x0) / period).sin();
+                                        put([x, y + amp + dy, step.min(x0 + w - x) + 0.5, thick]);
+                                        x += step;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 Item::PushClip { rect, radius } => {
                     let r = intersect_rect(xf, rect, clip);
                     let sc = (xf[0] * xf[3] - xf[1] * xf[2]).abs().sqrt();
+                    // CSS clamps corner radii to the box (a 999px "pill" radius on a 6px-tall
+                    // bar is 3px); an unclamped radius would clip the whole box away.
+                    let radius = radius.min(rect[2].min(rect[3]) * 0.5).max(0.0);
                     st.clip.push(ClipEntry { rect: r, radius: radius * sc, ellipse: false });
                 }
                 Item::PushEllipseClip { rect } => {
@@ -2979,6 +3280,34 @@ fn is_close(item: &Item) -> bool {
     matches!(item, Item::PopTransform | Item::PopClip | Item::PopOpacity | Item::PopFilter | Item::PopBackdrop)
 }
 
+/// The device-px AABB of the clips open around a layer (`None` when nothing clips), for
+/// scissoring a projected layer's quad.
+fn open_clip_px(open: &[Item], scale: f32, size_px: (u32, u32)) -> Option<[u32; 4]> {
+    let mut xf_stack = vec![[scale, 0.0, 0.0, scale, 0.0, 0.0]];
+    let mut clip: Option<[f32; 4]> = None;
+    for item in open {
+        let xf = *xf_stack.last().unwrap();
+        match item {
+            Item::PushTransform(m) => xf_stack.push(mat_mul(xf, *m)),
+            Item::PushClip { rect, .. } | Item::PushEllipseClip { rect } => {
+                let pts = [mat_apply(xf, rect[0], rect[1]), mat_apply(xf, rect[0] + rect[2], rect[1]), mat_apply(xf, rect[0], rect[1] + rect[3]), mat_apply(xf, rect[0] + rect[2], rect[1] + rect[3])];
+                let (x0, y0, x1, y1) = pts.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, p| (a.0.min(p.0), a.1.min(p.1), a.2.max(p.0), a.3.max(p.1)));
+                clip = Some(match clip {
+                    None => [x0, y0, x1, y1],
+                    Some(c) => [c[0].max(x0), c[1].max(y0), c[2].min(x1), c[3].min(y1)],
+                });
+            }
+            _ => {}
+        }
+    }
+    let c = clip?;
+    let x0 = c[0].floor().clamp(0.0, size_px.0 as f32) as u32;
+    let y0 = c[1].floor().clamp(0.0, size_px.1 as f32) as u32;
+    let x1 = c[2].ceil().clamp(0.0, size_px.0 as f32) as u32;
+    let y1 = c[3].ceil().clamp(0.0, size_px.1 as f32) as u32;
+    Some([x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)])
+}
+
 fn closing(item: &Item) -> Option<Item> {
     match item {
         Item::PushTransform(_) => Some(Item::PopTransform),
@@ -3108,6 +3437,74 @@ fn set_gradient(i: &mut Inst, kind: f32, angle: f32, stops: &[(Color, f32)], op:
     }
 }
 
+/// Expand a [`Gradient`] into GPU instances. The shader evaluates up to four stops per
+/// instance, so longer ramps are split into chunks that share their boundary stop; each chunk
+/// is transparent outside its own range (flags 1/2), so together they paint the full ramp
+/// without overlap. Geometry (radial centre/radii, conic centre) travels in `bcolors[3]` and
+/// the repeat window in `bcolors[2]`; these are free because gradient chunks carry no border.
+fn gradient_insts(base: &Inst, rect: &[f32; 4], g: &Gradient, op: f32) -> Vec<Inst> {
+    let stops = &g.stops;
+    let n = stops.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut proto = *base;
+    proto.border = [0.0; 4];
+    proto.bcolors = [[0.0; 4]; 4];
+    proto.bstyle = [0.0; 4];
+    if n == 1 {
+        proto.c[0] = mul_alpha(stops[0].0, op);
+        return vec![proto];
+    }
+    let (kind, angle, geo) = match g.shape {
+        GradientShape::Linear { angle } => (1.0, angle, [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5, 0.0, 0.0]),
+        GradientShape::Radial { center, radii } => (2.0, 0.0, [center[0], center[1], radii[0].max(1e-3), radii[1].max(1e-3)]),
+        GradientShape::Conic { center, from } => (3.0, from, [center[0], center[1], 0.0, 0.0]),
+    };
+    proto.xf1[3] = kind;
+    proto.extra[0] = angle;
+    proto.bcolors[3] = geo;
+    let mut flags = 8u32;
+    if g.repeating {
+        let (first, last) = (stops[0].1, stops[n - 1].1);
+        let period = last - first;
+        if period <= 1e-6 {
+            // A zero-length repeating ramp renders as its last colour (CSS: the average,
+            // which for a hard ramp is visually the same for the common single-colour case).
+            proto.xf1[3] = 0.0;
+            proto.c[0] = mul_alpha(stops[n - 1].0, op);
+            return vec![proto];
+        }
+        flags |= 4;
+        proto.bcolors[2] = [first, period, 0.0, 0.0];
+    }
+    let mut out = Vec::with_capacity((n + 1) / 3);
+    let mut start = 0;
+    loop {
+        let end = (start + 3).min(n - 1);
+        let mut i = proto;
+        let mut f = flags;
+        if start > 0 {
+            f |= 1;
+        }
+        if end < n - 1 {
+            f |= 2;
+        }
+        i.clip_info[3] = f as f32;
+        i.extra[1] = (end - start + 1) as f32;
+        for (k, (c, p)) in stops[start..=end].iter().enumerate() {
+            i.c[k] = mul_alpha(*c, op);
+            i.stops[k] = *p;
+        }
+        out.push(i);
+        if end == n - 1 {
+            break;
+        }
+        start = end;
+    }
+    out
+}
+
 /// Fold a filter stack to per-instance factors: `(grayscale 0..1, brightness, blur radius px)`.
 /// Sequential grayscale ops compose as `1 - Π(1 - g)`; brightness multiplies; blur radii add
 /// (capped — the offset-copy expansion below is O(blur) work per instance).
@@ -3119,6 +3516,9 @@ fn filter_fold(stack: &[Vec<FilterOp>]) -> (f32, f32, f32) {
                 FilterOp::Grayscale(x) => g += (1.0 - g) * x,
                 FilterOp::Brightness(x) => b *= x,
                 FilterOp::Blur(x) => r += x,
+                // Colour-matrix ops always travel through an offscreen layer (see
+                // `FilterOp::is_instance_foldable`); the layer composite applies them.
+                _ => {}
             }
         }
     }
@@ -3380,6 +3780,27 @@ mod tests {
         assert_eq!(r.last_batches, 1, "atlas-sampled rects merge into a single batch, one pipeline");
         let c = px(&img, 200, 30, 120);
         assert!(c[0] > 240 && (c[1] as i32 - 127).abs() < 16 && (c[2] as i32 - 127).abs() < 16 && c[3] == 255, "50% red over white is pink-opaque: {c:?}");
+    }
+
+    #[test]
+    fn instance_buffer_regrow_keeps_viewport() {
+        // More instances than the initial capacity force a regrow mid-frame; the rebuilt
+        // bind group must still read this slot's viewport uniform, or the whole frame
+        // collapses to the clear colour.
+        let mut l = DisplayList::new(200.0, 200.0, Color::WHITE);
+        for i in 0..3000 {
+            let (x, y) = ((i % 100) as f32 * 2.0, (i / 100) as f32 * 2.0);
+            l.push(rect(x, y, 2.0, 2.0, Color::BLACK));
+        }
+        l.push(rect(100.0, 150.0, 40.0, 40.0, Color::from_u8(255, 0, 0, 1.0)));
+        let Some(ctx) = GpuContext::headless().ok() else { return };
+        let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
+        let mut t = TextSystem::new();
+        let img = r.render_to_rgba(&l, &mut t, (200, 200), 1.0);
+        assert!(r.last_instances > 1024);
+        assert_eq!(px(&img, 200, 10, 10)[0], 0, "grid painted");
+        let c = px(&img, 200, 120, 170);
+        assert!(c[0] > 240 && c[1] < 16, "last rect painted after the regrow: {c:?}");
     }
 
     #[test]
@@ -3768,7 +4189,7 @@ mod tests {
     // ---- Offscreen compositing layers --------------------------------------------------
 
     fn layer(rect: [f32; 4]) -> LayerInfo {
-        LayerInfo { rect, mask: None, radius: 0.0, opacity: 1.0, filter: Vec::new(), backdrop: Vec::new(), polygon: Vec::new() }
+        LayerInfo { rect, opacity: 1.0, ..Default::default() }
     }
 
     /// A `mask-image` slot multiplies the composited layer: transparent mask texels hide the
@@ -3794,6 +4215,7 @@ mod tests {
                 filter: Vec::new(),
                 backdrop: Vec::new(),
                 polygon: Vec::new(),
+                ..Default::default()
             }));
             l.push(rect(16.0, 16.0, 32.0, 32.0, Color::from_u8(255, 0, 0, 1.0)));
             l.push(Item::PopLayer);

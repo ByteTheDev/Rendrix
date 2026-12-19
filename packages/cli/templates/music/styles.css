@@ -1,0 +1,44 @@
+/* App-specific layout. Look and feel come from ui/ (tokens, components and the theme). */
+
+.player { display: grid; grid-template-columns: 232px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 84px; height: 100vh; overflow: hidden; }
+.player > .sidebar { grid-row: 1; }
+.main { grid-row: 1; overflow: auto; min-height: 0; padding: var(--space-6) var(--space-7) var(--space-7); display: flex; flex-direction: column; gap: var(--space-7); }
+.main > * { flex-shrink: 0; }
+
+/* Generative cover art: layered gradients, no images. */
+.cover { position: relative; aspect-ratio: 1; border-radius: var(--radius-lg); overflow: hidden; box-shadow: var(--shadow); }
+.cover::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08); }
+.cover-a { background: radial-gradient(circle at 30% 25%, #ffd36e 0%, transparent 42%), conic-gradient(from 210deg at 60% 60%, #ff3d8b, #7b2cff, #1c0b3a, #ff3d8b); }
+.cover-b { background: repeating-linear-gradient(135deg, #12d6c3 0 14px, #0a8f8a 14px 28px), #0a8f8a; }
+.cover-c { background: radial-gradient(circle at 50% 120%, #ff8a3d 0%, #ff3d6e 35%, #2a0b3a 70%); }
+.cover-d { background: conic-gradient(from 90deg, #f5f5f0 0 25%, #121212 0 50%, #f5f5f0 0 75%, #121212 0); }
+.cover-e { background: linear-gradient(160deg, #6ee7ff 0%, #4c5cff 45%, #160a3a 100%); }
+.cover-f { background: radial-gradient(circle at 70% 30%, #c6ff6e 0 18%, transparent 19%), radial-gradient(circle at 30% 70%, #ff5ce1 0 24%, transparent 25%), #170b2e; }
+
+.hero { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: var(--space-7); align-items: end; }
+.hero h1 { font-size: 64px; line-height: 0.95; }
+.shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: var(--space-5); }
+.album { display: flex; flex-direction: column; gap: var(--space-2); cursor: pointer; }
+.album:hover .cover { transform: translateY(-3px); }
+.album .cover { transition: transform var(--dur-2) var(--ease-out); }
+
+.tracks { display: flex; flex-direction: column; }
+.track { display: grid; grid-template-columns: 28px minmax(0, 1fr) 160px 56px; gap: var(--space-4); align-items: center; height: 52px; padding: 0 var(--space-3); border-radius: var(--radius); cursor: pointer; }
+.track:hover { background: var(--surface-2); }
+.track.playing { background: var(--accent-soft); }
+.track.playing .t-title { color: var(--accent); }
+.track .n { font-family: var(--font-mono); color: var(--text-3); text-align: right; }
+
+.transport { grid-column: 1 / 3; grid-row: 2; display: grid; grid-template-columns: 300px minmax(0, 1fr) 220px; gap: var(--space-6); align-items: center; padding: 0 var(--space-6); border-top: var(--border-width) solid var(--border); background: color-mix(in oklab, var(--surface) 85%, transparent); }
+.transport .cover { width: 52px; height: 52px; border-radius: var(--radius); box-shadow: none; }
+.controls { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
+.play { width: 42px; height: 42px; border-radius: 50%; border: 0; background: var(--text); color: var(--bg); font-size: 15px; cursor: pointer; box-shadow: var(--shadow-sm); }
+.play:hover { transform: scale(1.05); }
+.scrub { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; gap: var(--space-3); align-items: center; width: 100%; max-width: 560px; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-3); }
+.scrub .progress { height: 4px; }
+.scrub .progress > span { background: linear-gradient(90deg, var(--accent-2, var(--accent)), var(--accent)); }
+.eq { display: flex; align-items: flex-end; gap: 2px; height: 14px; }
+.eq > i { display: block; width: 3px; background: var(--accent); border-radius: 1px; animation: eq 0.9s ease-in-out infinite alternate; }
+.eq > i:nth-child(2) { animation-delay: -0.3s; }
+.eq > i:nth-child(3) { animation-delay: -0.6s; }
+@keyframes eq { from { height: 20%; } to { height: 100%; } }

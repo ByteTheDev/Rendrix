@@ -132,6 +132,8 @@ struct InputState {
     drag: Option<(NodeId, usize)>,
     /// Range input being dragged: (control, value when the drag started).
     range_drag: Option<(NodeId, String)>,
+    /// A `resize` grip being dragged: (element, pointer start, border-box size at the start).
+    resize_drag: Option<(NodeId, (f32, f32), (f32, f32))>,
     /// A text control with edits not yet announced with a `change` event.
     edit_dirty: Option<NodeId>,
     space_down_on: Option<NodeId>,
@@ -443,6 +445,9 @@ impl Session {
         if let Some(id) = self.input.range_drag.as_ref().map(|d| d.0) {
             self.slide_range(id, x, y);
         }
+        if let Some((id, (x0, y0), (w0, h0))) = self.input.resize_drag {
+            self.engine.borrow_mut().resize_to(id, w0 + x - x0, h0 + y - y0);
+        }
         if let Some((c, anchor)) = self.input.drag {
             let off = self.engine.borrow().text_offset_at(c, x, y);
             if let Some(off) = off {
@@ -549,6 +554,15 @@ impl Session {
         if !(ok_p && ok_m) || button != 0 {
             return;
         }
+        // The `resize` grip takes the drag before focus or text selection see it.
+        let grip = self.engine.borrow().resize_grip_at(x, y);
+        if let Some(g) = grip {
+            let rect = self.engine.borrow().element_rect(g);
+            if let Some(r) = rect {
+                self.input.resize_drag = Some((g, (x, y), (r[2], r[3])));
+                return;
+            }
+        }
         // Click counting for double/triple click selection.
         let now = Instant::now();
         let count = match &self.input.last_click {
@@ -597,6 +611,9 @@ impl Session {
         };
         self.input.buttons &= !bit;
         self.input.drag = None;
+        if button == 0 {
+            self.input.resize_drag = None;
+        }
         if let Some(t) = target {
             if emit_pointer {
                 self.dispatch("pointerup", Some(t), json!({ "button": button }));

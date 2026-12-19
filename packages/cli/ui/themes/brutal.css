@@ -1,0 +1,67 @@
+/* Theme: brutal — neo-brutalist. Off-white stock, 2px ink outlines on everything, hard offset
+ * shadows that collapse when pressed, primary-yellow accent with pink and cyan, Space Grotesk
+ * with Space Mono labels. Unapologetic; great for indie tools, games UI, launch pages. */
+@font-face { font-family: "Space Grotesk"; src: url("../fonts/SpaceGrotesk-400.woff"); font-weight: 400; }
+@font-face { font-family: "Space Grotesk"; src: url("../fonts/SpaceGrotesk-500.woff"); font-weight: 500; }
+@font-face { font-family: "Space Grotesk"; src: url("../fonts/SpaceGrotesk-700.woff"); font-weight: 700; }
+@font-face { font-family: "Space Mono"; src: url("../fonts/SpaceMono-400.woff"); font-weight: 400; }
+@font-face { font-family: "Space Mono"; src: url("../fonts/SpaceMono-700.woff"); font-weight: 700; }
+
+:root, [data-theme="brutal"] {
+  --font-sans: "Space Grotesk", sans-serif;
+  --font-display: "Space Grotesk", sans-serif;
+  --font-mono: "Space Mono", monospace;
+  --label-font: "Space Mono", monospace;
+  --weight-medium: 500;
+  --weight-strong: 700;
+  --weight-display: 700;
+  --tracking-display: -0.04em;
+  --tracking-label: 0.02em;
+
+  --bg: #f4f0e6;
+  --bg-texture: radial-gradient(circle, rgb(17 17 17 / 0.13) 1px, transparent 1.4px);
+  --bg-texture-size: 18px 18px;
+  --surface: #ffffff;
+  --surface-2: #f4f0e6;
+  --surface-3: #e7e1d3;
+  --border: #111111;
+  --border-strong: #111111;
+  --text: #111111;
+  --text-2: #3a3a3a;
+  --text-3: #6d6d6d;
+  --accent: #ffd60a;
+  --accent-2: #ff5c8a;
+  --accent-text: #111111;
+  --accent-soft: #fff3b0;
+  --accent-line: #111111;
+  --focus: #5ce1e6;
+  --success: #1f9d55;
+  --warning: #ff9f1c;
+  --danger: #ff3b30;
+  --info: #5ce1e6;
+  --overlay: rgb(17 17 17 / 0.5);
+  --chart-1: #ffd60a;
+  --chart-2: #ff5c8a;
+  --chart-3: #5ce1e6;
+  --chart-4: #8b5cf6;
+  --chart-5: #1f9d55;
+
+  --border-width: 2px;
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
+  --control-height: 38px;
+  --shadow-sm: 3px 3px 0 #111111;
+  --shadow: 5px 5px 0 #111111;
+  --shadow-lg: 8px 8px 0 #111111;
+  --shadow-press: 0 0 0 #111111;
+  --press-transform: translate(3px, 3px);
+  --lift-transform: translate(-2px, -2px);
+  --btn-border: #111111;
+  --toast-bg: #111111;
+  --toast-text: #ffd60a;
+  --nav-active-bg: #ffd60a;
+  --sidebar-bg: #ffffff;
+}

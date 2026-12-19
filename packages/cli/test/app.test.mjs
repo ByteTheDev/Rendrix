@@ -256,7 +256,7 @@ test('a compiled bundle runs in the real runtime and responds to a scripted clic
 });
 
 test('every init template type-checks, builds and starts headlessly', async () => {
-  assert.deepEqual(templateNames(), ['3d', 'app', 'form', 'list-detail']);
+  assert.deepEqual(templateNames(), ['3d', 'app', 'chat', 'console', 'dashboard', 'form', 'kanban', 'list-detail', 'music', 'notes', 'settings']);
   const root = await mkdtemp(path.join(os.tmpdir(), 'rendrix-cli-tpl-'));
   try {
     for (const template of templateNames()) {
@@ -272,7 +272,7 @@ test('every init template type-checks, builds and starts headlessly', async () =
       assert.equal(r.status, 0, r.stderr);
       assert.doesNotMatch(r.stdout + r.stderr, /Uncaught|\[error\]/);
     }
-    await assert.rejects(init(path.join(root, 'nope'), { template: '../app' }), /unknown template .*available: 3d, app, form, list-detail/);
+    await assert.rejects(init(path.join(root, 'nope'), { template: '../app' }), /unknown template .*available: 3d, app, chat, console/);
   } finally { await cleanup(root); }
 });
 

@@ -8,6 +8,7 @@ description = "Rendrix CSS engine: parser, selectors, cascade, computed style"
 doctest = false
 
 [dependencies]
+kurbo = "0.12"
 
 [dev-dependencies]
 criterion.workspace = true

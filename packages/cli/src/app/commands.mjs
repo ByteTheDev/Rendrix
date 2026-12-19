@@ -1,9 +1,9 @@
-// `rendrix` commands for application projects: init, check, build, run, dev, package, clean, doctor, render.
+// `rendrix` commands for application projects: init, ui, check, build, run, dev, package, clean, doctor, render.
 
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, watch, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, watch, statSync } from 'node:fs';
 import { readFile, writeFile, mkdir, mkdtemp, readdir, copyFile, rm, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { buildApp, writeBundle, bundleStats, typeCheck, loadProject, BuildError, BUNDLE_FORMAT } from './build.mjs';
@@ -88,6 +88,34 @@ export async function check(dir, opts = {}) {
   const errors = await typeCheck(project, { checkJs: opts.checkJs === true });
   if (errors.length) throw new BuildError(`${errors.length} type error${errors.length === 1 ? '' : 's'}:\n${errors.join('\n')}`, errors);
   ok(`${project.name}: no type errors`);
+  const findings = await lintProjectCss(project.dir);
+  if (findings.length) {
+    for (const f of findings) warn(`${f.file}:${f.line}  ${f.message}`);
+    const msg = `${findings.length} CSS declaration${findings.length === 1 ? '' : 's'} the engine will ignore`;
+    if (opts.strict) throw new BuildError(msg);
+    warn(msg + ' (rendrix check --strict fails on these)');
+  } else {
+    ok(`${project.name}: all CSS is supported by the engine`);
+  }
+  return findings;
+}
+
+/** Lint every .css file and every HTML page's <style>/style="" in a project (dist/ and dot-dirs skipped). */
+export async function lintProjectCss(root) {
+  const { lintCss, lintHtml } = await import('./css-lint.mjs');
+  const out = [];
+  const walk = async d => {
+    for (const e of await readdir(d, { withFileTypes: true })) {
+      if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === 'dist') continue;
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { await walk(p); continue; }
+      const rel = path.relative(root, p).split(path.sep).join('/');
+      if (e.name.endsWith('.css')) for (const f of lintCss(await readFile(p, 'utf8'))) out.push({ file: rel, ...f });
+      else if (/\.html?$/.test(e.name)) for (const f of lintHtml(await readFile(p, 'utf8'))) out.push({ file: rel, ...f });
+    }
+  };
+  await walk(root);
+  return out;
 }
 
 export async function run(dir, opts = {}) {
@@ -336,10 +364,117 @@ export async function writeHotUpdate(dir, bundle) {
   return file;
 }
 
+// ----- ui kit ---------------------------------------------------------------------------------
+
+const uiRoot = path.join(cliRoot, 'ui');
+
+/** Theme names shipped with the rendrix/ui kit, each with the one-line pitch from its header. */
+export function themeNames() {
+  return readdirSync(path.join(uiRoot, 'themes')).filter(f => f.endsWith('.css')).map(f => f.slice(0, -4)).sort();
+}
+
+export function themeSummary(name) {
+  try {
+    const css = readFileSync(path.join(uiRoot, 'themes', name + '.css'), 'utf8');
+    const m = /\/\*\s*Theme:\s*[\w-]+\s*[—-]\s*([\s\S]*?)\*\//.exec(css);
+    if (!m) return '';
+    const text = m[1].replace(/\s*\*\s*/g, ' ').replace(/\s+/g, ' ').trim();
+    // The first two sentences, cut at a word near 110 characters.
+    const two = (text.match(/[^.]+\.(\s|$)/g) || [text]).slice(0, 2).join('').trim();
+    return two.length <= 110 ? two : two.slice(0, two.lastIndexOf(' ', 108)).replace(/[,;:]$/, '') + '…';
+  } catch { return ''; }
+}
+
+function themeFonts(css) {
+  return [...css.matchAll(/url\(\s*["']?\.\.\/fonts\/([^"')]+)["']?\s*\)/g)].map(m => m[1]);
+}
+
+/**
+ * Copy the kit into `<dir>/ui`: the base sheets, the chosen theme(s) and only the fonts those themes
+ * use (plus their licence). Existing kit files are replaced so `ui add` doubles as an upgrade.
+ */
+export async function installUi(dir, themes) {
+  const names = themeNames();
+  for (const t of themes) if (!names.includes(t)) throw new BuildError(`unknown theme '${t}' (available: ${names.join(', ')})`);
+  const out = path.join(dir, 'ui');
+  await mkdir(path.join(out, 'themes'), { recursive: true });
+  for (const f of ['rendrix-ui.css', 'tokens.css', 'components.css']) await copyFile(path.join(uiRoot, f), path.join(out, f));
+  const fonts = new Set();
+  for (const t of themes) {
+    const css = await readFile(path.join(uiRoot, 'themes', t + '.css'), 'utf8');
+    await writeFile(path.join(out, 'themes', t + '.css'), css);
+    for (const f of themeFonts(css)) fonts.add(f);
+  }
+  if (fonts.size) {
+    await mkdir(path.join(out, 'fonts'), { recursive: true });
+    for (const f of fonts) await copyFile(path.join(uiRoot, 'fonts', f), path.join(out, 'fonts', f));
+    await copyFile(path.join(uiRoot, 'fonts', 'OFL.txt'), path.join(out, 'fonts', 'OFL.txt'));
+  }
+  return { dir: out, fonts: [...fonts] };
+}
+
+/**
+ * Point `index.html` at the kit and the theme: adds the two stylesheet links ahead of the page's own
+ * styles (so app CSS overrides the kit), or swaps the theme link when one is already there.
+ */
+export function linkUi(html, theme) {
+  const themeHref = `ui/themes/${theme}.css`;
+  if (/href=["']ui\/themes\/[\w-]+\.css["']/.test(html)) {
+    return html.replace(/href=["']ui\/themes\/[\w-]+\.css["']/, `href="${themeHref}"`);
+  }
+  const links = `<link rel="stylesheet" href="ui/rendrix-ui.css" />\n    <link rel="stylesheet" href="${themeHref}" />\n    `;
+  if (/href=["']ui\/rendrix-ui\.css["']/.test(html)) {
+    return html.replace(/(<link[^>]*href=["']ui\/rendrix-ui\.css["'][^>]*>)/, `$1\n    <link rel="stylesheet" href="${themeHref}" />`);
+  }
+  const firstSheet = /<link[^>]*rel=["']stylesheet["'][^>]*>/i.exec(html);
+  if (firstSheet) return html.slice(0, firstSheet.index) + links + html.slice(firstSheet.index);
+  return html.replace(/<\/head>/i, `  ${links.trimEnd()}\n  </head>`);
+}
+
+/** `rendrix ui themes` / `rendrix ui add [dir] --theme T`. */
+export async function ui(sub, args, opts = {}) {
+  if (!sub || sub === 'themes' || sub === 'list') {
+    const rows = themeNames().map(t => ({ name: t, summary: themeSummary(t) }));
+    if (opts.json) console.log(JSON.stringify(rows, null, 2));
+    else console.log(rows.map(r => `${r.name.padEnd(10)} ${r.summary}`).join('\n'));
+    return 0;
+  }
+  if (sub === 'add' || sub === 'theme') {
+    // `rendrix ui theme <name> [dir]` and `rendrix ui add [dir] --theme <name>` are the same operation.
+    let theme = opts.theme, target = args[0];
+    if (sub === 'theme') { theme = args[0]; target = args[1]; }
+    theme = theme || 'graphite';
+    const dir = path.resolve(target || '.');
+    if (!existsSync(path.join(dir, 'rendrix.json'))) throw new BuildError(`${dir} has no rendrix.json; run \`rendrix ui add\` inside a Rendrix project`);
+    if (!themeNames().includes(theme)) throw new BuildError(`unknown theme '${theme}' (available: ${themeNames().join(', ')})`);
+    if (sub === 'theme') {
+      // Switching: drop the previous theme(s) and their fonts, keep everything else.
+      await rm(path.join(dir, 'ui', 'themes'), { recursive: true, force: true });
+      await rm(path.join(dir, 'ui', 'fonts'), { recursive: true, force: true });
+    }
+    const installed = await installUi(dir, [theme]);
+    const index = path.join(dir, 'index.html');
+    if (existsSync(index)) {
+      const html = await readFile(index, 'utf8');
+      const next = linkUi(html, theme);
+      if (next !== html) await writeFile(index, next);
+    }
+    ok(`rendrix/ui with the '${theme}' theme → ${path.relative(process.cwd(), installed.dir) || 'ui'} (${installed.fonts.length} fonts)`);
+    console.log(`\n  Components: ${path.relative(process.cwd(), path.join(installed.dir, 'components.css'))}\n  Guide:      rendrix docs design\n`);
+    return 0;
+  }
+  throw new BuildError('usage: rendrix ui themes | rendrix ui add [dir] --theme <name> | rendrix ui theme <name> [dir]');
+}
+
 // ----- init -----------------------------------------------------------------------------------
 
 export function templateNames() {
   return readdirSync(path.join(cliRoot, 'templates'), { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+}
+
+/** A template's `template.json` (description, default theme); not copied into the project. */
+export function templateInfo(name) {
+  try { return JSON.parse(readFileSync(path.join(cliRoot, 'templates', name, 'template.json'), 'utf8')); } catch { return {}; }
 }
 
 export async function init(target, opts = {}) {
@@ -355,6 +490,7 @@ export async function init(target, opts = {}) {
   async function copyDir(src, dst) {
     await mkdir(dst, { recursive: true });
     for (const e of await readdir(src, { withFileTypes: true })) {
+      if (src === template && e.name === 'template.json') continue;
       const s = path.join(src, e.name), d = path.join(dst, e.name.replace(/\.tpl$/, ''));
       if (e.isDirectory()) await copyDir(s, d);
       else if (/\.(json|html|tsx?|css|md|tpl)$/.test(e.name)) {
@@ -365,7 +501,13 @@ export async function init(target, opts = {}) {
     }
   }
   await copyDir(template, dir);
-  ok(`created ${path.relative(process.cwd(), dir) || '.'} from the '${chosen}' template`);
+  const theme = opts.theme || templateInfo(chosen).theme;
+  if (theme) {
+    await installUi(dir, [theme]);
+    const index = path.join(dir, 'index.html');
+    if (existsSync(index)) await writeFile(index, linkUi(await readFile(index, 'utf8'), theme));
+  }
+  ok(`created ${path.relative(process.cwd(), dir) || '.'} from the '${chosen}' template${theme ? ` with the '${theme}' theme` : ''}`);
   console.log(`\n  cd ${path.relative(process.cwd(), dir) || '.'}\n  rendrix dev      # build, run and rebuild on change\n  rendrix package  # produce a standalone executable\n`);
 }
 
@@ -477,6 +619,8 @@ function scanRefs(kind, text) {
     for (const m of text.matchAll(/(?:src|href)\s*=\s*"([^"]+)"|(?:src|href)\s*=\s*'([^']+)'/gi)) push(m[1] ?? m[2]);
   } else if (kind === 'css') {
     for (const m of text.matchAll(/url\(\s*"([^"]+)"\s*\)|url\(\s*'([^']+)'\s*\)|url\(\s*([^"'()\s][^()\s]*)\s*\)/gi)) push(m[1] ?? m[2] ?? m[3]);
+    // `@import "file.css"` / `@import 'file.css'` (the `url()` form is covered above).
+    for (const m of text.matchAll(/@import\s+(?:"([^"]+)"|'([^']+)')/gi)) push(m[1] ?? m[2]);
   } else {
     for (const m of text.matchAll(/(?:import\s+(?:[^'"]*?\s+from\s+)?|export\s+[^'"]*?\s+from\s+|import\()\s*["']([^"']+)["']/g)) push(m[1]);
   }

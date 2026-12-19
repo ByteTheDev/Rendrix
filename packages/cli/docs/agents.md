@@ -40,10 +40,10 @@ rendrix docs --search "file permissions" --json
 
 ## A reliable loop for building an app
 
-1. `rendrix init app && cd app`
-2. Edit `src/`, then `rendrix check`.
-3. Write `steps.json` with `expect` steps, create the screenshot folder if you name one, then `rendrix run --headless --script steps.json --screenshot shot.png`.
-4. Look at the screenshot. Fix and repeat.
+1. `rendrix init app --template <closest designed template>` (see [Designing apps](design.md)), then `cd app`.
+2. Edit `src/` and `styles.css`, then `rendrix check`: type errors, and CSS the engine would ignore.
+3. `rendrix render . -o shot.png --size 1280x800` and look at the image. Fix and repeat.
+4. Write `steps.json` with `expect` steps, create the screenshot folder if you name one, then `rendrix run --headless --script steps.json --screenshot shot.png`.
 
 ## Mistakes to avoid
 
@@ -52,4 +52,5 @@ rendrix docs --search "file permissions" --json
 * Installing CommonJS-only packages.
 * Calling `fetch` on the network without `permissions.network`.
 * Using an API without checking [Compatibility](compatibility.md).
+* Shipping a design without rendering it, or styling from scratch when a template and theme fit. See [Designing apps](design.md).
 * Running `rendrix dev` in a step that must finish: it watches forever. Use `check`, `build` or `run --headless`.

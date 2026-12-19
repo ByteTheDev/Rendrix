@@ -1,0 +1,71 @@
+/* Theme: nocturne — vivid night for media, music, games and creative apps. Violet-black
+ * depth with layered colour glows, a magenta-to-amber accent pair, Unbounded for wide display
+ * type and Sora for text, glassy panels and big rounded shapes. */
+@font-face { font-family: "Unbounded"; src: url("../fonts/Unbounded-500.woff"); font-weight: 500; }
+@font-face { font-family: "Unbounded"; src: url("../fonts/Unbounded-800.woff"); font-weight: 800; }
+@font-face { font-family: "Sora"; src: url("../fonts/Sora-400.woff"); font-weight: 400; }
+@font-face { font-family: "Sora"; src: url("../fonts/Sora-600.woff"); font-weight: 600; }
+@font-face { font-family: "Geist Mono"; src: url("../fonts/GeistMono-400.woff"); font-weight: 400; }
+@font-face { font-family: "Geist Mono"; src: url("../fonts/GeistMono-500.woff"); font-weight: 500; }
+
+:root, [data-theme="nocturne"] {
+  --font-sans: "Sora", sans-serif;
+  --font-display: "Unbounded", sans-serif;
+  --font-mono: "Geist Mono", monospace;
+  --label-font: "Sora", sans-serif;
+  --weight-medium: 600;
+  --weight-strong: 600;
+  --weight-display: 800;
+  --tracking-display: -0.03em;
+  --tracking-label: 0.1em;
+  --text-3xl: 28px;
+  --text-4xl: 38px;
+  --text-5xl: 54px;
+
+  --bg: #0b0816;
+  --bg-texture: radial-gradient(ellipse 60% 50% at 8% 0%, oklch(0.45 0.2 330 / 0.35), transparent 70%), radial-gradient(ellipse 55% 45% at 100% 100%, oklch(0.5 0.16 270 / 0.35), transparent 70%);
+  --bg-texture-size: auto;
+  --surface: rgb(255 255 255 / 0.045);
+  --surface-2: rgb(255 255 255 / 0.08);
+  --surface-3: rgb(255 255 255 / 0.13);
+  --border: rgb(255 255 255 / 0.09);
+  --border-strong: rgb(255 255 255 / 0.2);
+  --text: #f4efff;
+  --text-2: #b2a7cf;
+  --text-3: #7a6f99;
+  --accent: oklch(0.7 0.25 350);
+  --accent-2: oklch(0.8 0.16 65);
+  --accent-text: #ffffff;
+  --success: oklch(0.8 0.16 160);
+  --warning: oklch(0.83 0.15 80);
+  --danger: oklch(0.68 0.22 20);
+  --info: oklch(0.75 0.13 230);
+  --overlay: rgb(5 3 12 / 0.65);
+  --chart-3: oklch(0.75 0.15 280);
+  --chart-4: oklch(0.8 0.14 200);
+  --chart-5: oklch(0.85 0.15 120);
+
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius: 14px;
+  --radius-lg: 20px;
+  --radius-xl: 28px;
+  --control-height: 38px;
+  --shadow-sm: none;
+  --shadow: 0 16px 40px rgb(0 0 0 / 0.45);
+  --shadow-lg: 0 30px 90px rgb(0 0 0 / 0.6), 0 0 0 1px rgb(255 255 255 / 0.06);
+  --btn-radius: 999px;
+  --btn-border: rgb(255 255 255 / 0.12);
+  --btn-bg: rgb(255 255 255 / 0.06);
+  --btn-shadow: none;
+  --btn-primary-shadow: 0 10px 30px oklch(0.7 0.25 350 / 0.45);
+  --card-shadow: none;
+  --input-bg: rgb(255 255 255 / 0.05);
+  --sidebar-bg: rgb(255 255 255 / 0.02);
+  --nav-active-bg: rgb(255 255 255 / 0.09);
+  --progress-fill: linear-gradient(90deg, oklch(0.7 0.25 350), oklch(0.8 0.16 65));
+  --bar-fill: linear-gradient(180deg, oklch(0.8 0.16 65), oklch(0.7 0.25 350));
+  --toast-bg: #f4efff;
+  --toast-text: #0b0816;
+  --dialog-radius: 28px;
+}

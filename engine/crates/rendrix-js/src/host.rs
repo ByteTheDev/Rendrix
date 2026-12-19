@@ -1961,8 +1961,24 @@ impl Host for DomHost {
                 let mut e = doc!();
                 e.set_time(self.start.elapsed().as_secs_f64());
                 e.ensure_layout();
-                let (x, y) = e.get_scroll(id(a, 0)?);
+                let n = id(a, 0)?;
+                let (x, y) = if matches!(a.get(1), Some(Val::Bool(true))) { e.scroll_target(n) } else { e.get_scroll(n) };
                 Val::List(vec![Val::Num(x as f64), Val::Num(y as f64)])
+            }
+            // ---- view transitions ----
+            "vt_capture" => {
+                let mut e = doc!();
+                e.set_time(self.start.elapsed().as_secs_f64());
+                Val::Num(f64::from(e.capture_view_transition()))
+            }
+            "vt_start" => {
+                let mut e = doc!();
+                e.set_time(self.start.elapsed().as_secs_f64());
+                Val::Num(e.start_view_transition(num(a, 0) as u32))
+            }
+            "vt_end" => {
+                doc!().end_view_transition(num(a, 0) as u32);
+                Val::Undefined
             }
             "set_scroll" => {
                 let mut e = doc!();
@@ -1971,7 +1987,14 @@ impl Host for DomHost {
                 let (cx, cy) = e.get_scroll(n);
                 let x = if matches!(a.get(1), Some(Val::Num(_))) { num(a, 1) as f32 } else { cx };
                 let y = if matches!(a.get(2), Some(Val::Num(_))) { num(a, 2) as f32 } else { cy };
-                e.set_scroll(n, x, y);
+                // `behavior: 'smooth'`, or `'auto'` under `scroll-behavior: smooth`, animates.
+                let behavior = s(a, 3);
+                if behavior == "smooth" || behavior != "instant" && e.prefers_smooth_scroll(n) {
+                    e.set_time(self.start.elapsed().as_secs_f64());
+                    e.smooth_scroll_to(n, x, y);
+                } else {
+                    e.set_scroll(n, x, y);
+                }
                 Val::Undefined
             }
             "computed" => {

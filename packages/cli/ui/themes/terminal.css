@@ -1,0 +1,61 @@
+/* Theme: terminal — phosphor CRT. Everything in JetBrains Mono, green-on-black with a hot
+ * green accent and amber warnings, square corners, faint scanlines and glowing headings.
+ * For dev tools, monitors, logs, hacker games and anything that should feel like a console. */
+@font-face { font-family: "JetBrains Mono"; src: url("../fonts/JetBrainsMono-400.woff"); font-weight: 400; }
+@font-face { font-family: "JetBrains Mono"; src: url("../fonts/JetBrainsMono-700.woff"); font-weight: 700; }
+
+:root, [data-theme="terminal"] {
+  --font-sans: "JetBrains Mono", monospace;
+  --font-display: "JetBrains Mono", monospace;
+  --font-mono: "JetBrains Mono", monospace;
+  --label-font: "JetBrains Mono", monospace;
+  --weight-medium: 400;
+  --weight-strong: 700;
+  --weight-display: 700;
+  --tracking-display: -0.01em;
+  --tracking-label: 0.14em;
+  --text-md: 13px;
+  --text-4xl: 34px;
+  --text-5xl: 46px;
+
+  --bg: #050806;
+  --bg-texture: repeating-linear-gradient(0deg, rgb(0 0 0 / 0.28) 0 1px, transparent 1px 3px), radial-gradient(ellipse 90% 70% at 50% 40%, rgb(57 255 136 / 0.05), transparent 70%);
+  --bg-texture-size: auto;
+  --surface: #08100a;
+  --surface-2: #0d1a10;
+  --surface-3: #142619;
+  --border: #1b3322;
+  --border-strong: #2c5a39;
+  --text: #b8f5c6;
+  --text-2: #6fae80;
+  --text-3: #3f6d4b;
+  --accent: #39ff88;
+  --accent-2: #ffb43d;
+  --accent-text: #031007;
+  --success: #39ff88;
+  --warning: #ffb43d;
+  --danger: #ff5a52;
+  --info: #5ad1ff;
+  --overlay: rgb(0 0 0 / 0.7);
+  --chart-3: #5ad1ff;
+  --chart-4: #ffb43d;
+  --chart-5: #ff6bd6;
+
+  --radius-xs: 0;
+  --radius-sm: 0;
+  --radius: 0;
+  --radius-lg: 0;
+  --radius-xl: 0;
+  --radius-pill: 0;
+  --shadow-sm: none;
+  --shadow: 0 0 0 1px #2c5a39, 0 0 24px rgb(57 255 136 / 0.08);
+  --shadow-lg: 0 0 0 1px #39ff88, 0 0 40px rgb(57 255 136 / 0.15);
+  --btn-transform: uppercase;
+  --btn-tracking: 0.08em;
+  --btn-shadow: none;
+  --card-shadow: none;
+  --switch-knob: #39ff88;
+  --switch-knob-on: #031007;
+  --avatar-radius: 0;
+}
+[data-theme="terminal"] h1, [data-theme="terminal"] .display, :root h1.glow { text-shadow: 0 0 12px rgb(57 255 136 / 0.45); }

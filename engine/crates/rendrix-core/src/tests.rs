@@ -444,7 +444,8 @@ fn generated_content_and_lists() {
         .iter()
         .filter_map(|i| if let rendrix_gfx::Item::Text(t) = i { Some(t.content.runs.iter().map(|r| r.text.clone()).collect::<String>()) } else { None })
         .collect();
-    assert!(texts.iter().any(|t| t == "\u{2022} one"), "{texts:?}");
+    // Outside markers (the default) are their own box hanging in the gutter.
+    assert!(texts.iter().any(|t| t == "\u{2022} ") && texts.iter().any(|t| t == "one"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "[x]"), "{texts:?}");
 }
 

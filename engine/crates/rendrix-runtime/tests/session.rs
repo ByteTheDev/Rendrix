@@ -389,3 +389,37 @@ fn stepping_a_range_from_script_is_silent() {
     assert_eq!(eval(&mut s, "(r => (r.stepDown(), r.value))(document.getElementById('r'))"), "110");
     assert_eq!(take_log(&mut s), "");
 }
+
+#[test]
+fn scroll_into_view_honours_scroll_padding_and_margin() {
+    let html = r#"<html><head><style>
+      body{margin:0} #sc{height:200px;overflow:auto;scroll-padding-top:40px} #sc div{height:100px} #t{scroll-margin-top:10px}
+    </style></head><body><div id="sc"><div></div><div></div><div></div><div id="t"></div><div></div><div></div></div></body></html>"#;
+    let mut s = session(html, "");
+    eval(&mut s, "(document.getElementById('t').scrollIntoView(), 0)");
+    s.frame();
+    // #t starts at 300: 40px of header padding and 10px of margin stay above it.
+    assert_eq!(eval(&mut s, "document.getElementById('sc').scrollTop"), "250");
+}
+
+#[test]
+fn start_view_transition_runs_the_update_and_settles() {
+    let mut s = session(r#"<html><body><p id="p" style="view-transition-name:title">old</p></body></html>"#, "");
+    eval(
+        &mut s,
+        "(globalThis.log = [], globalThis.vt = document.startViewTransition(() => { document.getElementById('p').textContent = 'new'; log.push('update'); }), \
+          vt.updateCallbackDone.then(() => log.push('done')), vt.ready.then(() => log.push('ready')), vt.finished.then(() => log.push('finished')), 0)",
+    );
+    s.frame();
+    assert_eq!(eval(&mut s, "[document.getElementById('p').textContent, log.join(), !!document.activeViewTransition]"), r#"["new","update,done,ready",true]"#);
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_millis(600) && eval(&mut s, "log.join()") != "update,done,ready,finished" {
+        std::thread::sleep(Duration::from_millis(20));
+        s.frame();
+    }
+    assert_eq!(eval(&mut s, "[log.join(), document.activeViewTransition]"), r#"["update,done,ready,finished",null]"#);
+    // A skipped transition rejects `ready` and still finishes.
+    eval(&mut s, "(globalThis.v2 = document.startViewTransition(), v2.skipTransition(), v2.ready.catch(e => log.push(e.name)), v2.finished.then(() => log.push('f2')), 0)");
+    s.frame();
+    assert_eq!(eval(&mut s, "log.slice(4).join()"), "AbortError,f2");
+}

@@ -10,6 +10,7 @@ Everything in one response: [documentation.html](documentation.html). Machine-re
 - [Install](reference/install.md): One-command install, the MCP server, and reading everything with curl.
 - [Quickstart](reference/quickstart.md): Build the runtime, create an app, ship it.
 - [Project format](reference/project.md): Project layout, rendrix.json, tsconfig and assets.
+- [Designing apps](reference/design.md): Designed templates, the rendrix/ui kit and themes, and checking the result visually.
 
 ## How it works
 

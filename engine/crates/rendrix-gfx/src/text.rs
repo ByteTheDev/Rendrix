@@ -5,7 +5,7 @@
 
 use cosmic_text::{Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight, Wrap};
 use cosmic_text::fontdb;
-use rendrix_css::{FontStyle, TextAlign, TextTransform, WhiteSpace, WordBreak};
+use rendrix_css::{FontStyle, TextAlign, TextTransform, TextWrapStyle, WhiteSpace, WordBreak};
 use rendrix_layout::{FloatWrap, InlineContent, InlineRun, TextMeasurer};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -344,6 +344,37 @@ impl TextSystem {
         }
     }
 
+    /// Register an `@font-face` font. Besides the font's own internal family name, each face is
+    /// also registered under the CSS `family` (so `font-family: "Brand"` finds a file whose
+    /// internal name differs) with the rule's `font-weight` / `font-style` descriptors, which is
+    /// what CSS font matching uses.
+    pub fn load_font_face(&mut self, data: Vec<u8>, family: &str, weight: Option<u16>, italic: bool) {
+        self.ensure_loaded();
+        let db = self.fonts.db_mut();
+        let ids = db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(crate::webfont::decode(data))));
+        for id in ids {
+            let Some(info) = db.face(id).cloned() else { continue };
+            let same_family = info.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(family));
+            let same_weight = weight.is_none_or(|w| info.weight.0 == w);
+            let same_style = !italic || info.style != fontdb::Style::Normal;
+            if same_family && same_weight && same_style {
+                continue;
+            }
+            let mut alias = info;
+            alias.families = vec![(family.to_string(), fontdb::Language::English_UnitedStates)];
+            if let Some(w) = weight {
+                alias.weight = fontdb::Weight(w);
+            }
+            if italic {
+                alias.style = fontdb::Style::Italic;
+            }
+            db.push_face_info(alias);
+        }
+        self.installed = build_installed(&self.fonts);
+        self.cache.clear();
+        self.templates.clear();
+    }
+
     /// Register an application font (TTF/OTF/TTC, or WOFF/WOFF2 which are unpacked to SFNT first).
     pub fn load_font(&mut self, data: Vec<u8>) {
         self.ensure_loaded();
@@ -352,6 +383,17 @@ impl TextSystem {
         self.cache.clear();
         // New binary fonts can change every glyph: old templates are stale.
         self.templates.clear();
+    }
+}
+
+/// The text a run shapes: `text-transform` applied, soft hyphens dropped under `hyphens: none`.
+fn run_text(r: &rendrix_layout::InlineRun) -> String {
+    if r.is_break {
+        "\n".to_string()
+    } else if r.style.hyphens == rendrix_css::Hyphens::None && r.text.contains('\u{ad}') {
+        transform_text(&r.text.replace('\u{ad}', ""), r.style.text_transform)
+    } else {
+        transform_text(&r.text, r.style.text_transform)
     }
 }
 
@@ -383,7 +425,7 @@ fn content_text(content: &InlineContent) -> String {
     content
         .runs
         .iter()
-        .map(|r| if r.is_break { "\n".to_string() } else { transform_text(&r.text, r.style.text_transform) })
+        .map(run_text)
         .collect()
 }
 
@@ -566,6 +608,18 @@ fn content_wrap(content: &InlineContent) -> (bool, Wrap) {
     (nowrap, wrap)
 }
 
+/// Axis values for a run: `font-variation-settings`, plus `wght` from `font-weight` so a
+/// variable font draws at the weight asked for rather than at its default instance. Fonts
+/// without those axes ignore them.
+fn variation_flags_for(s: &rendrix_css::ComputedStyle) -> cosmic_text::CacheKeyFlags {
+    let mut v: Vec<([u8; 4], f32)> = s.font_variations.clone();
+    if s.font_weight != 400 && !v.iter().any(|(t, _)| t == b"wght") {
+        v.push((*b"wght", f32::from(s.font_weight)));
+    }
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    cosmic_text::variation_flags(&v)
+}
+
 /// Full rustybuzz shape of `content` at `width`. The expensive path, taken once per
 /// content; the result doubles as the rewrap template for every other width.
 fn shape_paragraph(fonts: &mut FontSystem, installed: &HashSet<String>, content: &InlineContent, width: Option<f32>) -> Paragraph {
@@ -580,7 +634,7 @@ fn shape_paragraph(fonts: &mut FontSystem, installed: &HashSet<String>, content:
     let texts: Vec<String> = content
         .runs
         .iter()
-        .map(|r| if r.is_break { "\n".to_string() } else { transform_text(&r.text, r.style.text_transform) })
+        .map(run_text)
         .collect();
     let families: Vec<Family> = content.runs.iter().map(|r| resolve_family_with(installed, &r.style.font_family)).collect();
     let spans: Vec<(&str, Attrs)> = content
@@ -602,6 +656,14 @@ fn shape_paragraph(fonts: &mut FontSystem, installed: &HashSet<String>, content:
             if s.letter_spacing != 0.0 {
                 a = a.letter_spacing(s.letter_spacing / s.font_size.max(1.0));
             }
+            if !s.font_features.is_empty() {
+                let mut f = cosmic_text::FontFeatures::new();
+                for (tag, v) in s.font_features.all() {
+                    f.set(cosmic_text::FeatureTag::new(tag), *v);
+                }
+                a = a.font_features(f);
+            }
+            a = a.cache_key_flags(variation_flags_for(s));
             (texts[i].as_str(), a)
         })
         .collect();
@@ -670,6 +732,72 @@ fn finish_paragraph(buffer: Buffer, text: &str, width: Option<f32>) -> Paragraph
     }
     // Empty content has no height; an explicit trailing newline still occupies a line.
     Paragraph { width: max_w, height, line_count, glyphs, segments, text: text.to_string(), buffer: Some(buffer), float_wrapped: false, line_starts, wrap: width }
+}
+
+/// Width of the widest unbreakable piece of a paragraph: runs of glyphs between spaces, with
+/// a break allowed after a hyphen and around CJK characters.
+fn longest_word(p: &Paragraph) -> f32 {
+    let cjk = |c: char| matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FA1F);
+    let (mut best, mut start, mut prev_line) = (0.0f32, None::<f32>, f32::NAN);
+    let mut end = 0.0f32;
+    for g in &p.glyphs {
+        let text = p.text.get(g.glyph.start..g.glyph.end).unwrap_or("");
+        let space = !text.is_empty() && text.chars().all(char::is_whitespace);
+        let ideograph = text.chars().any(cjk);
+        if g.line_y != prev_line || space || ideograph {
+            if let Some(s) = start.take() {
+                best = best.max(end - s);
+            }
+            prev_line = g.line_y;
+        }
+        if space {
+            continue;
+        }
+        if start.is_none() {
+            start = Some(g.glyph.x);
+        }
+        end = g.glyph.x + g.glyph.w;
+        if ideograph || text.ends_with('-') {
+            best = best.max(end - start.take().unwrap_or(end));
+        }
+    }
+    if let Some(s) = start {
+        best = best.max(end - s);
+    }
+    best
+}
+
+/// Words on the last visual line (for `text-wrap: pretty`).
+fn last_line_words(p: &Paragraph) -> usize {
+    let Some(last_y) = p.glyphs.last().map(|g| g.line_y) else { return 0 };
+    let mut on_line = p.glyphs.iter().filter(|g| g.line_y == last_y);
+    let Some(first) = on_line.next() else { return 0 };
+    let end = on_line.last().unwrap_or(first).glyph.end;
+    let (a, b) = (first.glyph.start.min(end), end.min(p.text.len()));
+    p.text.get(a..b).map(|t| t.split_whitespace().count()).unwrap_or(0)
+}
+
+/// A copy of `p` moved right by `dx`. Caret, hit testing and selection answer from the
+/// glyphs (as for float-wrapped text), which carry the shift.
+fn shifted(p: &Paragraph, dx: f32) -> Paragraph {
+    let glyphs = p.glyphs.iter().map(|g| {
+        let mut glyph = g.glyph.clone();
+        glyph.x += dx;
+        GlyphInfo { glyph, line_y: g.line_y, run: g.run }
+    }).collect();
+    let segments = p.segments.iter().map(|s| Segment { x: s.x + dx, ..*s }).collect();
+    Paragraph {
+        width: p.width,
+        height: p.height,
+        line_count: p.line_count,
+        glyphs,
+        segments,
+        text: p.text.clone(),
+        buffer: p.buffer.clone(),
+        float_wrapped: true,
+        line_starts: p.line_starts.clone(),
+        wrap: p.wrap,
+    }
 }
 
 impl TextSystem {
@@ -867,6 +995,82 @@ impl TextSystem {
     }
 
     pub fn paragraph(&mut self, content: &InlineContent, width: Option<f32>) -> Rc<Paragraph> {
+        if let (Some(w), TextWrapStyle::Balance | TextWrapStyle::Pretty) = (width, content.container.text_wrap_style) {
+            let wraps = !matches!(content.container.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre);
+            if wraps && content.float_wrap.as_deref().is_none_or(|f| f.bands.is_empty()) && !content.container.writing_mode.is_vertical() {
+                return self.paragraph_styled_wrap(content, w);
+            }
+        }
+        self.paragraph_at(content, width)
+    }
+
+    /// `text-wrap: balance | pretty`. Both re-wrap the shaped text at a narrower width that keeps
+    /// the line count: `balance` at the narrowest such width (lines of near-equal length, up
+    /// to 10 lines), `pretty` at the widest one that leaves at least two words on the last
+    /// line. Lines stay aligned within the full width. The result is cached under the
+    /// requested width, so layout and paint see the same lines.
+    fn paragraph_styled_wrap(&mut self, content: &InlineContent, w: f32) -> Rc<Paragraph> {
+        const SALT: u64 = 0x6261_6c61_6e63_6521;
+        let qw = quantize_width(w);
+        let key = ParaKey { content: content.key() ^ SALT, width_bits: width_bits(qw) };
+        if let Some(e) = self.cache.get_mut(&key) {
+            self.clock = self.clock.wrapping_add(1);
+            e.last_used = self.clock;
+            self.cache_hits += 1;
+            return e.para.clone();
+        }
+        let base = self.paragraph_at(content, Some(qw));
+        let n = base.line_count;
+        let chosen = if n < 2 {
+            None
+        } else if content.container.text_wrap_style == TextWrapStyle::Balance {
+            (n <= 10).then(|| {
+                let (mut lo, mut hi) = ((base.width / n as f32).floor(), qw);
+                while hi - lo > 1.0 {
+                    let mid = (lo + hi) / 2.0;
+                    if self.paragraph_at(content, Some(mid)).line_count <= n { hi = mid } else { lo = mid }
+                }
+                hi
+            })
+        } else if last_line_words(&base) < 2 {
+            let mut found = None;
+            // About a dozen probes between the full width and three quarters of it.
+            let step = (qw * 0.02).max(2.0);
+            let mut t = qw - step;
+            while t >= qw * 0.75 {
+                let p = self.paragraph_at(content, Some(t));
+                if p.line_count > n {
+                    break;
+                }
+                if last_line_words(&p) >= 2 {
+                    found = Some(t);
+                    break;
+                }
+                t -= step;
+            }
+            found
+        } else {
+            None
+        };
+        let para = match chosen {
+            Some(narrow) if quantize_width(narrow) < qw => {
+                let p = self.paragraph_at(content, Some(narrow));
+                let wq = quantize_width(narrow);
+                let shift = match content.container.text_align {
+                    TextAlign::Center => (qw - wq) / 2.0,
+                    TextAlign::Right | TextAlign::End => qw - wq,
+                    _ => 0.0,
+                };
+                if shift > 0.0 { Rc::new(shifted(&p, shift)) } else { p }
+            }
+            _ => base,
+        };
+        self.clock = self.clock.wrapping_add(1);
+        self.cache.insert(key, CacheEntry { para: para.clone(), last_used: self.clock });
+        para
+    }
+
+    fn paragraph_at(&mut self, content: &InlineContent, width: Option<f32>) -> Rc<Paragraph> {
         // `build()` ignores the width for nowrap/pre content (Wrap::None plus an
         // unconstrained size), so every width yields the same paragraph. Normalize
         // before keying so layout's min-content (Some(0)), max-content (None) and
@@ -880,7 +1084,7 @@ impl TextSystem {
         // any wider width: share it instead of shaping again.
         if let (Some(w), None) = (width, content.float_wrap.as_deref().filter(|w| !w.bands.is_empty())) {
             if matches!(content.container.text_align, TextAlign::Left | TextAlign::Start) {
-                let natural = self.paragraph(content, None);
+                let natural = self.paragraph_at(content, None);
                 if natural.width <= w && natural.line_count <= 1 {
                     return natural;
                 }
@@ -917,17 +1121,15 @@ impl TextSystem {
     /// line boxes next to a float. Slices are cut on visual-line boundaries, and the composite
     /// carries per-slice byte ranges so caret, hit and selection stay exact.
     fn build_wrapped(&mut self, content: &InlineContent, width: f32, wrap: &FloatWrap) -> Rc<Paragraph> {
-        /// Guard against a float profile that never advances the text (a degenerate band).
-        const MAX_SLICES: usize = 64;
+        // Each slice must advance the byte offset (checked below).
         let text = content_text(content);
         let mut glyphs: Vec<GlyphInfo> = Vec::new();
-        let mut slices = 0usize;
         let mut segments: Vec<Segment> = Vec::new();
         let mut y = 0.0f32;
         let mut max_w = 0.0f32;
         let mut line_count = 0usize;
         let mut offset = 0usize;
-        while offset < text.len() && slices < MAX_SLICES {
+        while offset < text.len() {
             let (left, right) = wrap.insets_at(y);
             let avail = (width - left - right).max(1.0);
             let sub = slice_content(content, offset);
@@ -967,7 +1169,6 @@ impl TextSystem {
                 segments.push(Segment { x: s.x + left, line_y: s.line_y + y, line_top: s.line_top + y, line_height: s.line_height, run: s.run, w: s.w });
             }
             line_count += kept;
-            slices += 1;
             y += cut_y;
             if last || end <= offset {
                 break;
@@ -1407,6 +1608,16 @@ impl TextMeasurer for TextSystem {
         if content.runs.iter().all(|r| r.text.is_empty() && !r.is_break) {
             return (0.0, 0.0);
         }
+        // Min-content: the longest unbreakable word, not a glyph. Layout breaks an over-long word
+        // (so it does not overflow its box), but that must not shrink intrinsic sizes: auto grid
+        // and table columns and fit-content boxes start from min-content.
+        let wraps = !matches!(content.container.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre);
+        if max_width == Some(0.0) && wraps && content.container.word_break != WordBreak::BreakAll && content.container.overflow_wrap != rendrix_css::OverflowWrap::Anywhere && !content.container.writing_mode.is_vertical() {
+            let natural = self.paragraph(content, None);
+            let longest = longest_word(&natural);
+            let p = self.paragraph(content, Some(longest.ceil()));
+            return (p.width.ceil(), p.height.ceil());
+        }
         let p = self.paragraph(content, max_width);
         // Vertical writing modes lay the inline axis down the page: `max_width` limits the
         // column's inline extent (its physical height) and the paragraph's stacked lines run
@@ -1492,6 +1703,80 @@ mod tests {
         assert!(h >= h_one * 2.5, "wrapped to several lines: {h} vs {h_one}");
         let (_, h_big) = t.measure(&content("hello world this wraps over several lines", 32.0), None);
         assert!(h_big > h_one * 1.6, "bigger font is taller");
+    }
+
+    fn styled(text: &str, wrap: TextWrapStyle, align: TextAlign) -> InlineContent {
+        let mut s = ComputedStyle::default();
+        s.font_size = 16.0;
+        s.text_wrap_style = wrap;
+        s.text_align = align;
+        let s = Arc::new(s);
+        InlineContent::new(vec![InlineRun { text: text.into(), style: s.clone(), node: 1, is_break: false }], s)
+    }
+
+    fn line_widths(p: &Paragraph) -> Vec<f32> {
+        let mut out: Vec<(f32, f32, f32)> = Vec::new();
+        for g in &p.glyphs {
+            match out.last_mut() {
+                Some((y, _, r)) if *y == g.line_y => *r = r.max(g.glyph.x + g.glyph.w),
+                _ => out.push((g.line_y, g.glyph.x, g.glyph.x + g.glyph.w)),
+            }
+        }
+        out.into_iter().map(|(_, l, r)| r - l).collect()
+    }
+
+    #[test]
+    fn min_content_is_the_longest_word() {
+        let mut t = TextSystem::new();
+        let (word, _) = t.measure(&content("Studio", 16.0), None);
+        let (min, h) = t.measure(&content("Studio", 16.0), Some(0.0));
+        let (_, line) = t.measure(&content("x", 16.0), None);
+        assert!((min - word).abs() <= 1.0 && h <= line + 1.0, "a single word is not broken into letters: {min}x{h} vs {word}");
+        let (long, _) = t.measure(&content("internationalization", 16.0), None);
+        let (min2, h2) = t.measure(&content("a internationalization b", 16.0), Some(0.0));
+        assert!((min2 - long).abs() <= 1.0, "the longest word sets min-content: {min2} vs {long}");
+        assert!(h2 > line * 2.5, "and every word gets its own line: {h2}");
+        let (dash, _) = t.measure(&content("well-known", 16.0), Some(0.0));
+        assert!(dash < word + 10.0 && dash < t.measure(&content("well-known", 16.0), None).0, "a break is allowed after a hyphen");
+    }
+
+    #[test]
+    fn text_wrap_balance_evens_out_lines() {
+        let mut t = TextSystem::new();
+        let text = "Ship faster with a runtime that draws real CSS on the GPU";
+        let (full, _) = t.measure(&styled(text, TextWrapStyle::Auto, TextAlign::Left), None);
+        let w = full * 0.85; // two lines: one long, one short
+        let auto = t.paragraph(&styled(text, TextWrapStyle::Auto, TextAlign::Left), Some(w));
+        let bal = t.paragraph(&styled(text, TextWrapStyle::Balance, TextAlign::Left), Some(w));
+        assert_eq!(auto.line_count, 2);
+        assert_eq!(bal.line_count, 2, "balance keeps the line count");
+        let (a, b) = (line_widths(&auto), line_widths(&bal));
+        let spread = |v: &[f32]| v.iter().cloned().fold(0.0f32, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread(&b) < spread(&a) * 0.5, "balanced lines are close in length: {b:?} vs {a:?}");
+        assert!(b.iter().all(|x| *x <= w + 0.5), "and still fit");
+        let (mw, _) = t.measure(&styled(text, TextWrapStyle::Balance, TextAlign::Left), Some(w));
+        assert!(mw < w * 0.8, "measurement agrees with the balanced lines: {mw} vs {w}");
+
+        let centred = t.paragraph(&styled(text, TextWrapStyle::Balance, TextAlign::Center), Some(w));
+        let left = centred.glyphs.first().unwrap().glyph.x;
+        assert!(left > 0.0, "centred balanced lines sit in the middle of the full width: {left}");
+    }
+
+    #[test]
+    fn text_wrap_pretty_avoids_a_lonely_last_word() {
+        let mut t = TextSystem::new();
+        // Find a width that leaves one word alone on the last line, then ask for pretty.
+        let text = "The quick brown fox jumps over the lazy dog again";
+        let probe = styled(text, TextWrapStyle::Auto, TextAlign::Left);
+        let (full, _) = t.measure(&probe, None);
+        let mut w = full - 1.0;
+        while last_line_words(&t.paragraph(&probe, Some(w))) != 1 && w > full * 0.4 {
+            w -= 1.0;
+        }
+        assert_eq!(last_line_words(&t.paragraph(&probe, Some(w))), 1, "test setup: an orphan at {w}");
+        let pretty = t.paragraph(&styled(text, TextWrapStyle::Pretty, TextAlign::Left), Some(w));
+        assert!(last_line_words(&pretty) >= 2, "pretty moves a word down");
+        assert_eq!(pretty.line_count, t.paragraph(&probe, Some(w)).line_count);
     }
 
     #[test]
@@ -1635,6 +1920,38 @@ mod tests {
         let rects = t.selection_rects(&c, None, 1, 4);
         assert_eq!(rects.len(), 1);
         assert!(rects[0][0] > 0.0 && rects[0][2] > 0.0);
+    }
+
+    #[test]
+    fn variable_fonts_follow_weight_and_variation_settings() {
+        let mut t = TextSystem::new();
+        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/inter-variable-wght.woff2")).unwrap();
+        t.load_font_face(data, "VarInter", None, false);
+        let styled = |weight: u16, vars: &[([u8; 4], f32)]| {
+            let mut s = ComputedStyle::default();
+            s.font_size = 32.0;
+            s.font_family = vec!["VarInter".to_string()].into();
+            s.font_weight = weight;
+            s.font_variations = vars.to_vec();
+            let s = Arc::new(s);
+            InlineContent::new(vec![InlineRun { text: "Hamburgefonstiv".into(), style: s.clone(), node: 1, is_break: false }], s)
+        };
+        let w = |t: &mut TextSystem, c: &InlineContent| t.measure(c, None).0;
+        let (thin, regular, black) = (w(&mut t, &styled(100, &[])), w(&mut t, &styled(400, &[])), w(&mut t, &styled(900, &[])));
+        assert!(thin < regular && regular < black, "the wght axis follows font-weight: {thin} {regular} {black}");
+        // `font-variation-settings` wins over the weight.
+        let set = w(&mut t, &styled(400, &[(*b"wght", 900.0)]));
+        assert!((set - black).abs() < 0.5, "{set} vs {black}");
+        // And the glyphs are drawn at that weight: more ink.
+        let ink = |t: &mut TextSystem, c: &InlineContent| {
+            let p = t.paragraph(c, None);
+            let g = &p.glyphs[0];
+            let phys = g.glyph.physical((0.0, g.line_y), 1.0);
+            let r = t.raster(phys.cache_key).expect("glyph");
+            r.rgba.chunks(4).map(|px| px[3] as u32).sum::<u32>()
+        };
+        let (light_ink, heavy_ink) = (ink(&mut t, &styled(100, &[])), ink(&mut t, &styled(900, &[])));
+        assert!(heavy_ink > light_ink * 2, "{light_ink} {heavy_ink}");
     }
 
     #[test]
