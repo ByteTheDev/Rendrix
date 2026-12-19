@@ -1063,6 +1063,10 @@ impl Session {
     pub fn modal_scope(&self) -> Option<NodeId> {
         let e = self.engine.borrow();
         let doc = &e.doc;
+        // No element has ever carried `aria-modal`: skip the whole-tree walk.
+        if !doc.has_aria_modal {
+            return None;
+        }
         let mut scope = None;
         for n in doc.depth_first(doc.root()) {
             if doc.get_attr(n, "aria-modal").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) && e.element_rect(n).is_some() {

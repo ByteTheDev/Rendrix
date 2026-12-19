@@ -900,6 +900,10 @@ pub fn take_canvas_uploads(engine: &rendrix_core::Engine) -> Vec<CanvasUpload> {
 }
 
 fn doc_canvases(engine: &rendrix_core::Engine) -> Vec<(u32, u32, u32)> {
+    // Runs every rendered frame: a document that never created a `<canvas>` has none to find.
+    if !engine.doc.has_canvas {
+        return Vec::new();
+    }
     let root = engine.doc.root();
     engine
         .doc

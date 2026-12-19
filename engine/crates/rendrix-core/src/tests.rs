@@ -1305,3 +1305,17 @@ fn clearing_and_freeing_a_video_stops_painting_it() {
     assert!(video_quads(&e).is_empty(), "an unloaded element paints nothing");
     assert!(e.video_size(v).is_none());
 }
+
+#[test]
+fn viewport_only_resize_syncs_the_root_and_matches_a_fresh_layout() {
+    let html = r#"<div id="row"><span id="t">some text that wraps when the row narrows down</span><div id="f"></div></div><div id="pct"></div>"#;
+    let css = "body{margin:0} #row{display:flex;gap:8px;padding:4px} #t{flex:1} #f{width:30%;height:10px} #pct{width:50%;height:20px}";
+    let mut e = engine(html, css, 800.0, 600.0);
+    e.set_viewport(300.0, 600.0, 1.0);
+    e.update(0.1);
+    assert_eq!(e.layout.last_synced_nodes, 1, "unchanged boxes keep their Taffy nodes");
+    let fresh = engine(html, css, 300.0, 600.0);
+    for id in ["row", "t", "f", "pct"] {
+        assert_eq!(rect(&e, id), rect(&fresh, id), "#{id} after resize");
+    }
+}

@@ -836,16 +836,60 @@ fn find_node<'t>(root: &'t LayoutNode, id: u64) -> Option<&'t LayoutNode> {
     None
 }
 
-fn find_node_mut<'t>(root: &'t mut LayoutNode, id: u64) -> Option<&'t mut LayoutNode> {
+/// Child-index path from `root` to the box `id`. Element boxes carry their DOM node id, so the
+/// descent follows the DOM ancestors of `id`: O(depth × fan-out) instead of a whole-tree search
+/// (a ~9k-box document paid ~25 µs per lookup, several lookups per patched unit). Boxes hoisted
+/// out of their DOM parent (out-of-flow, anonymous wrappers) can defeat the guided descent; it
+/// then falls back to the exhaustive search, so the result is always the same as `find_node`.
+fn box_path(engine: &Engine, root: &LayoutNode, id: u64) -> Option<Vec<usize>> {
     if root.id == id {
-        return Some(root);
+        return Some(Vec::new());
     }
-    for c in &mut root.children {
-        if let Some(found) = find_node_mut(c, id) {
-            return Some(found);
+    if let Ok(nid) = NodeId::try_from(id) {
+        if engine.doc.is_alive(nid) {
+            let mut chain: Vec<u64> = Vec::new();
+            let mut cur = Some(nid);
+            while let Some(n) = cur {
+                chain.push(n as u64);
+                cur = engine.doc.parent(n);
+            }
+            let mut path = Vec::new();
+            let mut node = root;
+            'descend: loop {
+                for (i, c) in node.children.iter().enumerate() {
+                    if c.id == id {
+                        path.push(i);
+                        return Some(path);
+                    }
+                    if chain.contains(&c.id) {
+                        path.push(i);
+                        node = c;
+                        continue 'descend;
+                    }
+                }
+                break;
+            }
         }
     }
-    None
+    fn search(node: &LayoutNode, id: u64, path: &mut Vec<usize>) -> bool {
+        for (i, c) in node.children.iter().enumerate() {
+            path.push(i);
+            if c.id == id || search(c, id, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    let mut path = Vec::new();
+    search(root, id, &mut path).then_some(path)
+}
+
+fn node_at_mut<'t>(mut node: &'t mut LayoutNode, path: &[usize]) -> &'t mut LayoutNode {
+    for &i in path {
+        node = &mut node.children[i];
+    }
+    node
 }
 
 fn remove_node(node: &mut LayoutNode, id: u64) -> bool {
@@ -889,7 +933,7 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
         }
         let mut chosen = None;
         for cand in unit_candidates(engine, old_root, *id) {
-            if old_root.id == cand as u64 || find_node(old_root, cand as u64).is_some() {
+            if box_path(engine, old_root, cand as u64).is_some() {
                 chosen = Some(cand);
                 break;
             }
@@ -914,7 +958,8 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
             for ch in children {
                 offer_subtree(&mut pool, ch);
             }
-        } else if let Some(node) = find_node_mut(old_root, u as u64) {
+        } else if let Some(path) = box_path(engine, old_root, u as u64) {
+            let node = node_at_mut(old_root, &path);
             // Keep the unit's shell in the tree and move only its descendants into the
             // reuse pool, so the rebuilt subtree can be spliced back into the same slot
             // below. Removing the shell here made the re-splice lookup always fail and
@@ -936,8 +981,8 @@ pub(crate) fn patch_tree_with_units(engine: &Engine, old_root: &mut LayoutNode, 
             Some(node) => {
                 if old_root.id == u as u64 {
                     *old_root = node;
-                } else if let Some(slot) = find_node_mut(old_root, u as u64) {
-                    *slot = node;
+                } else if let Some(path) = box_path(engine, old_root, u as u64) {
+                    *node_at_mut(old_root, &path) = node;
                 } else {
                     return (false, Vec::new());
                 }

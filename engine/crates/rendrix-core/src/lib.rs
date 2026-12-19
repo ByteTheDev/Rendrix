@@ -691,6 +691,13 @@ impl Engine {
                     if patched {
                         if vp_changed {
                             boxtree::refresh_root_width(&mut tree, self.viewport.0);
+                            // A viewport-only change reuses every box, so only the root's style
+                            // (its width) is new. Hinting the root lets the sync skip the ~9k
+                            // unchanged boxes instead of re-converting all of them; the sync's
+                            // source-`Arc` check still catches any box that did change.
+                            if roots.is_empty() {
+                                dirty_boxes.insert(tree.id);
+                            }
                         }
                         // Thread the dirty box ids into Taffy: clean subtrees skip `to_taffy`
                         // conversion, and unchanged boxes are carried forward in place rather

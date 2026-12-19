@@ -118,13 +118,14 @@ impl Document {
 
     /// First descendant of `root` (excluding `root`) matching `selector`, in document order.
     pub fn query_selector(&self, root: NodeId, selector: &str) -> Result<Option<NodeId>, crate::DomError> {
-        Ok(self.query_selector_all(root, selector)?.into_iter().next())
+        let list = parse_selector_list(selector)?;
+        Ok(self.walk(root).find(|n| *n != root && self.element(*n).is_some() && list.iter().any(|s| s.matches(&ElRef::new(self, *n)))))
     }
 
     pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Result<Vec<NodeId>, crate::DomError> {
         let list = parse_selector_list(selector)?;
         let mut out = Vec::new();
-        for n in self.depth_first(root) {
+        for n in self.walk(root) {
             if n != root && self.element(n).is_some() && list.iter().any(|s| s.matches(&ElRef::new(self, n))) {
                 out.push(n);
             }
@@ -133,18 +134,17 @@ impl Document {
     }
 
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
-        self.depth_first(self.root()).into_iter().find(|n| self.element(*n).is_some_and(|e| e.id.as_deref() == Some(id)))
+        self.walk(self.root()).find(|n| self.element(*n).is_some_and(|e| e.id.as_deref() == Some(id)))
     }
 
     pub fn get_elements_by_tag_name(&self, root: NodeId, tag: &str) -> Vec<NodeId> {
         let tag = tag.to_ascii_lowercase();
-        self.depth_first(root).into_iter().filter(|n| *n != root && self.element(*n).is_some_and(|e| tag == "*" || e.tag == tag)).collect()
+        self.walk(root).filter(|n| *n != root && self.element(*n).is_some_and(|e| tag == "*" || e.tag == tag)).collect()
     }
 
     pub fn get_elements_by_class_name(&self, root: NodeId, classes: &str) -> Vec<NodeId> {
         let want: Vec<&str> = classes.split_whitespace().collect();
-        self.depth_first(root)
-            .into_iter()
+        self.walk(root)
             .filter(|n| *n != root && self.element(*n).is_some_and(|e| !want.is_empty() && want.iter().all(|c| e.classes.iter().any(|x| x == c))))
             .collect()
     }

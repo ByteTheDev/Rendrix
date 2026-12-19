@@ -158,6 +158,10 @@ pub fn run(items: usize, iterations: usize) -> Result<(), String> {
             (vec![], vec![], vec![], vec![], vec![]);
         // M0 counters: per-frame deltas of shaping work and pipeline counters.
         let (mut shapes, mut restyles, mut layouts_n) = (vec![], vec![], vec![]);
+        // Let the previous scenario's transitions finish first, so each scenario measures only
+        // its own work (a 150 ms `transition` left running by the class toggles otherwise adds
+        // ~30 animating units to every frame of the next scenario).
+        h.settle(Duration::from_secs(1));
         // Warm up caches (glyph atlas, paragraph cache) before measuring.
         for i in 0..3 {
             mutate(h, i);

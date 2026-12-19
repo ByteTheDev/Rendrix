@@ -41,7 +41,7 @@ impl Engine {
         let mut map = std::collections::HashMap::new();
         fn walk(
             n: &LayoutNode,
-            boxes: &std::collections::HashMap<u64, BoxLayout>,
+            boxes: &rendrix_layout::IdMap<BoxLayout>,
             map: &mut std::collections::HashMap<u64, ContainerInfo>,
             outer: Option<&ContainerInfo>,
         ) {
