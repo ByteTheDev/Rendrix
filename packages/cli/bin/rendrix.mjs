@@ -18,9 +18,9 @@ const HELP = `rendrix ${VERSION}: build native apps with TypeScript, DOM and CSS
 Usage:
   rendrix init <dir> [--name N] [--template T] [--theme X]  create a new project (templates: ${templateNames().join(', ')})
   rendrix ui themes | ui add [dir] --theme X        add the rendrix/ui design kit (themes: ${themeNames().join(', ')})
-  rendrix dev [dir] [--devtools]                    build, run with the overlay inspector, and rebuild on change
+  rendrix dev [dir] [--devtools] [--devtools-port P]  build, run with the overlay/protocol devtools, and rebuild on change
   rendrix build [dir] [--out file] [--no-typecheck] [--check-js] compile to a .rdxapp bundle
-  rendrix run [dir] [--devtools]                    build and run once
+  rendrix run [dir] [--devtools] [--devtools-port P]  build and run once
   rendrix check [dir] [--check-js] [--strict]       type-check, and flag CSS the engine ignores
   rendrix package [dir] [--out file] [--runtime P] [--target TRIPLE] [--icon FILE] [--installer none|nsis|zip|tarball] [--sign] [--manifest file] [--manifest-key key.pem] [--publish-url url] [--app-version x.y.z]
   build a standalone executable, .app bundle (macOS) or tarball (Linux)
@@ -47,6 +47,7 @@ Options (any command that takes [dir] defaults to the current directory):
                                                      ios-arm64 (.app/.ipa), ios-sim-arm64, ios-sim-x64
   --icon FILE                                        square .png or .icns used for the macOS/Linux app icon
   --headless / --screenshot <png> / --script <json>   passed through to the runtime by \`run\`
+  --inspect <json> / --devtools-port <port>           JSON snapshot / attachable CDP-subset WebSocket server (127.0.0.1)
 `;
 
 function parse(argv) {
@@ -79,6 +80,9 @@ function parse(argv) {
     else if (a === '--app-version') opts.appVersion = argv[++i];
     else if (a === '--headless') opts.runtimeArgs.push(a);
     else if (a === '--devtools') opts.runtimeArgs.push(a);
+    else if (a === '--devtools-port') opts.runtimeArgs.push(a, argv[++i]);
+    else if (a.startsWith('--devtools-port=')) opts.runtimeArgs.push(a);
+    else if (a === '--inspect') opts.runtimeArgs.push(a, argv[++i]);
     else if (['--screenshot', '--script', '--size', '--scale'].includes(a)) {
       const v = argv[++i];
       opts.runtimeArgs.push(a, v);

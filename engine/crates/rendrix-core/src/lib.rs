@@ -1162,6 +1162,12 @@ impl Engine {
         Some((b.width, b.height, cw, ch))
     }
 
+    /// Layout-resolved `(border, padding)` edge widths in `[top, right, bottom, left]` order.
+    pub fn box_insets(&self, id: NodeId) -> Option<([f32; 4], [f32; 4])> {
+        let b = self.layout_result.boxes.get(&(id as u64))?;
+        Some((b.border, b.padding))
+    }
+
     /// The `resize` an element honours: set, and on a `<textarea>` or a box whose overflow is
     /// not `visible` (as CSS requires).
     pub fn resizable(&self, id: NodeId) -> Option<rendrix_css::Resize> {

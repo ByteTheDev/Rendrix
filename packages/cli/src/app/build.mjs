@@ -11,10 +11,12 @@
 // to project-relative paths and `sourcesContent` dropped); the runtime uses them to remap error
 // stacks back to TS/TSX sources. The field is additive: bundles without it still load.
 //
-// Scope boundary: the runtime's `AppBundle::from_directory` dev loader is intentionally JS-only
-// (plain `.js`/`.mjs`, no compilation, no bare-specifier resolution). Any project with TS/TSX/JSX
-// sources or bare imports must go through this build (`rendrix dev` / `rendrix build`); the dev
-// loader rejects such directories with an actionable error instead of running partial output.
+// Scope boundary: this TypeScript compiler API pipeline is the single canonical build path for
+// Rendrix applications. `AppBundle::from_directory` in the runtime loads plain JS-only directories
+// (relative `.js`/`.mjs` imports and built-in modules only) directly, and delegates directories
+// with TS/TSX/JSX sources, bare specifiers, non-JS/extensionless/unsupported imports, or CommonJS
+// markers straight back through `rendrix build` (or rejects them with an actionable error listing
+// every reason if no manifest/CLI is available).
 //
 // JS/TS parity contract ("same pipeline, conditional check"): `.js`/`.mjs` and `.ts`/`.tsx`
 // sources go through the identical transpile + bundle path — JavaScript is never copied through

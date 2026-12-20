@@ -513,6 +513,16 @@ A `.rdxapp` file is one JSON object.
 file. macOS produces an `.app`, Linux a `.tar.gz`, Android an `.apk`, iOS an `.app` and `.ipa`. The bundle is
 not integrity-checked at run time, and packages are unsigned unless you sign them.
 
+## Directory loading parity
+
+When `rendrix-runtime` is given a project directory directly, plain JS-only directories (relative `.js`/`.mjs`
+imports and built-in modules only) load directly in Rust. If the directory contains TypeScript/JSX sources
+(`.d.ts` ignored), bare specifiers, unsupported schemes (`node:`/`http(s):`), CSS/JSON/extensionless/missing
+relative imports, CommonJS markers, or non-JS `<script src>` entries, `AppBundle::from_directory` delegates
+straight to `rendrix build` (via `RENDRIX_CLI`, the workspace `packages/cli/bin/rendrix.mjs`, or `rendrix` on
+`PATH`), or fails with an actionable error listing every reason if no `rendrix.json` or CLI is available.
+`rendrix render <dir>` also calls `buildApp` directly when `<dir>` contains `rendrix.json`.
+
 ## Hot reload
 
 `rendrix dev` rebuilds on change, diffs `bundle.modules` and writes `.rendrix/hot-update.json`. The running
@@ -730,13 +740,13 @@ Several of these APIs are partial or unverified on some platforms; see [Compatib
 | Command | Does |
 |---|---|
 | `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
-| `rendrix dev [dir] [--no-hot]` | Build, open a window, rebuild on change. Runs until Ctrl+C. |
+| `rendrix dev [dir] [--no-hot] [--devtools] [--devtools-port P]` | Build, open a window, rebuild on change. Runs until Ctrl+C. |
 | `rendrix build [dir] [--out file] [--no-typecheck] [--check-js]` | Write `dist/<name>.rdxapp`. |
 | `rendrix check [dir] [--check-js] [--strict]` | Type-check, then list CSS declarations the engine ignores (`file:line` and a fix). `--strict` makes those an error. |
 | `rendrix ui themes [--json]` | List the design kit's themes. |
 | `rendrix ui add [dir] --theme X` | Copy the design kit (tokens, components, theme, its fonts) into `ui/` and link it from `index.html`. |
 | `rendrix ui theme <name> [dir]` | Switch the project's theme. |
-| `rendrix run [dir] [--headless] [--screenshot png] [--script json] [--size WxH] [--scale S]` | Build and run once. |
+| `rendrix run [dir] [--headless] [--screenshot png] [--script json] [--size WxH] [--scale S] [--devtools] [--devtools-port P] [--inspect json]` | Build and run once. |
 | `rendrix render <page.html\|dir> -o out.png\|out.pdf\|frames/` | Headless render of a page. Also `--size`, `--scale`, `--frames`, `--frame-ms`, `--script`. Default size 1280x720. No type-check. |
 | `rendrix package [dir]` | Standalone app. Options: `--out`, `--runtime`, `--target`, `--icon`, `--installer none\|nsis\|zip\|tarball`, `--sign`, `--manifest`, `--manifest-key`, `--publish-url`, `--app-version`. |
 | `rendrix clean [dir]` | Delete `dist/` and `.rendrix/` (only inside a project). |
@@ -764,6 +774,7 @@ hardware.
 | Variable | Effect |
 |---|---|
 | `RENDRIX_RUNTIME` | Path to the runtime executable |
+| `RENDRIX_CLI` | Path to `rendrix` / `rendrix.mjs` used when `rendrix-runtime <dir>` delegates TS/JSX/bare-specifier directories to `rendrix build` |
 | `RENDRIX_HOME` | Directory holding `runtime/<platform>-<arch>/` |
 | `RENDRIX_DUMP_FRAME=file.png` | Write the frame the window presents |
 | `RENDRIX_TRACE_EVENTS=1` | Log window events |
@@ -844,6 +855,32 @@ The panel has an element picker (click an element), its box model (margin/border
 border-box), its computed style (the properties this engine implements; unsupported ones are left out), and
 live engine statistics. Numbers are pulled only while the panel is open — ten times a second — and a build
 started without `--devtools` installs nothing and does nothing extra per frame.
+
+## Attachable devtools protocol
+
+`--devtools-port <port>` (pass `0` for an ephemeral port) starts a localhost-only (`127.0.0.1`)
+Chrome DevTools Protocol subset over HTTP discovery + WebSocket:
+
+```sh
+rendrix dev --devtools-port 9222
+rendrix run my-app --headless --devtools-port 0
+rendrix-runtime run dist/my-app.rdxapp --headless --devtools-port 9222
+```
+
+The runtime prints `[devtools] listening on http://127.0.0.1:<port> (ws://127.0.0.1:<port>/devtools/page/1)`.
+`GET /json/version` and `GET /json/list` return standard CDP discovery JSON. Supported WebSocket domains:
+
+- `Runtime`: `enable`, `disable`, `evaluate` (`returnByValue`, `exceptionDetails` with source-map-remapped stacks), `consoleAPICalled` replay and live streaming
+- `Log`: `enable`, `disable`, `entryAdded` (warnings/errors)
+- `DOM`: `enable`, `disable`, `getDocument`, `describeNode`, `querySelector`, `querySelectorAll`, `getOuterHTML`, `getBoxModel`, `getNodeForLocation`, `setAttributeValue`, `removeAttribute`, `focus`, `documentUpdated`
+- `CSS`: `enable`, `disable`, `getComputedStyleForNode`, `getInlineStylesForNode`
+- `Page`: `enable`, `disable`, `getLayoutMetrics`, `captureScreenshot` (PNG base64)
+- `Input`: `dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`
+- `Overlay`: `enable`, `disable`, `highlightNode`, `hideHighlight`
+- `Rendrix`: `getSnapshot` (same payload as `--inspect`), `getStats`, `overlay.{open,close,toggle,select,state}`, `reload` (state-preserving hot reload), `close`
+
+Requests with non-loopback `Host` headers or non-loopback `Origin` headers on WebSocket upgrade are rejected
+with `403 Forbidden`. When `--devtools-port` is omitted, no listener thread or socket is created.
 </script>
 <script type="text/markdown" data-id="compatibility" data-title="Compatibility matrix" data-group="Reference">
 # Compatibility matrix
@@ -879,7 +916,7 @@ triple, but no Linux build of any architecture has been manually run with GPU-vi
 | ES modules, relative imports, top-level `await` | ✅ | Bare specifiers resolved at build time (ESM packages only) |
 | Dynamic `import()` | ✅ | Provided by QuickJS; the build rewrites static and dynamic specifiers to bundle paths (variable specifiers pass through to the runtime loader). Covered by CLI rewrite tests and `rendrix-js` chunk/TLA ordering tests plus a `Session` end-to-end test |
 | CommonJS / `require` / Node built-ins | ❌ | Build error with an explanation |
-| TypeScript, TSX | ✅ | Same transpile/bundle path as JS; type-checked with project `tsconfig.json` (`allowJs: true`, `checkJs: false` default; `rendrix build/check --check-js` opts JS into checking). Directories with TS/JSX must go through `rendrix dev`/`build` — `AppBundle::from_directory` is dev-JS-only and errors actionably |
+| TypeScript, TSX | ✅ | Same transpile/bundle path as JS; type-checked with project `tsconfig.json` (`allowJs: true`, `checkJs: false` default; `rendrix build/check --check-js` opts JS into checking). `AppBundle::from_directory` loads plain JS-only directories directly and delegates directories with TS/JSX, bare specifiers, CSS/JSON/extensionless/unsupported imports, CommonJS markers, or non-JS HTML scripts straight through `rendrix build` (or errors actionably listing every reason when `rendrix.json`/CLI is absent) |
 | JSX runtime per file (`@jsxImportSource` pragma) | ✅ | A `.tsx`/`.jsx` file chooses its JSX runtime with a leading `/** @jsxImportSource <pkg> */` comment, overriding the build's pinned `rendrix`; the import the transform synthesizes (`<pkg>/jsx-runtime`) is resolved and bundled like a written one. Covered by the CLI build tests and by `examples/react-contacts`, which targets `rendrix-react-adapter`. The project-level `jsxImportSource` in `tsconfig.json` is what the type-check reads, so keep the two in step |
 | Source maps | ✅ | `tsc` maps stored per module in `bundle.sourceMaps` (`rendrix-app/1` unchanged — additive field); runtime remaps `at name (file:line:col)` frames, invalid maps ignored |
 | Promises, microtask order, `queueMicrotask`, unhandled-rejection events | ✅ | Runaway scripts are interrupted by an execution budget (default 5 s/task) and reported as errors |
@@ -1003,7 +1040,7 @@ subset only — no browser parity is claimed, and it is not the full web-platfor
 | App updates | 🟡 | `rendrix.update.check(feedUrl, version?)` → manifest `{ version, url, sha256 }`; `download(url, sha256)` verifies SHA-256 into a staged file; `install(path)` swaps the binary and relaunches (`quitAndInstall` semantics; Windows move-aside rename). Manifest written by `rendrix package --manifest` |
 | Code signing / installers | 🟡 | Helpers wired: `rendrix package --sign` (RENDRIX_SIGN_COMMAND / platform env), `--installer nsis` (Windows), `--manifest/--manifest-key/--publish-url`; macOS notarization helper present. No signed/macOS/Linux install runs yet |
 | Hot reload (`rendrix dev`) | ✅ | Rebuild diffs `bundle.modules`, writes `.rendrix/hot-update.json`; the running app picks it up via `RENDRIX_HOT_FILE` polling and hot-swaps modules in a fresh JS runtime on the live DOM (state preservation is script-cooperative; failed updates keep the last-good tree with the error logged). `--no-hot` restores restart behavior. End-to-end no-restart path verified at session level + CLI diff/sidecar tests |
-| Inspector | ✅ | `rendrix-runtime --inspect out.json` (headless) dumps a JSON snapshot: DOM node table (capped at 500), computed styles, layout rects, `EngineStats` (incl. shaping signals), console tail, runtime errors. `--devtools` opens a live overlay panel in a windowed or headless run (F12 / Ctrl+Shift+I): element picker, box model, computed style of the picked element, engine statistics — fed by the same snapshot, requested only while the panel is open, so an un-enabled build pays nothing. It draws with ordinary DOM, so it needs nothing from the renderer; tests: `scripts/devtools-overlay.test.mjs` (panel, picker, box model, feed), `engine/crates/rendrix-runtime` snapshot tests |
+| Inspector & Devtools Protocol | ✅ | `rendrix-runtime --inspect out.json` (headless) dumps a JSON snapshot: DOM node table (capped at 500), computed styles, layout rects, `EngineStats` (incl. shaping signals), console tail, runtime errors. `--devtools` opens a live overlay panel in a windowed or headless run (F12 / Ctrl+Shift+I): element picker, box model, computed style of the picked element, engine statistics — fed by the same snapshot, requested only while the panel is open, so an un-enabled build pays nothing. `--devtools-port <port>` (zero cost when omitted) attaches a localhost-only (`127.0.0.1`) CDP-subset HTTP + WebSocket server (`/json/version`, `/json/list`, `Runtime`, `Log`, `DOM`, `CSS`, `Page`, `Input`, `Overlay`, `Rendrix` domains) with loopback `Host`/`Origin` checks and in-memory PNG screenshot capture; tests: `scripts/devtools-overlay.test.mjs`, `engine/crates/rendrix-runtime/tests/devtools_protocol.rs`, `engine/crates/rendrix-runtime` snapshot tests |
 | Headless page render (`rendrix render page.html -o out.png` / `out.pdf` / `frames/`) | ✅ | PNG screenshot, one-page PDF, or a PNG frame sequence (the handoff the /video pipeline consumes; mp4 encoding is explicitly out of scope) through the existing headless path (`--screenshot` / `--pdf` / `--frame-dir`). Typechecking off; only the page plus the files it references are staged |
 | Solid adapter | ✅ | `packages/solid-adapter` (upstream `solid-js@1.9.19`, adapter-scoped dep) renders on the Rendrix DOM: mount/update/unmount/cleanup/events/`Show`/`For`/memo, `h` + `jsx-runtime` mapping, `onMount`/`onCleanup`, click handling. Headless 14-step matrix green. Limitations: `SVGElement` shim included; post-dispatch `currentTarget` cleanup warning is benign; `classList`-object-with-accessors is static (use function-valued props); `Show`/`For` need accessor props; no SSR/hydration; TSX `jsxImportSource` pragma unsupported (`buildApp` pins `rendrix`) |
 

@@ -64,6 +64,9 @@ struct App {
     /// `--devtools`: the overlay inspector, or `None` when it was not asked for. Its absence is
     /// the zero-cost path: no overlay script, no poll, no snapshot.
     devtools: Option<crate::devtools::Devtools>,
+    /// `--devtools-port`: attachable CDP-subset WebSocket server, or `None` when disabled.
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    devtools_server: Option<crate::devtools_protocol::DevtoolsServer>,
     /// D2 hot reload: mtime of the CLI sidecar file last consumed.
     hot_mtime: Option<std::time::SystemTime>,
     /// Desktop gamepads (`gilrs`); `None` when the OS backend is unavailable.
@@ -77,10 +80,33 @@ struct App {
 pub type UserEvent = accesskit_winit::Event;
 
 pub fn run(bundle: AppBundle, devtools: bool) -> Result<(), String> {
-    #[cfg(target_os = "ios")]
-    prepare_ios_environment();
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    {
+        return run_with_devtools_port(bundle, devtools, None);
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))]
+    {
+        #[cfg(target_os = "ios")]
+        prepare_ios_environment();
+        let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| format!("event loop: {e}"))?;
+        run_event_loop(bundle, event_loop, devtools)
+    }
+}
+
+/// Start a desktop window with optional overlay inspector and optional attachable CDP-subset
+/// devtools server bound to `127.0.0.1:<port>`.
+#[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+pub fn run_with_devtools_port(bundle: AppBundle, devtools: bool, devtools_port: Option<u16>) -> Result<(), String> {
+    let server = match devtools_port {
+        Some(port) => {
+            let s = crate::devtools_protocol::DevtoolsServer::start(port, &bundle.name, &bundle.window_title())?;
+            eprintln!("[devtools] listening on http://127.0.0.1:{} ({})", s.port(), s.ws_url());
+            Some(s)
+        }
+        None => None,
+    };
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| format!("event loop: {e}"))?;
-    run_event_loop(bundle, event_loop, devtools)
+    run_event_loop_inner(bundle, event_loop, devtools, server)
 }
 
 /// The container root is read-only on iOS, so the default `~/.local/share` cannot hold
@@ -94,13 +120,51 @@ fn prepare_ios_environment() {
 
 /// Drive an already-built event loop (Android builds it around its `AndroidApp` handle).
 pub fn run_event_loop(bundle: AppBundle, event_loop: EventLoop<UserEvent>, devtools: bool) -> Result<(), String> {
+    run_event_loop_inner(
+        bundle,
+        event_loop,
+        devtools,
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+        None,
+    )
+}
+
+fn run_event_loop_inner(
+    bundle: AppBundle,
+    event_loop: EventLoop<UserEvent>,
+    devtools: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    devtools_server: Option<crate::devtools_protocol::DevtoolsServer>,
+) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App { bundle, windows: HashMap::new(), mods: ModifiersState::empty(), error: None, start: Instant::now(), frames: 0, a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), devtools: devtools.then(crate::devtools::Devtools::new), dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
+    let mut app = App { bundle, windows: HashMap::new(), mods: ModifiersState::empty(), error: None, start: Instant::now(), frames: 0, a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), devtools: devtools.then(crate::devtools::Devtools::new), #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))] devtools_server, dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
     app.a11y_proxy = Some(event_loop.create_proxy());
     event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
     match app.error.take() {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+fn flush_uploads(engine: &rendrix_core::Engine, renderer: &mut Renderer) {
+    for img in engine.take_image_uploads() {
+        renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
+    }
+    for frame in engine.take_video_uploads() {
+        renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
+    }
+    // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
+    for up in rendrix_js::canvas_ops::take_canvas_uploads(engine) {
+        if up.rgba.is_empty() {
+            renderer.remove_canvas(up.node);
+            continue;
+        }
+        match up.dirty {
+            Some(r) if r[2] * r[3] * 2 < up.width * up.height => {
+                renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r)
+            }
+            _ => renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
+        }
     }
 }
 
@@ -492,22 +556,7 @@ impl App {
             let view = frame.texture.create_view(&Default::default());
             {
                 let engine = state.session.engine.borrow();
-                for img in engine.take_image_uploads() {
-                    state.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
-                }
-                for frame in engine.take_video_uploads() {
-                    state.renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
-                }
-                // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
-                for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
-                    if up.rgba.is_empty() { state.renderer.remove_canvas(up.node); continue; }
-                    match up.dirty {
-                        Some(r) if r[2] * r[3] * 2 < up.width * up.height => {
-                            state.renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r)
-                        }
-                        _ => state.renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
-                    }
-                }
+                flush_uploads(&engine, &mut state.renderer);
                 let mut text = engine.text_borrow();
                 state.renderer.render(engine.display_list(), &mut text, &view, (size.width, size.height), state.window.scale_factor() as f32);
             }
@@ -620,6 +669,42 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
         }
         let mut earliest: Option<f64> = None;
         let mut need_wait = false;
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+        if let Some(server) = self.devtools_server.as_mut() {
+            need_wait = true;
+            let target_id = self
+                .windows
+                .iter()
+                .find(|(_, s)| s.script_id.is_none())
+                .or_else(|| self.windows.iter().next())
+                .map(|(wid, _)| *wid);
+            if let Some(wid) = target_id {
+                if let Some(state) = self.windows.get_mut(&wid) {
+                    let renderer = &mut state.renderer;
+                    let window = &state.window;
+                    let outcome = server.poll(&mut state.session, &mut |session| {
+                        let size = surface_size(window);
+                        if size.width == 0 || size.height == 0 {
+                            return Err("window has zero drawable size".into());
+                        }
+                        session.engine.borrow_mut().ensure_layout();
+                        let engine = session.engine.borrow();
+                        flush_uploads(&engine, renderer);
+                        let mut text = engine.text_borrow();
+                        let scale = window.scale_factor() as f32;
+                        let rgba = renderer.render_to_rgba(engine.display_list(), &mut text, (size.width, size.height), scale);
+                        crate::devtools_protocol::encode_png(&rgba, size.width, size.height)
+                    });
+                    if outcome.handled {
+                        window.request_redraw();
+                    }
+                    if outcome.close_requested {
+                        event_loop.exit();
+                        return;
+                    }
+                }
+            }
+        }
         for state in self.windows.values_mut() {
             let next = state.session.pump();
             let tick = state.session.js.tick_info();
