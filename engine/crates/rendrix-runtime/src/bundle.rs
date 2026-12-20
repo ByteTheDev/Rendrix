@@ -1054,6 +1054,15 @@ mod tests {
         if !cli.is_file() || std::process::Command::new("node").arg("--version").output().is_err() {
             return;
         }
+        // Pure-Rust CI legs do not run `npm install`, so skip when `typescript` is absent.
+        let has_ts = std::process::Command::new("node")
+            .args(["-e", "import('typescript').catch(()=>process.exit(1))"])
+            .current_dir(cli.parent().and_then(Path::parent).unwrap_or(Path::new(".")))
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_ts {
+            return;
+        }
         let dir = temp_dir("delegate");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("node_modules/greeter")).unwrap();
