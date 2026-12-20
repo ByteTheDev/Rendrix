@@ -1,6 +1,6 @@
 // Dependency-free icon material for the macOS .app and Linux desktop layouts. When a project
-// has no icon we generate a small monochrome "R" tile, so every packaged app still gets a real
-// .icns / PNG instead of a generic executable icon.
+// has no icon we render the Rendrix logo, so every packaged app still gets a real .icns / PNG
+// instead of a generic executable icon.
 
 import path from 'node:path';
 import { existsSync } from 'node:fs';
@@ -41,25 +41,118 @@ export function encodePng(width, height, rgba) {
   ]);
 }
 
-const GLYPH_R = ['11110', '10001', '10001', '11110', '10100', '10010', '10001'];
+// The Rendrix logo: a black rounded tile (64-unit grid, radius 12) with the white mark from
+// website/assets/rendrix-icon.svg, fitted at x=8, y=14, 48x37 with the mark's own viewBox.
+const LOGO_VIEWBOX = [480, 296, 545, 424];
+const LOGO_PATH = 'M603 304H885C965 304 1020 358 1020 430C1020 500 962 552 877 562L1013 713H870L679 487H836C882 487 908 464 908 436C908 406 884 385 852 385H689L606 687H487Z';
+const LOGO_RECT = { box: { x: 8, y: 14, w: 48, h: 37 }, radius: 12 };
+const LOGO_MASTER_SIZE = 512;
+let logoMaster = null;
 
-function tilePixel(x, y) {
-  const radius = 6;
-  const cx = x < radius ? radius : (x > 31 - radius ? 31 - radius : x);
-  const cy = y < radius ? radius : (y > 31 - radius ? 31 - radius : y);
-  if ((x - cx) ** 2 + (y - cy) ** 2 > radius ** 2) return [0, 0, 0, 0];
-  const lx = Math.floor((x - 8) / 3), ly = Math.floor((y - 5) / 3);
-  if (lx >= 0 && lx < 5 && ly >= 0 && ly < 7 && GLYPH_R[ly][lx] === '1') return [245, 245, 245, 255];
-  return [14, 14, 16, 255];
+/** Flatten an absolute M/H/L/C/Z path into closed polygons (curves become 12 segments). */
+function flattenPath(d) {
+  const tokens = d.match(/[MHLCZ]|-?\d*\.?\d+/g);
+  const polys = [];
+  let cur = null, x = 0, y = 0, cmd = null, i = 0;
+  const num = () => Number(tokens[i++]);
+  while (i < tokens.length) {
+    if (/^[A-Za-z]$/.test(tokens[i])) cmd = tokens[i++];
+    if (cmd === 'Z') { if (cur) polys.push(cur); cur = null; continue; }
+    if (cmd === 'M') { x = num(); y = num(); cur = [[x, y]]; cmd = 'L'; }
+    else if (cmd === 'L') { x = num(); y = num(); cur.push([x, y]); }
+    else if (cmd === 'H') { x = num(); cur.push([x, y]); }
+    else if (cmd === 'C') {
+      const x1 = num(), y1 = num(), x2 = num(), y2 = num(), x3 = num(), y3 = num();
+      for (let t = 1; t <= 12; t++) {
+        const u = t / 12, v = 1 - u;
+        cur.push([
+          v * v * v * x + 3 * v * v * u * x1 + 3 * v * u * u * x2 + u * u * u * x3,
+          v * v * v * y + 3 * v * v * u * y1 + 3 * v * u * u * y2 + u * u * u * y3,
+        ]);
+      }
+      x = x3; y = y3;
+    } else throw new Error(`unsupported path command in logo: ${cmd}`);
+  }
+  if (cur) polys.push(cur);
+  return polys;
 }
 
+/** The mark, mapped into the 64-unit tile space, as a list of edges. */
+function logoEdges() {
+  const [vx, vy, vw, vh] = LOGO_VIEWBOX;
+  const { box } = LOGO_RECT;
+  const k = Math.min(box.w / vw, box.h / vh);
+  const ox = box.x + (box.w - vw * k) / 2, oy = box.y + (box.h - vh * k) / 2;
+  const edges = [];
+  for (const poly of flattenPath(LOGO_PATH)) {
+    const pts = poly.map(([px, py]) => [(px - vx) * k + ox, (py - vy) * k + oy]);
+    for (let j = 0; j < pts.length; j++) {
+      const [x1, y1] = pts[j], [x2, y2] = pts[(j + 1) % pts.length];
+      edges.push([x1, y1, x2, y2]);
+    }
+  }
+  return edges;
+}
+
+function insideMark(px, py, edges) {
+  let winding = 0;
+  for (const [x1, y1, x2, y2] of edges) {
+    if (y1 <= py) {
+      if (y2 > py && (x2 - x1) * (py - y1) - (px - x1) * (y2 - y1) > 0) winding++;
+    } else if (y2 <= py && (x2 - x1) * (py - y1) - (px - x1) * (y2 - y1) < 0) winding--;
+  }
+  return winding !== 0;
+}
+
+function insideTile(x, y) {
+  const r = LOGO_RECT.radius, s = 64;
+  if (x < 0 || y < 0 || x > s || y > s) return false;
+  const cx = Math.min(Math.max(x, r), s - r), cy = Math.min(Math.max(y, r), s - r);
+  return (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
+}
+
+/** High-resolution RGBA master of the logo, 2x2 supersampled, built once. */
+function logoMasterPixels() {
+  if (logoMaster) return logoMaster;
+  const M = LOGO_MASTER_SIZE, edges = logoEdges(), out = Buffer.alloc(M * M * 4);
+  for (let py = 0; py < M; py++) {
+    for (let px = 0; px < M; px++) {
+      let tile = 0, mark = 0;
+      for (let sy = 0; sy < 2; sy++) {
+        for (let sx = 0; sx < 2; sx++) {
+          const X = (px + (sx + 0.5) / 2) * 64 / M, Y = (py + (sy + 0.5) / 2) * 64 / M;
+          if (!insideTile(X, Y)) continue;
+          tile++;
+          if (insideMark(X, Y, edges)) mark++;
+        }
+      }
+      const i = (py * M + px) * 4;
+      const grey = tile ? Math.round(mark / tile * 255) : 0;
+      out[i] = out[i + 1] = out[i + 2] = grey;
+      out[i + 3] = Math.round(tile / 4 * 255);
+    }
+  }
+  logoMaster = out;
+  return out;
+}
+
+/** RGBA pixels of the Rendrix logo at `size` x `size`, box-filtered from the master. */
 export function defaultIconPixels(size) {
-  const out = Buffer.alloc(size * size * 4);
+  const M = LOGO_MASTER_SIZE, master = logoMasterPixels(), out = Buffer.alloc(size * size * 4);
   for (let y = 0; y < size; y++) {
+    const y0 = Math.floor(y * M / size), y1 = Math.max(y0 + 1, Math.floor((y + 1) * M / size));
     for (let x = 0; x < size; x++) {
-      const [r, g, b, a] = tilePixel(Math.floor(x * 32 / size), Math.floor(y * 32 / size));
-      const i = (y * size + x) * 4;
-      out[i] = r; out[i + 1] = g; out[i + 2] = b; out[i + 3] = a;
+      const x0 = Math.floor(x * M / size), x1 = Math.max(x0 + 1, Math.floor((x + 1) * M / size));
+      let sr = 0, sa = 0, n = 0;
+      for (let my = y0; my < y1; my++) {
+        for (let mx = x0; mx < x1; mx++) {
+          const i = (my * M + mx) * 4, a = master[i + 3];
+          sr += master[i] * a; sa += a; n++;
+        }
+      }
+      const o = (y * size + x) * 4;
+      out[o] = out[o + 1] = out[o + 2] = sa ? Math.round(sr / sa) : 0;
+      out[o + 3] = Math.round(sa / n);
     }
   }
   return out;
