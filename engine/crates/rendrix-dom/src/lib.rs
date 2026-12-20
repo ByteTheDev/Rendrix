@@ -195,6 +195,10 @@ pub struct Document {
     /// The focused element, or `None`. `Document::focused` reads this instead of scanning the
     /// tree, so focus queries cost O(depth) rather than O(nodes).
     focused_node: Option<NodeId>,
+    // Keep the actual paths since a target may move before the next input event.
+    hover_path: Vec<NodeId>,
+    active_path: Vec<NodeId>,
+    focus_path: Vec<NodeId>,
 }
 
 /// Pre-order iterator over a subtree, following the sibling/parent links (no allocation).
@@ -279,6 +283,9 @@ impl Document {
             focus_modality_keyboard: true,
             focus_trail: Vec::new(),
             focused_node: None,
+            hover_path: Vec::new(),
+            active_path: Vec::new(),
+            focus_path: Vec::new(),
         }
     }
 
@@ -509,7 +516,7 @@ impl Document {
             NodeKind::Text(t) | NodeKind::Comment(t) => t.clone(),
             NodeKind::Element(_) | NodeKind::Fragment | NodeKind::Document => {
                 let mut s = String::new();
-                for n in self.depth_first(id) {
+                for n in self.walk(id) {
                     if let NodeKind::Text(t) = &self.node(n).kind {
                         s.push_str(t);
                     }
@@ -927,38 +934,38 @@ impl Document {
 
     // ----- interaction state -----
 
-    pub fn set_hover_chain(&mut self, new_target: Option<NodeId>) {
-        let mut want: HashSet<NodeId> = HashSet::new();
-        if let Some(t) = new_target {
-            for n in self.event_path(t) {
-                want.insert(n);
-            }
+    fn update_state_path(
+        &mut self,
+        previous: Vec<NodeId>,
+        target: Option<NodeId>,
+        update: impl Fn(&mut ElementFlags, NodeId, bool),
+    ) -> Vec<NodeId> {
+        let mut path = target.map(|n| self.event_path(n)).unwrap_or_default();
+        if path.last() != Some(&self.root) {
+            path.clear();
         }
-        let all: Vec<NodeId> = self.depth_first(self.root);
-        for n in all {
-            let is = want.contains(&n);
-            let was = self.element(n).is_some_and(|e| e.flags.hover);
-            if is != was {
-                if let Some(e) = self.element_mut(n) {
-                    e.flags.hover = is;
-                }
+        // Paths can overlap even below a changed ancestor after reparenting.
+        let current: HashSet<_> = path.iter().copied().collect();
+        let removed = previous.into_iter().rev().filter(|n| !current.contains(n));
+        for (n, on) in removed.map(|n| (n, false)).chain(path.iter().rev().map(|&n| (n, true))) {
+            let Some(e) = self.element_mut(n) else { continue };
+            let before = e.flags;
+            update(&mut e.flags, n, on);
+            if before != e.flags {
                 self.mark_state_dirty(n);
             }
         }
+        path
+    }
+
+    pub fn set_hover_chain(&mut self, new_target: Option<NodeId>) {
+        let old = std::mem::take(&mut self.hover_path);
+        self.hover_path = self.update_state_path(old, new_target, |flags, _, on| flags.hover = on);
     }
 
     pub fn set_active_chain(&mut self, target: Option<NodeId>) {
-        let want: HashSet<NodeId> = target.map(|t| self.event_path(t).into_iter().collect()).unwrap_or_default();
-        for n in self.depth_first(self.root) {
-            let is = want.contains(&n);
-            let was = self.element(n).is_some_and(|e| e.flags.active);
-            if is != was {
-                if let Some(e) = self.element_mut(n) {
-                    e.flags.active = is;
-                }
-                self.mark_state_dirty(n);
-            }
-        }
+        let old = std::mem::take(&mut self.active_path);
+        self.active_path = self.update_state_path(old, target, |flags, _, on| flags.active = on);
     }
 
     pub fn set_focus(&mut self, target: Option<NodeId>) {
@@ -973,21 +980,13 @@ impl Document {
             }
         }
         self.focused_node = target;
-        let want_within: HashSet<NodeId> = target.map(|t| self.event_path(t).into_iter().collect()).unwrap_or_default();
         let visible = self.focus_modality_keyboard;
-        for n in self.depth_first(self.root) {
-            let (is_focus, is_within) = (Some(n) == target, want_within.contains(&n) && Some(n) != target);
-            let is_visible = is_focus && visible;
-            let Some(e) = self.element(n) else { continue };
-            if e.flags.focus != is_focus || e.flags.focus_within != is_within || e.flags.focus_visible != is_visible {
-                if let Some(e) = self.element_mut(n) {
-                    e.flags.focus = is_focus;
-                    e.flags.focus_visible = is_visible;
-                    e.flags.focus_within = is_within;
-                }
-                self.mark_state_dirty(n);
-            }
-        }
+        let old = std::mem::take(&mut self.focus_path);
+        self.focus_path = self.update_state_path(old, target, |flags, n, on| {
+            flags.focus = on && Some(n) == target;
+            flags.focus_visible = flags.focus && visible;
+            flags.focus_within = on && !flags.focus;
+        });
     }
 
     pub fn focused(&self) -> Option<NodeId> {
@@ -1013,17 +1012,9 @@ impl Document {
         if self.is_connected(owner) {
             return None;
         }
-        if let Some(e) = self.element_mut(owner) {
-            e.flags.focus = false;
-            e.flags.focus_visible = false;
-            e.flags.focus_within = false;
-        }
-        self.focused_node = None;
         let trail = self.focus_trail.clone();
         let restore = trail.into_iter().rev().find(|n| *n != owner && self.is_connected(*n) && self.is_focusable(*n));
-        if let Some(n) = restore {
-            self.set_focus(Some(n));
-        }
+        self.set_focus(restore);
         restore
     }
 
@@ -1111,7 +1102,7 @@ impl Document {
 
     fn note_sheet_change(&mut self, parent: NodeId, nodes: &[NodeId]) {
         let is_sheet = |d: &Document, n: NodeId| matches!(d.tag(n), Some("style") | Some("link"));
-        if is_sheet(self, parent) || nodes.iter().any(|n| is_sheet(self, *n) || self.depth_first(*n).iter().any(|m| is_sheet(self, *m))) {
+        if is_sheet(self, parent) || nodes.iter().any(|n| self.walk(*n).any(|m| is_sheet(self, m))) {
             self.sheets_dirty = true;
         }
     }
@@ -1389,6 +1380,44 @@ mod tests {
         assert_eq!(path.first(), Some(&e));
         assert_eq!(path[1], body);
         assert_eq!(*path.last().unwrap(), d.root());
+    }
+
+    #[test]
+    fn interaction_paths_follow_reparented_targets() {
+        let mut d = Document::new();
+        let body = d.body().unwrap();
+        let (a, b, button) = (el(&mut d, "div"), el(&mut d, "div"), el(&mut d, "button"));
+        d.append_child(body, a).unwrap();
+        d.append_child(body, b).unwrap();
+        d.append_child(a, button).unwrap();
+        let update = |d: &mut Document| {
+            d.set_hover_chain(Some(button));
+            d.set_active_chain(Some(button));
+            d.set_focus(Some(button));
+        };
+        update(&mut d);
+        d.append_child(b, button).unwrap();
+        d.take_dirty();
+        update(&mut d);
+        assert_eq!(d.take_dirty().state_roots, vec![a, b]);
+        assert_eq!(d.element(a).unwrap().flags, ElementFlags::default());
+        let flags = d.element(b).unwrap().flags;
+        assert!(flags.hover && flags.active && flags.focus_within);
+        assert!(d.element(button).unwrap().flags.focus_visible);
+        d.focus_modality_keyboard = false;
+        update(&mut d);
+        assert_eq!(d.take_dirty().state_roots, vec![button]);
+        assert!(!d.element(button).unwrap().flags.focus_visible);
+        update(&mut d);
+        assert!(d.take_dirty().state_roots.is_empty());
+
+        d.remove(button);
+        assert_eq!(d.repair_focus(), None);
+        d.set_hover_chain(None);
+        d.set_active_chain(None);
+        for n in [button, b, body] {
+            assert_eq!(d.element(n).unwrap().flags, ElementFlags::default());
+        }
     }
 
     #[test]

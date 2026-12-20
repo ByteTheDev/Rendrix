@@ -12,3 +12,7 @@ rendrix-css.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+
+[[bench]]
+name = "queries"
+harness = false
