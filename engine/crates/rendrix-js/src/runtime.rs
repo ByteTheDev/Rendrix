@@ -222,6 +222,7 @@ impl JsRuntime {
 
     /// Fire DOMContentLoaded / load once all startup scripts have run.
     pub fn boot(&mut self) {
+        self.arm_budget();
         if let Err(e) = self.js.call_global("__rendrix_boot", vec![]) {
             self.record("boot", e);
         }
@@ -295,6 +296,7 @@ impl JsRuntime {
 
     pub fn viewport_changed(&mut self) {
         self.call("__rendrix_viewportChanged", vec![]);
+        self.finish_task();
     }
 
     /// Accessibility preferences changed: `MediaQueryList` objects fire `change`, without a
@@ -365,7 +367,7 @@ impl JsRuntime {
         TickInfo {
             wants_frame: h.raf_requested,
             next_timer_ms,
-            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || h.desktop_events_queued() || h.media.is_active(),
+            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || !h.ws_overflow.is_empty() || h.desktop_events_queued() || h.media.is_active(),
         }
     }
 
@@ -397,6 +399,7 @@ impl JsRuntime {
     /// delivered events so the frame driver can schedule a wake while more are queued.
     pub fn poll_workers(&mut self) -> Vec<WorkerEvent> {
         // 1. Main→worker intents queued by the `Worker` prelude class: [kind, id, a, b].
+        self.arm_budget();
         let outbox: Vec<(String, u32, String, String)> =
             match self.js.call_global("__rendrix_workerTakeOutbox", vec![]) {
                 Ok(Val::List(items)) => items
@@ -439,35 +442,40 @@ impl JsRuntime {
         for ev in &events {
             self.deliver_worker_event(ev);
         }
-        self.finish_task();
         events
     }
 
     fn deliver_worker_event(&mut self, ev: &WorkerEvent) {
         match ev {
             WorkerEvent::Message { worker, json } => {
+                self.arm_budget();
                 if let Err(e) = self.js.call_global(
                     "__rendrix_workerDeliver",
                     vec![Val::Num(*worker as f64), Val::Str(json.clone())],
                 ) {
                     self.record("workerMessage", e);
                 }
+                self.finish_task();
             }
             WorkerEvent::Error { worker, message } => {
+                self.arm_budget();
                 if let Err(e) = self.js.call_global(
                     "__rendrix_workerError",
                     vec![Val::Num(*worker as f64), Val::Str(message.clone())],
                 ) {
                     self.record("workerError", e);
                 }
+                self.finish_task();
             }
             WorkerEvent::Closed { worker } => {
+                self.arm_budget();
                 if let Err(e) = self
                     .js
                     .call_global("__rendrix_workerClosed", vec![Val::Num(*worker as f64)])
                 {
                     self.record("workerClosed", e);
                 }
+                self.finish_task();
                 self.workers.note_closed(*worker);
             }
             WorkerEvent::Console {

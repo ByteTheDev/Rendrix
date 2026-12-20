@@ -193,11 +193,8 @@ pub fn apply_module_update(
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
-            fs_write: perms
-                .fs_write
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
+            // Validation must never write user files on disk.
+            fs_write: Vec::new(),
             // The scratch session runs on the headless backend, so granting these shows nothing.
             notifications: perms.notifications,
             shortcuts: perms.shortcuts,
@@ -205,8 +202,9 @@ pub fn apply_module_update(
         },
     };
     // Constructing the scratch session runs the updated entries against a copy of the live
-    // document: any module-evaluation error rejects the update before the live side is touched.
-    let mut scratch = Session::new(
+    // document with in-memory storage only (never mutating the live app's SQLite database): any
+    // module-evaluation error rejects the update before the live side is touched.
+    let mut scratch = Session::new_in_memory(
         &scratch_bundle,
         Box::new(MemoryClipboard::default()),
         (viewport.0, viewport.1, scale),
@@ -220,6 +218,7 @@ pub fn apply_module_update(
     // Phase 2 — commit: fresh JS heap on the SAME live engine (DOM preserved by construction),
     // swapped in only after every entry succeeds.
     let live_perms = session.js.host.borrow().permissions.clone();
+    let live_network = live_perms.network;
     let mut fresh = JsRuntime::new(
         session.engine.clone(),
         &session.bundle_name.clone(),
@@ -227,12 +226,15 @@ pub fn apply_module_update(
     )
     .map_err(|e| format!("hot reload: runtime reset failed: {e}"))?;
     fresh.host.borrow_mut().echo_console = echo;
+    fresh.set_worker_modules(changed.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    fresh.set_worker_network(live_network);
     std::mem::swap(&mut session.js, &mut fresh);
     // The OS shell backend moves to the new runtime; old shortcuts and the tray are withdrawn.
     let desktop = fresh.host.borrow_mut().release_desktop_backend();
     session.js.host.borrow_mut().adopt_desktop_backend(desktop);
     match run_entries(session, &changed) {
         Ok(ran) => {
+            fresh.shutdown_workers();
             drop(fresh);
             session.frame();
             Ok(ran)
@@ -243,6 +245,7 @@ pub fn apply_module_update(
             let desktop = session.js.host.borrow_mut().release_desktop_backend();
             std::mem::swap(&mut session.js, &mut fresh);
             session.js.host.borrow_mut().adopt_desktop_backend(desktop);
+            fresh.shutdown_workers();
             drop(fresh);
             Err(format!(
                 "hot reload commit failed (previous scripts restored): {e}"

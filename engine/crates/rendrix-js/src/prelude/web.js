@@ -1137,7 +1137,8 @@ const workerOutbox = [];
 function __rendrix_workerTakeOutbox() { const q = workerOutbox.slice(); workerOutbox.length = 0; return q; }
 function __wEncode(v) {
   function enc(x) {
-    if (x === undefined || typeof x === 'function' || typeof x === 'symbol') throw new DOMException('The object could not be cloned.', 'DataCloneError');
+    if (x === undefined) return { $t: 'undef' };
+    if (typeof x === 'function' || typeof x === 'symbol') throw new DOMException('The object could not be cloned.', 'DataCloneError');
     if (x === null || typeof x !== 'object') {
       if (typeof x === 'number') { if (Number.isNaN(x)) return { $t: 'num', v: 'NaN' }; if (x === Infinity) return { $t: 'num', v: 'Inf' }; if (x === -Infinity) return { $t: 'num', v: '-Inf' }; return x; }
       if (typeof x === 'bigint') return { $t: 'big', v: x.toString() };
@@ -1147,9 +1148,9 @@ function __wEncode(v) {
     // objects) occupy memo/table slots, so `$ref` indices agree with the decoder.
     if (x instanceof Date) return { $t: 'date', v: x.getTime() };
     if (x instanceof RegExp) return { $t: 're', v: x.source, f: x.flags };
-    if (x instanceof ArrayBuffer) return { $t: 'bytes', k: 'u8', v: bytesToB64(new Uint8Array(x)) };
+    if (x instanceof ArrayBuffer) return { $t: 'ab', v: bytesToB64(new Uint8Array(x)) };
     if (ArrayBuffer.isView(x)) {
-      const k = x instanceof Float64Array ? 'f64' : x instanceof Float32Array ? 'f32' : x instanceof Int32Array ? 'i32' : x instanceof Uint32Array ? 'u32' : x instanceof Int16Array ? 'i16' : x instanceof Uint16Array ? 'u16' : x instanceof Int8Array ? 'i8' : 'u8';
+      const k = x instanceof Float64Array ? 'f64' : x instanceof Float32Array ? 'f32' : x instanceof Int32Array ? 'i32' : x instanceof Uint32Array ? 'u32' : x instanceof Int16Array ? 'i16' : x instanceof Uint16Array ? 'u16' : x instanceof Int8Array ? 'i8' : x instanceof Uint8ClampedArray ? 'u8c' : x instanceof DataView ? 'dv' : 'u8';
       return { $t: 'bytes', k, v: bytesToB64(new Uint8Array(x.buffer, x.byteOffset, x.byteLength)) };
     }
     if (x instanceof Error) return { $t: 'err', v: x.name || 'Error', m: x.message || '' };
@@ -1161,7 +1162,7 @@ function __wEncode(v) {
     if (Array.isArray(x)) return x.map(enc);
     const out = {};
     for (const k of Object.keys(x)) out[k] = enc(x[k]);
-    return out;
+    return Object.prototype.hasOwnProperty.call(out, '$t') ? { $t: 'obj', v: out } : out;
   }
   const seen = new Map();
   return JSON.stringify(enc(v));
@@ -1171,20 +1172,24 @@ function __wDecode(json) {
   function dec(x) {
     if (x === null || typeof x !== 'object') return x;
     if (Array.isArray(x)) { const o = []; table.push(o); for (const e of x) o.push(dec(e)); return o; }
-    if (!('$t' in x)) { const o = {}; table.push(o); for (const k of Object.keys(x)) o[k] = dec(x[k]); return o; }
+    if (!Object.prototype.hasOwnProperty.call(x, '$t')) { const o = {}; table.push(o); for (const k of Object.keys(x)) o[k] = dec(x[k]); return o; }
     switch (x.$t) {
+      case 'undef': return undefined;
+      case 'obj': { const o = {}; table.push(o); for (const k of Object.keys(x.v)) o[k] = dec(x.v[k]); return o; }
       case 'ref': return table[x.v];
       case 'date': return new Date(x.v);
       case 're': return new RegExp(x.v, x.f || '');
       case 'map': { const m = new Map(); table.push(m); for (const [k, y] of x.v) m.set(dec(k), dec(y)); return m; }
       case 'set': { const st = new Set(); table.push(st); for (const y of x.v) st.add(dec(y)); return st; }
+      case 'ab': return b64ToBytes(x.v).buffer;
       case 'bytes': {
         const b = b64ToBytes(x.v);
         switch (x.k) {
           case 'f64': return new Float64Array(b.buffer); case 'f32': return new Float32Array(b.buffer);
           case 'i32': return new Int32Array(b.buffer); case 'u32': return new Uint32Array(b.buffer);
           case 'i16': return new Int16Array(b.buffer); case 'u16': return new Uint16Array(b.buffer);
-          case 'i8': return new Int8Array(b.buffer); default: return new Uint8Array(b.buffer);
+          case 'i8': return new Int8Array(b.buffer); case 'u8c': return new Uint8ClampedArray(b.buffer);
+          case 'dv': return new DataView(b.buffer); default: return new Uint8Array(b.buffer);
         }
       }
       case 'err': { const e = new Error(x.m); e.name = x.v; return e; }
