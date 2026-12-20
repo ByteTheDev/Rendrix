@@ -71,6 +71,7 @@ impl Permissions {
 struct CookieEntry {
     value: String,
     expires: Option<f64>,
+    secure: bool,
 }
 
 impl CookieEntry {
@@ -80,7 +81,8 @@ impl CookieEntry {
 }
 
 /// The document's origin in the single-origin `rendrix://app` runtime.
-const DOC_COOKIE_HOST: &str = "app";
+/// Namespaced with a scheme so an external `http://app/...` host can never collide with it.
+const DOC_COOKIE_HOST: &str = "rendrix://app";
 
 fn now_secs() -> f64 {
     std::time::SystemTime::now()
@@ -378,9 +380,13 @@ pub struct DomHost {
     permission_pending: bool,
     shortcuts: BTreeMap<String, Accelerator>,
     tray: Option<TraySpec>,
-    /// Overflow for WebSocket messages beyond `WS_MAX_PER_TICK`; oldest first.
-    ws_overflow: VecDeque<FetchResult>,
+    /// Overflow for WebSocket events beyond `WS_MAX_PER_TICK`; oldest first.
+    pub(crate) ws_overflow: VecDeque<FetchResult>,
     ws_cmds: HashMap<u32, Sender<WsCommand>>,
+    /// Files verified and staged by `start_update_download` in this session (canonical path -> SHA-256 hex).
+    /// `update_install` refuses any path not present here so scripts cannot replace/exec/delete arbitrary files.
+    #[cfg(not(target_arch = "wasm32"))]
+    staged_updates: std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, String>>>,
     /// Session cookie jar: host → name → entry with value and optional expiry. No persistence,
     /// but `Max-Age`/`Expires` are honoured and expired cookies are dropped on access.
     cookie_jar: HashMap<String, HashMap<String, CookieEntry>>,
@@ -552,6 +558,8 @@ impl DomHost {
             tray: None,
             ws_overflow: VecDeque::new(),
             ws_cmds: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            staged_updates: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             cookie_jar: HashMap::new(),
             prefs_reduced_motion: detect_reduced_motion(),
             prefs_contrast_more: detect_contrast_more(),
@@ -905,30 +913,38 @@ impl DomHost {
         while let Ok((host, values)) = self.cookie_rx.try_recv() {
             self.apply_cookies(&host, &values);
         }
-        // Oldest overflowed socket messages first, within this frame's budget.
+        // Oldest overflowed socket events first, preserving per-socket FIFO order (including CLOSE/ERROR).
         let mut budget = WS_MAX_PER_TICK;
-        while budget > 0 {
-            match self.ws_overflow.pop_front() {
-                Some(r) => {
-                    out.push(r);
-                    budget -= 1;
+        while let Some(front) = self.ws_overflow.front() {
+            if front.status_text == TAG_WS_MESSAGE {
+                if budget == 0 {
+                    break;
                 }
-                None => break,
+                budget -= 1;
             }
-        }
-        while let Ok(r) = self.fetch_rx.try_recv() {
+            let r = self.ws_overflow.pop_front().expect("checked front");
             if r.releases_slot {
                 self.pending_fetches = self.pending_fetches.saturating_sub(1);
             }
+            out.push(r);
+        }
+        while let Ok(r) = self.fetch_rx.try_recv() {
             if r.status_text == TAG_WS_CLOSE || r.status_text == TAG_WS_ERROR {
                 self.ws_cmds.remove(&r.id);
             }
-            if r.status_text == TAG_WS_MESSAGE && budget == 0 {
-                self.ws_overflow.push_back(r);
-                continue;
+            let is_ws = matches!(r.status_text.as_str(), TAG_WS_OPEN | TAG_WS_MESSAGE | TAG_WS_CLOSE | TAG_WS_ERROR);
+            if is_ws {
+                let queued_for_socket = self.ws_overflow.iter().any(|q| q.id == r.id);
+                if queued_for_socket || (r.status_text == TAG_WS_MESSAGE && budget == 0) {
+                    self.ws_overflow.push_back(r);
+                    continue;
+                }
+                if r.status_text == TAG_WS_MESSAGE {
+                    budget -= 1;
+                }
             }
-            if r.status_text == TAG_WS_MESSAGE {
-                budget -= 1;
+            if r.releases_slot {
+                self.pending_fetches = self.pending_fetches.saturating_sub(1);
             }
             out.push(r);
         }
@@ -990,6 +1006,7 @@ impl DomHost {
         let cookie_tx = self.cookie_tx.clone();
         // Session cookie jar: attach stored cookies, harvest `Set-Cookie` on the way back.
         let req_host = url_host(&url);
+        let is_https = url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));
         let mut headers = headers;
         if let Some(h) = &req_host {
             // Drop cookies whose Max-Age/Expires has passed before attaching them.
@@ -997,10 +1014,16 @@ impl DomHost {
                 jar.retain(|_, e| !e.expired());
             }
             if let Some(jar) = self.cookie_jar.get(h) {
-                if !jar.is_empty() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
-                    let mut pairs: Vec<String> = jar.iter().map(|(k, v)| format!("{}={}", k, v.value)).collect();
-                    pairs.sort();
-                    headers.push(("Cookie".to_string(), pairs.join("; ")));
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+                    let mut pairs: Vec<String> = jar
+                        .iter()
+                        .filter(|(_, e)| !e.secure || is_https)
+                        .map(|(k, v)| format!("{}={}", k, v.value))
+                        .collect();
+                    if !pairs.is_empty() {
+                        pairs.sort();
+                        headers.push(("Cookie".to_string(), pairs.join("; ")));
+                    }
                 }
             }
         }
@@ -1029,11 +1052,17 @@ impl DomHost {
                 Ok(r) | Err(ureq::Error::Status(_, r)) => {
                     let status = r.status();
                     let text = r.status_text().to_string();
-                    let hdrs: Vec<(String, String)> = r.headers_names().into_iter().filter_map(|n| r.header(&n).map(|v| (n, v.to_string()))).collect();
-                    if let Some(h) = &req_host {
+                    let final_host = url_host(r.get_url()).or(req_host);
+                    let mut hdrs: Vec<(String, String)> = Vec::new();
+                    for name in r.headers_names() {
+                        for val in r.all(&name) {
+                            hdrs.push((name.clone(), val.to_string()));
+                        }
+                    }
+                    if let Some(h) = final_host {
                         let set_cookies: Vec<String> = hdrs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.clone()).collect();
                         if !set_cookies.is_empty() {
-                            let _ = cookie_tx.send((h.clone(), set_cookies));
+                            let _ = cookie_tx.send((h, set_cookies));
                         }
                     }
                     let mut buf = Vec::new();
@@ -1058,11 +1087,24 @@ impl DomHost {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let p = std::fs::canonicalize(path).ok().or_else(|| {
-                // For writes to new files: canonicalise the parent.
-                let pb = PathBuf::from(path);
-                pb.parent().and_then(|d| std::fs::canonicalize(d).ok()).map(|d| d.join(pb.file_name().unwrap_or_default()))
-            })?;
+            let p = match std::fs::canonicalize(path) {
+                Ok(canon) => canon,
+                Err(_) => {
+                    // Reject dangling symlinks: opening/writing them would create a target outside
+                    // the allowed directory.
+                    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return None;
+                    }
+                    // For writes to new files: canonicalise the parent directory and join the leaf.
+                    let pb = PathBuf::from(path);
+                    let name = pb.file_name()?;
+                    let parent = match pb.parent() {
+                        Some(d) if !d.as_os_str().is_empty() => d,
+                        _ => std::path::Path::new("."),
+                    };
+                    std::fs::canonicalize(parent).ok()?.join(name)
+                }
+            };
             list.iter().any(|root| std::fs::canonicalize(root).map(|r| p.starts_with(r)).unwrap_or(false)).then_some(p)
         }
     }
@@ -1085,8 +1127,11 @@ impl DomHost {
             let attrs: Vec<String> = parts.map(|a| a.trim().to_ascii_lowercase()).collect();
             let mut expires: Option<f64> = None;
             let mut delete = false;
+            let mut secure = false;
             for attr in &attrs {
-                if let Some((k, v)) = attr.split_once('=') {
+                if attr == "secure" {
+                    secure = true;
+                } else if let Some((k, v)) = attr.split_once('=') {
                     match k.trim() {
                         "max-age" => {
                             if let Ok(secs) = v.trim().parse::<f64>() {
@@ -1110,7 +1155,7 @@ impl DomHost {
             if delete || expires.map(|t| t <= now_secs()).unwrap_or(false) {
                 jar.remove(&name);
             } else {
-                jar.insert(name, CookieEntry { value, expires });
+                jar.insert(name, CookieEntry { value, expires, secure });
             }
         }
     }
@@ -1190,10 +1235,7 @@ impl DomHost {
     /// process is spawned detached and never blocks the frame loop.
     #[cfg(target_arch = "wasm32")]
     fn open_external(&mut self, url: &str) -> Result<(), String> {
-        let lower = url.to_ascii_lowercase();
-        if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
-            return Err("openExternal only supports http(s) and mailto URLs".to_string());
-        }
+        validate_external_url(url)?;
         self.external_urls.push(url.to_string());
         Ok(())
     }
@@ -1205,17 +1247,48 @@ impl DomHost {
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
     fn open_external(&mut self, url: &str) -> Result<(), String> {
-        let lower = url.to_ascii_lowercase();
-        if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
-            return Err("openExternal only supports http(s) and mailto URLs".to_string());
-        }
+        validate_external_url(url)?;
         #[cfg(target_os = "windows")]
-        let mut cmd = { let mut c = std::process::Command::new("cmd"); c.args(["/C", "start", "", url]); c };
-        #[cfg(target_os = "macos")]
-        let mut cmd = { let mut c = std::process::Command::new("open"); c.arg(url); c };
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let mut cmd = { let mut c = std::process::Command::new("xdg-open"); c.arg(url); c };
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ()).map_err(|e| format!("could not open URL: {e}"))
+        {
+            // Call ShellExecuteW directly rather than `cmd /C start` so shell metacharacters
+            // (`&`, `|`, `^`, `%VAR%`, `"`) in URLs can never execute commands.
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: *mut core::ffi::c_void,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+            const SW_SHOWNORMAL: i32 = 1;
+            let ret = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    op.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if ret <= 32 {
+                return Err(format!("could not open URL (ShellExecuteW error {ret})"));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let mut cmd = { let mut c = std::process::Command::new("open"); c.arg(url); c };
+            #[cfg(not(target_os = "macos"))]
+            let mut cmd = { let mut c = std::process::Command::new("xdg-open"); c.arg(url); c };
+            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ()).map_err(|e| format!("could not open URL: {e}"))
+        }
     }
 
     // ------------------------------------------------------------------------------------
@@ -1317,8 +1390,8 @@ impl DomHost {
                 match socket.read() {
                     Ok(tungstenite::Message::Text(t)) => emit(TAG_WS_MESSAGE, 1, t.as_bytes().to_vec(), false),
                     Ok(tungstenite::Message::Binary(b)) => emit(TAG_WS_MESSAGE, 0, b.to_vec(), false),
-                    Ok(tungstenite::Message::Ping(_)) => {
-                        let _ = socket.send(tungstenite::Message::Pong(Vec::new().into()));
+                    Ok(tungstenite::Message::Ping(payload)) => {
+                        let _ = socket.send(tungstenite::Message::Pong(payload));
                     }
                     Ok(tungstenite::Message::Pong(_)) => {}
                     Ok(tungstenite::Message::Close(frame)) => {
@@ -1406,14 +1479,25 @@ impl DomHost {
             self.immediate_fetches.push(FetchResult { id, status: 0, status_text: TAG_UPDATE.into(), headers: vec![], body: br#"{"error":"network access is not permitted for this app"}"#.to_vec(), error: None, releases_slot: false });
             return;
         }
+        let is_https = url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        let is_http_loopback = url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) && is_loopback_host(&url);
+        if !(is_https || is_http_loopback) {
+            self.immediate_fetches.push(FetchResult { id, status: 0, status_text: TAG_UPDATE.into(), headers: vec![], body: br#"{"error":"update download URL must use https://"}"#.to_vec(), error: None, releases_slot: false });
+            return;
+        }
+        let sha256 = sha256.trim().to_ascii_lowercase();
+        if !is_http_loopback && !(sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit())) {
+            self.immediate_fetches.push(FetchResult { id, status: 0, status_text: TAG_UPDATE.into(), headers: vec![], body: br#"{"error":"update download requires a 64-character SHA-256 hex digest"}"#.to_vec(), error: None, releases_slot: false });
+            return;
+        }
         self.pending_fetches += 1;
         let tx = self.fetch_tx.clone();
+        let staged_updates = self.staged_updates.clone();
         std::thread::spawn(move || {
             let body = match ureq::get(&url).timeout(std::time::Duration::from_secs(300)).call() {
                 Ok(r) => {
-                    let path = std::env::temp_dir().join(format!("rendrix-update-{id}.bin"));
-                    let mut file = match std::fs::File::create(&path) {
-                        Ok(f) => f,
+                    let (path, mut file) = match create_staged_update_file() {
+                        Ok(pair) => pair,
                         Err(e) => return fail_update(&tx, id, &format!("cannot stage download: {e}")),
                     };
                     use std::io::{Read, Write};
@@ -1421,7 +1505,10 @@ impl DomHost {
                     let (mut hasher, mut reader) = (Sha256::new(), r.into_reader());
                     let mut buf = [0u8; 64 * 1024];
                     let mut downloaded: u64 = 0;
-                    let fail = |e: String| fail_update(&tx, id, &e);
+                    let fail = |e: String| {
+                        let _ = std::fs::remove_file(&path);
+                        fail_update(&tx, id, &e);
+                    };
                     loop {
                         match reader.read(&mut buf) {
                             Ok(0) => break,
@@ -1429,20 +1516,34 @@ impl DomHost {
                                 hasher.update(&buf[..n]);
                                 downloaded += n as u64;
                                 if downloaded > 512 * 1024 * 1024 {
+                                    drop(file);
                                     return fail("artifact exceeds the 512 MiB update limit".into());
                                 }
                                 if file.write_all(&buf[..n]).is_err() {
+                                    drop(file);
                                     return fail("cannot write staged download".into());
                                 }
                             }
-                            Err(e) => return fail(format!("download failed: {e}")),
+                            Err(e) => {
+                                drop(file);
+                                return fail(format!("download failed: {e}"));
+                            }
                         }
                     }
+                    if file.sync_all().is_err() {
+                        drop(file);
+                        return fail("cannot flush staged download".into());
+                    }
+                    drop(file);
                     let digest = hasher.finalize();
                     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-                    if !sha256.is_empty() && hex != sha256.to_ascii_lowercase() {
-                        let _ = std::fs::remove_file(&path);
+                    if !sha256.is_empty() && hex != sha256 {
                         return fail(format!("SHA-256 mismatch: manifest wants {sha256}, got {hex}"));
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                        if let Ok(mut map) = staged_updates.lock() {
+                            map.insert(canon, hex);
+                        }
                     }
                     format!(r#"{{"downloaded":{}}}"#, serde_json::to_string(&path.to_string_lossy()).unwrap_or_default())
                 }
@@ -1464,26 +1565,24 @@ impl DomHost {
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
     fn update_install(&mut self, staged: &str) -> Result<(), String> {
-        let staged = PathBuf::from(staged);
-        if !staged.is_file() {
+        let canonical = std::fs::canonicalize(staged)
+            .map_err(|_| "staged update file does not exist (call update.download first)".to_string())?;
+        let expected_hash = self
+            .staged_updates
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&canonical))
+            .ok_or_else(|| "refusing to install unstaged path (call update.download first)".to_string())?;
+        if !canonical.is_file() {
             return Err("staged update file does not exist (call update.download first)".to_string());
         }
+        // Re-verify the digest right before replacing the executable to close local TOCTOU gaps.
+        let actual_hash = sha256_file(&canonical).map_err(|e| format!("cannot verify staged update: {e}"))?;
+        if actual_hash != expected_hash {
+            return Err("staged update changed on disk after download".to_string());
+        }
         let current = std::env::current_exe().map_err(|e| format!("cannot locate running executable: {e}"))?;
-        #[cfg(target_os = "windows")]
-        {
-            // A running .exe cannot be overwritten, but it *can* be moved aside.
-            let backup = current.with_extension("old.exe");
-            let _ = std::fs::remove_file(&backup);
-            std::fs::rename(&current, &backup).map_err(|e| format!("cannot move running executable aside: {e}"))?;
-            if let Err(e) = std::fs::rename(&staged, &current) {
-                let _ = std::fs::rename(&backup, &current);
-                return Err(format!("cannot install update: {e}"));
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            replace_executable(&staged, &current).map_err(|e| format!("cannot install update: {e}"))?;
-        }
+        replace_executable(&canonical, &current).map_err(|e| format!("cannot install update: {e}"))?;
         // Relaunch, then quit this instance (`quitAndInstall` semantics).
         std::process::Command::new(&current).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("installed, but relaunch failed: {e}"))?;
         self.quit_requested = true;
@@ -1492,13 +1591,67 @@ impl DomHost {
     }
 }
 
-/// Put `staged` in place of the running executable `current` (non-Windows).
+/// Validate a URL passed to `rendrix.shell.openExternal`.
+fn validate_external_url(url: &str) -> Result<(), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("openExternal URL must not contain control characters or whitespace".to_string());
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        if url_host(url).is_none() {
+            return Err("openExternal URL must include a host".to_string());
+        }
+        return Ok(());
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        if rest.is_empty() {
+            return Err("openExternal mailto: URL must include a recipient".to_string());
+        }
+        return Ok(());
+    }
+    Err("openExternal only supports http(s) and mailto URLs".to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_staged_update_file() -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut rnd = [0u8; 16];
+    getrandom::getrandom(&mut rnd).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!("rendrix-update-{}-{hex}.bin", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+    Ok((path, file))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Put `staged` in place of the running executable `current`.
 ///
-/// The download is staged in the temp directory, which is often a different filesystem from the
-/// install location (`/tmp` is tmpfs on many Linux distributions), where `rename` fails with
-/// `EXDEV`. So the file is copied next to `current`, given the executable bits before it becomes
-/// visible, and then renamed over it, which is atomic within one directory.
-#[cfg_attr(windows, allow(dead_code))]
+/// The download is staged in the temp directory, which is often a different filesystem or drive
+/// from the install location (`/tmp` is tmpfs on many Linux distributions; `%TEMP%` on `C:` vs an
+/// app on `D:` on Windows), where cross-device `rename` fails. So the file is always copied to a
+/// sibling next to `current` first, then swapped within that same directory.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn replace_executable(staged: &std::path::Path, current: &std::path::Path) -> std::io::Result<()> {
     let name = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let sibling = current.with_file_name(format!(".{name}.rendrix-new"));
@@ -1509,12 +1662,34 @@ fn replace_executable(staged: &std::path::Path, current: &std::path::Path) -> st
         let mode = std::fs::metadata(current).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o755) | 0o111;
         std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(mode))?;
     }
-    if let Err(e) = std::fs::rename(&sibling, current) {
-        let _ = std::fs::remove_file(&sibling);
-        return Err(e);
+    #[cfg(windows)]
+    {
+        // A running .exe cannot be overwritten, but it *can* be moved aside within the same directory.
+        let backup = current.with_extension("old.exe");
+        let _ = std::fs::remove_file(&backup);
+        if let Err(e) = std::fs::rename(current, &backup) {
+            let _ = std::fs::remove_file(&sibling);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&sibling, current) {
+            let _ = std::fs::rename(&backup, current);
+            let _ = std::fs::remove_file(&sibling);
+            return Err(e);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&sibling, current) {
+            let _ = std::fs::remove_file(&sibling);
+            return Err(e);
+        }
     }
     let _ = std::fs::remove_file(staged);
     Ok(())
+}
+
+fn is_loopback_host(url: &str) -> bool {
+    url_host(url).is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1")
 }
 
 /// Lower-cased `host` (no port) of an `http(s)` URL, for the session cookie jar.
@@ -3145,15 +3320,18 @@ mod host_tests {
             sockets.emit(TAG_WS_MESSAGE, 1, format!("m{i}").as_bytes(), false);
         }
         sockets.emit(TAG_WS_CLOSE, 1000, b"bye", true);
-        // Open, this frame's 16 messages and the close; the rest spilling to the next frame.
+        // Open and this frame's 16 messages; the remaining 4 messages and CLOSE stay queued in
+        // strict FIFO order so CLOSE never arrives ahead of trailing messages.
         let first = h.poll_fetches();
         let tags: Vec<(u16, String)> = first.iter().map(|r| (r.status, String::from_utf8_lossy(&r.body).to_string())).collect();
         assert_eq!(tags.first(), Some(&(0, "chat".to_string())));
         assert_eq!(tags.iter().filter(|(status, _)| *status == 1).count(), WS_MAX_PER_TICK);
-        assert_eq!(tags.last(), Some(&(1000, "bye".to_string())));
-        assert_eq!(h.pending_fetches, 0);
+        assert!(first.iter().all(|r| r.status_text != TAG_WS_CLOSE), "CLOSE must not overtake overflowed messages");
+        assert_eq!(h.pending_fetches, 1, "connect slot stays held until CLOSE is delivered");
         let rest = h.poll_fetches();
-        assert_eq!(rest.len(), 20 - WS_MAX_PER_TICK);
+        assert_eq!(rest.len(), 20 - WS_MAX_PER_TICK + 1);
+        assert_eq!(rest.last().map(|r| (r.status_text.as_str(), r.status, String::from_utf8_lossy(&r.body).to_string())), Some((TAG_WS_CLOSE, 1000, "bye".to_string())));
+        assert_eq!(h.pending_fetches, 0);
 
         h.call("ws_send", &[Val::Num(1.0), str_val(&base64_encode(b"hello")), Val::Bool(true)]).unwrap();
         assert_eq!(sockets.sent.borrow().as_slice(), [(1, b"hello".to_vec(), true)]);
@@ -3262,6 +3440,50 @@ mod host_tests {
         let mut h = host();
         assert!(h.open_external("file:///etc/passwd").is_err());
         assert!(h.open_external("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://example.com/?a=1&b=2").is_ok());
+        assert!(validate_external_url("https://example.com/\ncalc.exe").is_err());
+        assert!(validate_external_url("https://example.com/ foo").is_err());
+        assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("mailto:").is_err());
+        assert!(validate_external_url("mailto:user@example.com").is_ok());
+    }
+
+    #[test]
+    fn update_install_rejects_unstaged_paths_and_download_requires_https_and_hash() {
+        let mut h = host();
+        let dir = std::env::temp_dir().join(format!("rendrix-update-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arbitrary = dir.join("not-staged.bin");
+        std::fs::write(&arbitrary, b"arbitrary").unwrap();
+        let err = h.update_install(arbitrary.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("unstaged"), "{err}");
+        assert!(arbitrary.exists(), "unstaged file must not be removed or moved");
+
+        // Non-loopback http:// and missing SHA-256 must be rejected before starting a download.
+        h.start_update_download(1, "http://example.com/app.exe".into(), "a".repeat(64));
+        let r1 = h.poll_fetches();
+        assert!(String::from_utf8_lossy(&r1[0].body).contains("https://"));
+
+        h.start_update_download(2, "https://example.com/app.exe".into(), String::new());
+        let r2 = h.poll_fetches();
+        assert!(String::from_utf8_lossy(&r2[0].body).contains("SHA-256"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookie_jar_respects_secure_flag_and_isolates_doc_cookies() {
+        let mut h = host();
+        h.apply_cookies("example.com", &["plain=1".into(), "secret=2; Secure".into()]);
+        let jar = h.cookie_jar.get("example.com").unwrap();
+        assert!(!jar.get("plain").unwrap().secure);
+        assert!(jar.get("secret").unwrap().secure);
+        // External `http://app/` must not collide with `document.cookie`.
+        h.apply_cookies("app", &["ext=1".into()]);
+        assert_eq!(h.call("cookie_get", &[]), Ok(Val::Str(String::new())));
+        h.call("cookie_set", &[str_val("doc=2")]).unwrap();
+        assert_eq!(h.call("cookie_get", &[]), Ok(Val::Str("doc=2".into())));
+        assert!(!h.cookie_jar.get("app").unwrap().contains_key("doc"));
     }
 
     #[test]

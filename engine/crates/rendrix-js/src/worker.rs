@@ -106,13 +106,42 @@ function __wB64ToBytes(s) {
   return new Uint8Array(out);
 }
 
+// --- UTF-8 encode/decode for fetch bodies & responses ------------------------
+function __wUtf8Encode(str) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.codePointAt(i);
+    if (cp > 0xffff) i++;
+    if (cp < 0x80) out.push(cp);
+    else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+  return new Uint8Array(out);
+}
+function __wUtf8Decode(bytes) {
+  let s = '', i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) { s += String.fromCharCode(b0); }
+    else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) { s += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i++] & 0x3f)); }
+    else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) { s += String.fromCharCode(((b0 & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f)); }
+    else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+      const cp = ((b0 & 0x07) << 18) | ((bytes[i++] & 0x3f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f);
+      s += String.fromCodePoint(cp);
+    } else { s += '\ufffd'; }
+  }
+  return s;
+}
+
 // --- structured-clone transport codec (JSON + tagged binary; KEEP IN SYNC with web.js) ---
 // The encoder *is* the clone: the receiver always gets a fresh value. `transfer` lists are
 // accepted by `postMessage` and ignored (cloned, not neutered). No SharedArrayBuffer in v1.
 function __workerEncode(v) {
   const seen = new Map();
   function enc(x) {
-    if (x === undefined || typeof x === 'function' || typeof x === 'symbol') throw new DOMException('The object could not be cloned.', 'DataCloneError');
+    if (x === undefined) return { $t: 'undef' };
+    if (typeof x === 'function' || typeof x === 'symbol') throw new DOMException('The object could not be cloned.', 'DataCloneError');
     if (x === null || typeof x !== 'object') {
       if (typeof x === 'number') { if (Number.isNaN(x)) return { $t: 'num', v: 'NaN' }; if (x === Infinity) return { $t: 'num', v: 'Inf' }; if (x === -Infinity) return { $t: 'num', v: '-Inf' }; return x; }
       if (typeof x === 'bigint') return { $t: 'big', v: x.toString() };
@@ -122,9 +151,9 @@ function __workerEncode(v) {
     // objects) occupy memo/table slots, so `$ref` indices agree with the decoder.
     if (x instanceof Date) return { $t: 'date', v: x.getTime() };
     if (x instanceof RegExp) return { $t: 're', v: x.source, f: x.flags };
-    if (x instanceof ArrayBuffer) return { $t: 'bytes', k: 'u8', v: __wBytesToB64(new Uint8Array(x)) };
+    if (x instanceof ArrayBuffer) return { $t: 'ab', v: __wBytesToB64(new Uint8Array(x)) };
     if (ArrayBuffer.isView(x)) {
-      const k = x instanceof Float64Array ? 'f64' : x instanceof Float32Array ? 'f32' : x instanceof Int32Array ? 'i32' : x instanceof Uint32Array ? 'u32' : x instanceof Int16Array ? 'i16' : x instanceof Uint16Array ? 'u16' : x instanceof Int8Array ? 'i8' : 'u8';
+      const k = x instanceof Float64Array ? 'f64' : x instanceof Float32Array ? 'f32' : x instanceof Int32Array ? 'i32' : x instanceof Uint32Array ? 'u32' : x instanceof Int16Array ? 'i16' : x instanceof Uint16Array ? 'u16' : x instanceof Int8Array ? 'i8' : x instanceof Uint8ClampedArray ? 'u8c' : x instanceof DataView ? 'dv' : 'u8';
       return { $t: 'bytes', k, v: __wBytesToB64(new Uint8Array(x.buffer, x.byteOffset, x.byteLength)) };
     }
     if (x instanceof Error) return { $t: 'err', v: x.name || 'Error', m: x.message || '' };
@@ -135,7 +164,7 @@ function __workerEncode(v) {
     if (Array.isArray(x)) return x.map(enc);
     const out = {};
     for (const k of Object.keys(x)) out[k] = enc(x[k]);
-    return out;
+    return Object.prototype.hasOwnProperty.call(out, '$t') ? { $t: 'obj', v: out } : out;
   }
   return JSON.stringify(enc(v));
 }
@@ -144,20 +173,24 @@ function __workerDecode(json) {
   function dec(x) {
     if (x === null || typeof x !== 'object') return x;
     if (Array.isArray(x)) { const o = []; table.push(o); for (const e of x) o.push(dec(e)); return o; }
-    if (!('$t' in x)) { const o = {}; table.push(o); for (const k of Object.keys(x)) o[k] = dec(x[k]); return o; }
+    if (!Object.prototype.hasOwnProperty.call(x, '$t')) { const o = {}; table.push(o); for (const k of Object.keys(x)) o[k] = dec(x[k]); return o; }
     switch (x.$t) {
+      case 'undef': return undefined;
+      case 'obj': { const o = {}; table.push(o); for (const k of Object.keys(x.v)) o[k] = dec(x.v[k]); return o; }
       case 'ref': return table[x.v];
       case 'date': return new Date(x.v);
       case 're': return new RegExp(x.v, x.f || '');
       case 'map': { const m = new Map(); table.push(m); for (const [k, y] of x.v) m.set(dec(k), dec(y)); return m; }
       case 'set': { const st = new Set(); table.push(st); for (const y of x.v) st.add(dec(y)); return st; }
+      case 'ab': return __wB64ToBytes(x.v).buffer;
       case 'bytes': {
         const b = __wB64ToBytes(x.v);
         switch (x.k) {
           case 'f64': return new Float64Array(b.buffer); case 'f32': return new Float32Array(b.buffer);
           case 'i32': return new Int32Array(b.buffer); case 'u32': return new Uint32Array(b.buffer);
           case 'i16': return new Int16Array(b.buffer); case 'u16': return new Uint16Array(b.buffer);
-          case 'i8': return new Int8Array(b.buffer); default: return new Uint8Array(b.buffer);
+          case 'i8': return new Int8Array(b.buffer); case 'u8c': return new Uint8ClampedArray(b.buffer);
+          case 'dv': return new DataView(b.buffer); default: return new Uint8Array(b.buffer);
         }
       }
       case 'err': { const e = new Error(x.m); e.name = x.v; return e; }
@@ -185,7 +218,7 @@ class __wResponse {
     this.url = init.url || ''; this.type = 'basic'; this.redirected = false; this.bodyUsed = false;
   }
   get ok() { return this.status >= 200 && this.status < 300; }
-  text() { if (this.bodyUsed) return Promise.reject(new TypeError('Body has already been consumed')); this.bodyUsed = true; let s = ''; for (const x of this._bytes) s += String.fromCharCode(x); return Promise.resolve(s); }
+  text() { if (this.bodyUsed) return Promise.reject(new TypeError('Body has already been consumed')); this.bodyUsed = true; return Promise.resolve(__wUtf8Decode(this._bytes)); }
   json() { return this.text().then(JSON.parse); }
   arrayBuffer() { if (this.bodyUsed) return Promise.reject(new TypeError('Body has already been consumed')); this.bodyUsed = true; return Promise.resolve(this._bytes.buffer.slice(0)); }
 }
@@ -196,7 +229,7 @@ global.fetch = (input, init = {}) => new Promise((resolve, reject) => {
   if (init && init.headers) { if (Array.isArray(init.headers)) for (const [k, v] of init.headers) flat.push(String(k), String(v)); else for (const k of Object.keys(init.headers)) flat.push(k, String(init.headers[k])); }
   let bodyB64 = null;
   if (init && init.body !== undefined && init.body !== null) {
-    const b = typeof init.body === 'string' ? (() => { const o = []; for (let i = 0; i < init.body.length; i++) o.push(init.body.charCodeAt(i) & 255); return new Uint8Array(o); })()
+    const b = typeof init.body === 'string' ? __wUtf8Encode(init.body)
       : init.body instanceof Uint8Array ? init.body : new Uint8Array(init.body);
     bodyB64 = __wBytesToB64(b);
   }
@@ -538,6 +571,12 @@ impl Default for WorkerRegistry {
     }
 }
 
+impl Drop for WorkerRegistry {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Bundle-relative module resolution for `new Worker(url)`, reusing the `MapLoader` semantics:
 /// `rendrix://app/` prefixes, query/hash, leading `/` and `./` are stripped, then the same
 /// `./`-relative + `.js`/`/index.js`/`.mjs` probing as normal module imports applies.
@@ -734,11 +773,12 @@ impl WorkerHost {
                 Ok(r) | Err(ureq::Error::Status(_, r)) => {
                     let status = r.status();
                     let text = r.status_text().to_string();
-                    let hdrs: Vec<(String, String)> = r
-                        .headers_names()
-                        .into_iter()
-                        .filter_map(|n| r.header(&n).map(|v| (n, v.to_string())))
-                        .collect();
+                    let mut hdrs: Vec<(String, String)> = Vec::new();
+                    for name in r.headers_names() {
+                        for val in r.all(&name) {
+                            hdrs.push((name.clone(), val.to_string()));
+                        }
+                    }
                     let mut buf = Vec::new();
                     use std::io::Read;
                     match r.into_reader().take(64 * 1024 * 1024).read_to_end(&mut buf) {
@@ -969,12 +1009,33 @@ fn worker_main(
         });
     }
 
+    let flush_diagnostics = |js: &mut QuickJsEngine, host: &Rc<RefCell<WorkerHost>>| {
+        for r in worker_task(js, |js| js.take_rejections()) {
+            let _ = tx.send(WorkerEvent::Error {
+                worker: id,
+                message: format!("Unhandled promise rejection: {r}"),
+            });
+        }
+        let logs = host.borrow_mut().take_console();
+        for (level, text) in logs {
+            let _ = tx.send(WorkerEvent::Console {
+                worker: id,
+                level,
+                text,
+            });
+        }
+    };
+
     loop {
         // 1. Incoming posts (non-blocking drain; each dispatch is its own budgeted task).
         let mut exit = false;
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                WorkerCommand::Post(json) => {
+        loop {
+            if host.borrow().closed {
+                exit = true;
+                break;
+            }
+            match rx.try_recv() {
+                Ok(WorkerCommand::Post(json)) => {
                     let r = worker_task(&mut js, |js| {
                         js.call_global("__rendrix_workerDispatch", vec![Val::Str(json)])
                     });
@@ -986,13 +1047,15 @@ fn worker_main(
                     }
                     let _ = worker_task(&mut js, |js| js.run_jobs());
                 }
-                WorkerCommand::Terminate => {
+                Ok(WorkerCommand::Terminate) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     exit = true;
                     break;
                 }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
         }
         if exit || host.borrow().closed {
+            flush_diagnostics(&mut js, &host);
             break;
         }
         // 2. Due timers.
@@ -1040,20 +1103,7 @@ fn worker_main(
             let _ = worker_task(&mut js, |js| js.run_jobs());
         }
         // 4. Rejections + console, every turn.
-        for r in worker_task(&mut js, |js| js.take_rejections()) {
-            let _ = tx.send(WorkerEvent::Error {
-                worker: id,
-                message: format!("Unhandled promise rejection: {r}"),
-            });
-        }
-        let logs = host.borrow_mut().take_console();
-        for (level, text) in logs {
-            let _ = tx.send(WorkerEvent::Console {
-                worker: id,
-                level,
-                text,
-            });
-        }
+        flush_diagnostics(&mut js, &host);
         if host.borrow().closed {
             break;
         }
@@ -1071,9 +1121,13 @@ fn worker_main(
                     });
                 }
                 let _ = worker_task(&mut js, |js| js.run_jobs());
+                flush_diagnostics(&mut js, &host);
+                if host.borrow().closed {
+                    break;
+                }
             }
-            Ok(WorkerCommand::Terminate) => break,
-            Err(_) => {}
+            Ok(WorkerCommand::Terminate) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
     done(&tx);

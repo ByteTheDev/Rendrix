@@ -233,6 +233,29 @@ impl Session {
         Self::new_with_engine(bundle, clipboard, viewport, |host| Ok(Box::new(rendrix_js::quickjs::QuickJsEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>))
     }
 
+    /// Like [`Session::new`] with durable `localStorage` disabled (in-memory only), for scratch
+    /// validation runs that must never touch the live app's SQLite database.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_in_memory(bundle: &AppBundle, clipboard: Box<dyn Clipboard>, viewport: (f32, f32, f32)) -> Result<Session, String> {
+        let doc = rendrix_dom::Document::parse(&bundle.html);
+        let mut engine = Engine::with_document(doc, bundle.asset_provider());
+        engine.set_viewport(viewport.0, viewport.1, viewport.2);
+        let engine = Rc::new(RefCell::new(engine));
+        let mut js = JsRuntime::in_memory(engine.clone(), &bundle.name, bundle.permissions()).map_err(|e| e.to_string())?;
+        for (path, src) in &bundle.modules {
+            js.add_module(path, src.clone());
+        }
+        for (path, map) in &bundle.source_maps {
+            js.add_source_map(path, &map.to_string());
+        }
+        let mut session = Session { engine, js, input: InputState { window_focused: true, ..Default::default() }, clipboard, last_cursor: None, title: bundle.window_title(), bundle_name: bundle.name.clone(), modal_scope: None, synced_tree_epoch: 0 };
+        session.js.set_worker_modules(bundle.modules.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        session.run_document_scripts(bundle)?;
+        session.js.set_worker_network(bundle.permissions.network);
+        session.js.boot();
+        Ok(session)
+    }
+
     /// Like [`Session::new`] with an OS shell backend (notifications, shortcuts, tray) installed
     /// before any application script runs. Without one, the session stays headless.
     ///
