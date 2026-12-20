@@ -119,18 +119,19 @@ impl Document {
     /// First descendant of `root` (excluding `root`) matching `selector`, in document order.
     pub fn query_selector(&self, root: NodeId, selector: &str) -> Result<Option<NodeId>, crate::DomError> {
         let list = parse_selector_list(selector)?;
-        Ok(self.walk(root).find(|n| *n != root && self.element(*n).is_some() && list.iter().any(|s| s.matches(&ElRef::new(self, *n)))))
+        let first = self.matching_descendants(root, &list).next();
+        Ok(first)
     }
 
     pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Result<Vec<NodeId>, crate::DomError> {
         let list = parse_selector_list(selector)?;
-        let mut out = Vec::new();
-        for n in self.walk(root) {
-            if n != root && self.element(n).is_some() && list.iter().any(|s| s.matches(&ElRef::new(self, n))) {
-                out.push(n);
-            }
-        }
-        Ok(out)
+        Ok(self.matching_descendants(root, &list).collect())
+    }
+
+    fn matching_descendants<'a>(&'a self, root: NodeId, list: &'a [Selector]) -> impl Iterator<Item = NodeId> + 'a {
+        self.walk(root).skip(1).filter(move |&n| {
+            self.element(n).is_some() && list.iter().any(|s| s.matches(&ElRef::new(self, n)))
+        })
     }
 
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
@@ -139,13 +140,17 @@ impl Document {
 
     pub fn get_elements_by_tag_name(&self, root: NodeId, tag: &str) -> Vec<NodeId> {
         let tag = tag.to_ascii_lowercase();
-        self.walk(root).filter(|n| *n != root && self.element(*n).is_some_and(|e| tag == "*" || e.tag == tag)).collect()
+        self.walk(root).skip(1).filter(|n| self.element(*n).is_some_and(|e| tag == "*" || e.tag == tag)).collect()
     }
 
     pub fn get_elements_by_class_name(&self, root: NodeId, classes: &str) -> Vec<NodeId> {
         let want: Vec<&str> = classes.split_whitespace().collect();
+        if want.is_empty() {
+            return Vec::new();
+        }
         self.walk(root)
-            .filter(|n| *n != root && self.element(*n).is_some_and(|e| !want.is_empty() && want.iter().all(|c| e.classes.iter().any(|x| x == c))))
+            .skip(1)
+            .filter(|n| self.element(*n).is_some_and(|e| want.iter().all(|c| e.classes.iter().any(|x| x == c))))
             .collect()
     }
 }
@@ -178,6 +183,26 @@ mod tests {
                <button disabled>x</button><input type="checkbox" checked></div>"#,
         );
         d
+    }
+
+    #[test]
+    fn scoped_queries_stop_before_the_next_sibling() {
+        let d = doc();
+        let ul = d.query_selector(d.root(), "ul").unwrap().unwrap();
+        let items = d.get_elements_by_tag_name(ul, "*");
+        assert_eq!(items.len(), 3);
+        assert_eq!(d.get_elements_by_class_name(ul, "item"), items);
+        assert_eq!(d.query_selector_all(ul, "ul, li, button").unwrap(), items);
+        assert_eq!(d.query_selector(ul, ".b, .a").unwrap(), Some(items[0]));
+        assert_eq!(d.query_selector(ul, "ul, button").unwrap(), None);
+        assert!(d.query_selector(ul, ".a, li >").is_err());
+        assert_eq!(d.text_content(ul), "123");
+        let mut expected = vec![ul];
+        for li in items {
+            expected.push(li);
+            expected.push(d.first_child(li).unwrap());
+        }
+        assert_eq!(d.depth_first(ul), expected);
     }
 
     #[test]
