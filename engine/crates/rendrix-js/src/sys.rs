@@ -325,7 +325,9 @@ fn battery_info() -> Value {
 }
 
 fn network_info() -> Value {
-    let mut interfaces = Vec::new();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut interfaces: Vec<Value> = Vec::new();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut any_non_loopback_up = false;
     #[cfg(target_os = "linux")]
     if let Ok(entries) = fs::read_dir("/sys/class/net") {
