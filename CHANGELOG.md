@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 0.6.6
+
+### Added
+- Attachable devtools: `--devtools-port` starts a CDP-subset protocol server (HTTP discovery at `/json/version` and `/json/list`, WebSocket at `/devtools/page/1`). It is off by default, binds only to `127.0.0.1`, and rejects non-loopback `Host` and `Origin` headers to block DNS rebinding. Documented in `docs/headless.md`.
+- The CLI's dev loader now matches the runtime's bundle behaviour, and the bundle pipeline is documented in `docs/pipeline.md`.
+- Each Rendrix session owns its graphics and resource lifetimes, so sessions are isolated from one another. Worker teardown runs `closed` as the final action, after context teardown. A runnable example lives at `engine/crates/rendrix-runtime/examples/isolation.rs`.
+
+### Security
+- `rendrix.shell.openExternal` accepts only `http://` and `https://` URLs and no longer goes through `cmd /C start`; on Windows it calls `ShellExecuteW` directly, so shell metacharacters in a URL cannot run commands.
+- Self-update downloads must use `https://` (plain `http://` is allowed only for loopback hosts) and must carry a SHA-256. A staged file is re-verified immediately before it replaces the running executable, and `update_install` refuses any path that was not staged in the current session.
+- Filesystem access rejects dangling symlinks and checks the canonical parent for new files, so a write cannot land outside the allowed directory.
+- Cookies: the `Secure` flag is honoured (a Secure cookie is never sent over plain `http://`), and the document's `document.cookie` jar is isolated from external `http://app/` hosts.
+- Worker and WebSocket event queues are budgeted per tick; overflow is kept in strict FIFO order so `CLOSE` never overtakes trailing messages.
+
+### Performance
+- Per-frame whole-tree scans outside layout are gone: DOM GC sweeps only trees that hold created, detached or released nodes; `has_aria_modal` and `has_canvas` are cached flags; box-unit lookups follow DOM ancestors.
+- DOM queries stream instead of allocating per node, and interaction updates are limited to the affected ancestor paths.
+- Viewport-only resizes hint the root to the layout sync instead of re-syncing the whole tree.
+- Box-id maps and the paragraph cache use an Fx-style hasher.
+- Benchmarks settle between scenarios so leftover transitions do not skew the next one. Interleaved A/B runs: every bench scenario 40–66% faster; a one-item text edit went from 2.79 to 1.08 ms. Details in `docs/PERFORMANCE_AUDIT.md`.
+
+### Changed
+- The default app icon is the Rendrix logo mark instead of a generated "R" tile.
+
 ## 0.6.5
 
 - Added seven app templates, a bundled UI kit with seven themes and fonts, and CSS diagnostics in `rendrix check`.
