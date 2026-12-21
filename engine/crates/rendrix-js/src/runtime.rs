@@ -34,6 +34,11 @@ pub use worker::WorkerBackend;
 const EVENTS_JS: &str = include_str!("prelude/events.js");
 const DOM_JS: &str = include_str!("prelude/dom.js");
 const WEB_JS: &str = include_str!("prelude/web.js");
+const PLATFORM_JS: &str = include_str!("prelude/platform.js");
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_JS: &str = include_str!("prelude/native.js");
+#[cfg(target_arch = "wasm32")]
+const NATIVE_JS: &str = "";
 const JSX_RUNTIME_JS: &str = include_str!("prelude/jsx-runtime.js");
 /// CLDR subset behind `Intl` and the locale-aware `toLocale*`/`localeCompare` hooks. The web target
 /// runs this prelude inside a Web Worker, where the host already has a complete `Intl`, so the data
@@ -114,14 +119,22 @@ impl JsRuntime {
         durable: bool,
         make_engine: impl FnOnce(Rc<RefCell<DomHost>>) -> Result<Box<dyn JsEngine>, JsError>,
     ) -> Result<JsRuntime, JsError> {
+        let task_budget = permissions
+            .max_execution_ms
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_TASK_BUDGET);
+        let mem_limit = permissions.max_memory_mb.map(|mb| mb.saturating_mul(1024 * 1024));
         let host = Rc::new(RefCell::new(DomHost::build(engine.clone(), app_name, permissions, durable)));
         let mut js: Box<dyn JsEngine> = make_engine(host.clone())?;
-        let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n{LOCALE_DATA_JS}\n{INTL_JS}\n}})(globalThis);");
+        if let Some(limit) = mem_limit {
+            js.set_memory_limit(limit);
+        }
+        let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n{PLATFORM_JS}\n{NATIVE_JS}\n{LOCALE_DATA_JS}\n{INTL_JS}\n}})(globalThis);");
         js.eval_script("rendrix:prelude", &prelude)?;
-        js.add_module("rendrix", "export default globalThis.rendrix; export const { version, quit, window, fs, clipboard, dialog, shell, update, globalShortcut, tray } = globalThis.rendrix;".to_string());
+        js.add_module("rendrix", "export default globalThis.rendrix; export const { version, quit, window, fs, clipboard, store, dialog, shell, update, globalShortcut, tray, sys, env, process, ipc, app, db, kv, preferences, credentials, net, http, ws, mobile, security, permissions, runtime, features } = globalThis.rendrix;".to_string());
         js.add_module("rendrix/jsx-runtime", JSX_RUNTIME_JS.to_string());
         js.add_module("rendrix/jsx-dev-runtime", JSX_RUNTIME_JS.to_string());
-        Ok(JsRuntime { engine, host, js, errors: Vec::new(), task_budget: DEFAULT_TASK_BUDGET, maps: HashMap::new(), workers: WorkerRegistry::new() })
+        Ok(JsRuntime { engine, host, js, errors: Vec::new(), task_budget, maps: HashMap::new(), workers: WorkerRegistry::new() })
     }
 
     /// Register a bundler-emitted source map for the module under `name`, so error stacks that
@@ -159,6 +172,14 @@ impl JsRuntime {
 
     pub fn engine_name(&self) -> &'static str {
         self.js.name()
+    }
+
+    pub fn memory_stats_json(&self) -> String {
+        self.js.memory_stats_json()
+    }
+
+    pub fn set_memory_limit(&mut self, bytes: usize) {
+        self.js.set_memory_limit(bytes);
     }
 
     pub fn add_module(&mut self, name: &str, source: String) {
@@ -308,6 +329,19 @@ impl JsRuntime {
 
     /// Run due timers and completed fetches. Call once per event-loop iteration.
     pub fn tick(&mut self) -> TickInfo {
+        let (do_gc, new_limit) = {
+            let mut h = self.host.borrow_mut();
+            let gc = std::mem::take(&mut h.pending_gc);
+            let lim = h.pending_memory_limit.take();
+            (gc, lim)
+        };
+        if let Some(bytes) = new_limit {
+            self.js.set_memory_limit(bytes);
+        }
+        if do_gc {
+            self.js.collect_garbage();
+        }
+        self.host.borrow_mut().cached_memory_stats = self.js.memory_stats_json();
         let now = self.host.borrow().now_ms();
         let due = self.host.borrow_mut().take_due_timers(now);
         for id in due {

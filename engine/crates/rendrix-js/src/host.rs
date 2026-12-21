@@ -48,6 +48,10 @@ fn parse_tray_menu(value: &serde_json::Value, seen: &mut BTreeSet<String>, depth
 #[derive(Debug, Clone, Default)]
 pub struct Permissions {
     pub network: bool,
+    /// Optional host/domain allowlist (e.g. `["api.example.com", "*.example.org"]`). Empty = all hosts when `network` is true.
+    pub network_allowlist: Vec<String>,
+    /// Allow binding local TCP/HTTP/WebSocket servers.
+    pub network_server: bool,
     /// Directories scripts may read from / write to. Empty = no access.
     pub fs_read: Vec<PathBuf>,
     pub fs_write: Vec<PathBuf>,
@@ -57,11 +61,110 @@ pub struct Permissions {
     pub shortcuts: bool,
     /// Put an icon in the system tray / menu bar (`rendrix.tray`).
     pub tray: bool,
+    /// Environment variable read/write allowlists (`["*"]` allows all).
+    pub env_read: Vec<String>,
+    pub env_write: Vec<String>,
+    /// Allow spawning native child processes without a shell.
+    pub process: bool,
+    /// Optional executable allowlist when `process` is true.
+    pub process_allowlist: Vec<String>,
+    /// Allow OS keychain credential storage.
+    pub keychain: bool,
+    /// Reserved explicit capability gates for screen/media capture and background services.
+    pub screen_capture: bool,
+    pub media_capture: bool,
+    pub background_service: bool,
+    /// Allow opening SQLite databases at paths outside `:memory:` / app data dir.
+    pub db: bool,
+    /// Optional per-task execution timeout override (ms).
+    pub max_execution_ms: Option<u64>,
+    /// Optional JS heap limit override (MiB).
+    pub max_memory_mb: Option<usize>,
+    /// Optional Content Security Policy metadata string.
+    pub csp: Option<String>,
 }
 
 impl Permissions {
     pub fn allow_all() -> Permissions {
-        Permissions { network: true, fs_read: vec![PathBuf::from("/")], fs_write: vec![], notifications: true, shortcuts: true, tray: true }
+        Permissions {
+            network: true,
+            fs_read: vec![PathBuf::from("/")],
+            fs_write: vec![],
+            notifications: true,
+            shortcuts: true,
+            tray: true,
+            process: true,
+            db: true,
+            keychain: true,
+            background_service: true,
+            network_server: true,
+            env_read: vec!["*".into()],
+            ..Default::default()
+        }
+    }
+
+    pub fn is_host_allowed(&self, host: &str) -> bool {
+        if self.network_allowlist.is_empty() {
+            return true;
+        }
+        let target = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        self.network_allowlist.iter().any(|entry| {
+            let pat = entry.trim().to_ascii_lowercase();
+            if pat == "*" || pat == target {
+                true
+            } else if let Some(suffix) = pat.strip_prefix("*.") {
+                target == suffix || target.ends_with(&format!(".{suffix}"))
+            } else {
+                false
+            }
+        })
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "network": self.network,
+            "network_allowlist": self.network_allowlist,
+            "network_server": self.network_server,
+            "fs_read": self.fs_read.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            "fs_write": self.fs_write.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            "notifications": self.notifications,
+            "shortcuts": self.shortcuts,
+            "tray": self.tray,
+            "env_read": self.env_read,
+            "env_write": self.env_write,
+            "process": self.process,
+            "process_allowlist": self.process_allowlist,
+            "keychain": self.keychain,
+            "screen_capture": self.screen_capture,
+            "media_capture": self.media_capture,
+            "background_service": self.background_service,
+            "db": self.db,
+            "max_execution_ms": self.max_execution_ms,
+            "max_memory_mb": self.max_memory_mb,
+            "csp": self.csp,
+        })
+    }
+
+    /// Revoke a named permission at runtime (permissions can only be narrowed, never escalated).
+    pub fn revoke(&mut self, name: &str) -> bool {
+        match name {
+            "network" => { self.network = false; true }
+            "network_server" => { self.network_server = false; true }
+            "fs_read" => { self.fs_read.clear(); true }
+            "fs_write" => { self.fs_write.clear(); true }
+            "notifications" => { self.notifications = false; true }
+            "shortcuts" => { self.shortcuts = false; true }
+            "tray" => { self.tray = false; true }
+            "env_read" => { self.env_read.clear(); true }
+            "env_write" => { self.env_write.clear(); true }
+            "process" => { self.process = false; self.process_allowlist.clear(); true }
+            "keychain" => { self.keychain = false; true }
+            "screen_capture" => { self.screen_capture = false; true }
+            "media_capture" => { self.media_capture = false; true }
+            "background_service" => { self.background_service = false; true }
+            "db" => { self.db = false; true }
+            _ => false,
+        }
     }
 }
 
@@ -148,6 +251,23 @@ pub enum WindowCommand {
     Close,
     Resize(f32, f32),
     Quit,
+    SetMinSize(f32, f32),
+    SetMaxSize(f32, f32),
+    SetPosition(f32, f32),
+    SetAlwaysOnTop(bool),
+    SetDecorations(bool),
+    SetResizable(bool),
+    SetClickThrough(bool),
+    SetTransparent(bool),
+    SetFullscreen(bool),
+    Minimize,
+    Maximize,
+    Unmaximize,
+    Focus,
+    Center,
+    SetTaskbarProgress(String, f32),
+    SetBadge(String),
+    Relaunch,
 }
 
 /// A completed (or in-progress, for streams/sockets) host-side async operation.
@@ -183,6 +303,8 @@ pub const TAG_WS_MESSAGE: &str = "rendrix:ws-message";
 pub const TAG_WS_CLOSE: &str = "rendrix:ws-close";
 pub const TAG_WS_ERROR: &str = "rendrix:ws-error";
 pub const TAG_UPDATE: &str = "rendrix:update";
+pub const TAG_DB: &str = "rendrix:db";
+pub const TAG_NET: &str = "rendrix:net";
 /// Maximum WebSocket messages delivered to script per frame; the rest wait for the next tick.
 pub const WS_MAX_PER_TICK: usize = 16;
 
@@ -406,6 +528,22 @@ pub struct DomHost {
     pub prefs_contrast_less: bool,
     /// `<audio>`/`<video>` loading, decoding and playback (see [`crate::media`]).
     pub media: MediaRegistry,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub crypto_keys: crate::crypto_ext::CryptoKeyStore,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fs_state: crate::fs_ext::FsState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub sys_state: crate::sys::SysState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub db_state: crate::db::DbState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub net_state: crate::net::NetState,
+    pub mobile_backend: Box<dyn crate::mobile::MobileBackend>,
+    pub mobile_lifecycle: String,
+    pub window_state_json: String,
+    pub cached_memory_stats: String,
+    pub pending_gc: bool,
+    pub pending_memory_limit: Option<usize>,
 }
 
 /// A secondary-window request from script (`window.open`).
@@ -535,10 +673,12 @@ impl DomHost {
         // name (see `crate::store` and docs/STORAGE.md). The web target keeps its areas in memory
         // and backs them with the page's own Web Storage through a [`StorageBackend`].
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(dir) = durable.then(|| storage_dir(app_name)).flatten() {
+        let db_dir = durable.then(|| storage_dir(app_name)).flatten();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = &db_dir {
             match crate::store::Store::open(&dir.join("storage.db")) {
                 Ok(mut db) => {
-                    db.import_legacy(&dir);
+                    db.import_legacy(dir);
                     storage.local = db.load().unwrap_or_default();
                     storage.db = Some(db);
                 }
@@ -595,6 +735,22 @@ impl DomHost {
             prefs_contrast_more: detect_contrast_more(),
             prefs_contrast_less: false,
             media: MediaRegistry::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            crypto_keys: crate::crypto_ext::CryptoKeyStore::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            fs_state: crate::fs_ext::FsState::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sys_state: crate::sys::SysState::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            db_state: crate::db::DbState::new(db_dir.as_deref()),
+            #[cfg(not(target_arch = "wasm32"))]
+            net_state: crate::net::NetState::new(),
+            mobile_backend: Box::new(crate::mobile::UnsupportedMobileBackend),
+            mobile_lifecycle: "active".to_string(),
+            window_state_json: "{}".to_string(),
+            cached_memory_stats: "{}".to_string(),
+            pending_gc: false,
+            pending_memory_limit: None,
         }
     }
 
@@ -1033,11 +1189,28 @@ impl DomHost {
             self.immediate_fetches.push(fail(fid, "network access is not permitted for this app".into()));
             return;
         }
+        let req_host = url_host(&url);
+        if let Some(h) = &req_host {
+            if !self.permissions.is_host_allowed(h) {
+                self.immediate_fetches.push(fail(fid, format!("network access to host '{h}' is blocked by permissions.network_allowlist")));
+                return;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if method.eq_ignore_ascii_case("GET") {
+            if let Some((status, text, hdrs, body_bytes)) = self.net_state.cache.get(&url) {
+                if let Ok(mut m) = self.net_state.metrics.lock() {
+                    m.cache_hits += 1;
+                    m.record_http(&method, &url, status, body_bytes.len(), 0.0, None);
+                }
+                self.immediate_fetches.push(done(fid, status, &text, hdrs, body_bytes));
+                return;
+            }
+        }
         self.pending_fetches += 1;
         let tx = self.fetch_tx.clone();
         let cookie_tx = self.cookie_tx.clone();
         // Session cookie jar: attach stored cookies, harvest `Set-Cookie` on the way back.
-        let req_host = url_host(&url);
         let is_https = url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));
         let mut headers = headers;
         if let Some(h) = &req_host {
@@ -1073,9 +1246,14 @@ impl DomHost {
         #[cfg(not(target_arch = "wasm32"))]
         let lifetime = self.lifetime.token();
         #[cfg(not(target_arch = "wasm32"))]
+        let net_metrics = self.net_state.metrics.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let req_timeout_ms = self.net_state.connect_timeout_ms.max(100);
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             if lifetime.cancelled() { return; }
-            let mut req = ureq::request(&method, &url).timeout(std::time::Duration::from_secs(60));
+            let started = std::time::Instant::now();
+            let mut req = ureq::request(&method, &url).timeout(std::time::Duration::from_millis(req_timeout_ms));
             for (k, v) in &headers {
                 req = req.set(k, v);
             }
@@ -1103,11 +1281,28 @@ impl DomHost {
                     let mut buf = Vec::new();
                     use std::io::Read;
                     match lifetime.reader(r.into_reader()).take(64 * 1024 * 1024).read_to_end(&mut buf) {
-                        Ok(_) => FetchResult { id: fid, status, status_text: text, headers: hdrs, body: buf, error: None, releases_slot: true },
-                        Err(e) => FetchResult { id: fid, status: 0, status_text: String::new(), headers: vec![], body: vec![], error: Some(e.to_string()), releases_slot: true },
+                        Ok(_) => {
+                            if let Ok(mut m) = net_metrics.lock() {
+                                m.record_http(&method, &url, status, buf.len(), started.elapsed().as_secs_f64() * 1000.0, None);
+                            }
+                            FetchResult { id: fid, status, status_text: text, headers: hdrs, body: buf, error: None, releases_slot: true }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if let Ok(mut m) = net_metrics.lock() {
+                                m.record_http(&method, &url, 0, 0, started.elapsed().as_secs_f64() * 1000.0, Some(&msg));
+                            }
+                            FetchResult { id: fid, status: 0, status_text: String::new(), headers: vec![], body: vec![], error: Some(msg), releases_slot: true }
+                        }
                     }
                 }
-                Err(e) => FetchResult { id: fid, status: 0, status_text: String::new(), headers: vec![], body: vec![], error: Some(e.to_string()), releases_slot: true },
+                Err(e) => {
+                    let msg = e.to_string();
+                    if let Ok(mut m) = net_metrics.lock() {
+                        m.record_http(&method, &url, 0, 0, started.elapsed().as_secs_f64() * 1000.0, Some(&msg));
+                    }
+                    FetchResult { id: fid, status: 0, status_text: String::new(), headers: vec![], body: vec![], error: Some(msg), releases_slot: true }
+                }
             };
             let _ = tx.send(result);
         });
@@ -1728,6 +1923,11 @@ fn is_loopback_host(url: &str) -> bool {
     url_host(url).is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1")
 }
 
+/// Public wrapper around [`url_host`] used by `crate::net`.
+pub fn url_host_pub(url: &str) -> Option<String> {
+    url_host(url)
+}
+
 /// Lower-cased `host` (no port) of an `http(s)` URL, for the session cookie jar.
 fn url_host(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
@@ -1744,9 +1944,15 @@ fn url_host(url: &str) -> Option<String> {
 /// (loopback echo servers are always allowed) or the URL is not a WebSocket URL. Shared by the
 /// native thread transport and the platform backends so both answer identically.
 pub(crate) fn ws_refusal(permissions: &Permissions, url: &str) -> Option<String> {
-    let is_local = url_host(url).is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1");
+    let host = url_host(url);
+    let is_local = host.as_deref().is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1");
     if !permissions.network && !is_local {
         return Some("network access is not permitted for this app".to_string());
+    }
+    if let Some(h) = host {
+        if !is_local && !permissions.is_host_allowed(&h) {
+            return Some(format!("network access to host '{h}' is blocked by permissions.network_allowlist"));
+        }
     }
     if !(url.starts_with("ws://") || url.starts_with("wss://")) {
         return Some("WebSocket URL must start with ws:// or wss://".to_string());
@@ -2591,6 +2797,73 @@ impl Host for DomHost {
                 names.sort();
                 Val::List(names.into_iter().map(Val::Str).collect())
             }
+            "window_set_min_size" => { self.window_commands.push(WindowCommand::SetMinSize(num(a, 0) as f32, num(a, 1) as f32)); Val::Undefined }
+            "window_set_max_size" => { self.window_commands.push(WindowCommand::SetMaxSize(num(a, 0) as f32, num(a, 1) as f32)); Val::Undefined }
+            "window_set_position" => { self.window_commands.push(WindowCommand::SetPosition(num(a, 0) as f32, num(a, 1) as f32)); Val::Undefined }
+            "window_set_always_on_top" => { self.window_commands.push(WindowCommand::SetAlwaysOnTop(a.first().is_some_and(|v| v.as_bool()))); Val::Undefined }
+            "window_set_decorations" => { self.window_commands.push(WindowCommand::SetDecorations(a.first().is_some_and(|v| v.as_bool()))); Val::Undefined }
+            "window_set_resizable" => { self.window_commands.push(WindowCommand::SetResizable(a.first().is_some_and(|v| v.as_bool()))); Val::Undefined }
+            "window_set_click_through" => { self.window_commands.push(WindowCommand::SetClickThrough(a.first().is_some_and(|v| v.as_bool()))); Val::Undefined }
+            "window_set_transparent" => { self.window_commands.push(WindowCommand::SetTransparent(a.first().is_some_and(|v| v.as_bool()))); Val::Undefined }
+            "window_set_fullscreen" => { self.window_commands.push(WindowCommand::SetFullscreen(a.first().is_some_and(|v| v.as_bool()))); Val::Undefined }
+            "window_minimize" => { self.window_commands.push(WindowCommand::Minimize); Val::Undefined }
+            "window_maximize" => { self.window_commands.push(WindowCommand::Maximize); Val::Undefined }
+            "window_unmaximize" => { self.window_commands.push(WindowCommand::Unmaximize); Val::Undefined }
+            "window_focus" => { self.window_commands.push(WindowCommand::Focus); Val::Undefined }
+            "window_center" => { self.window_commands.push(WindowCommand::Center); Val::Undefined }
+            "window_set_taskbar_progress" => { self.window_commands.push(WindowCommand::SetTaskbarProgress(s(a, 0), num(a, 1) as f32)); Val::Undefined }
+            "window_set_badge" => { self.window_commands.push(WindowCommand::SetBadge(s(a, 0))); Val::Undefined }
+            "window_relaunch" => { self.window_commands.push(WindowCommand::Relaunch); Val::Undefined }
+            "window_get_state" => Val::Str(self.window_state_json.clone()),
+            "runtime_permissions" => Val::Str(self.permissions.to_json().to_string()),
+            "runtime_revoke_permission" => Val::Bool(self.permissions.revoke(&s(a, 0))),
+            "runtime_memory_stats" => Val::Str(self.cached_memory_stats.clone()),
+            "runtime_gc" => { self.pending_gc = true; Val::Undefined }
+            "runtime_set_memory_limit" => {
+                let bytes = num(a, 0).max(0.0) as usize;
+                if bytes > 0 { self.pending_memory_limit = Some(bytes); }
+                Val::Undefined
+            }
+            "runtime_resource_stats" => {
+                Val::Str(self.resource_stats_json().to_string())
+            }
+            other if other.starts_with("compress_") => match crate::compress::compress_op(other, a) {
+                Some(r) => r?,
+                None => return Err(format!("unknown native operation '{other}'")),
+            },
+            other if other.starts_with("mobile_") => match crate::mobile::mobile_op(self.mobile_backend.as_mut(), &self.mobile_lifecycle, other, a) {
+                Some(r) => r?,
+                None => return Err(format!("unknown native operation '{other}'")),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            other if other.starts_with("crypto_") => match crate::crypto_ext::crypto_op(&mut self.crypto_keys, other, a) {
+                Some(r) => r?,
+                None => return Err(format!("unknown native operation '{other}'")),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            other if other.starts_with("fs_") => match crate::fs_ext::fs_ext_op(&mut self.fs_state, &self.permissions, &self.lifetime, other, a) {
+                Some(r) => r?,
+                None => return Err(format!("unknown native operation '{other}'")),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            other if other.starts_with("sys_") => match crate::sys::sys_op(&mut self.sys_state, &self.permissions, &self.lifetime, &self.app_name, other, a) {
+                Some(r) => r?,
+                None => return Err(format!("unknown native operation '{other}'")),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            other if other.starts_with("db_") || other.starts_with("kv_") || other.starts_with("idb_") || other.starts_with("keychain_") => {
+                match crate::db::db_op(&mut self.db_state, &self.permissions, &self.lifetime, &self.fetch_tx, &mut self.pending_fetches, &self.app_name, other, a) {
+                    Some(r) => r?,
+                    None => return Err(format!("unknown native operation '{other}'")),
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            other if other.starts_with("net_") => {
+                match crate::net::net_op(&mut self.net_state, &self.permissions, &self.lifetime, &self.fetch_tx, &mut self.pending_fetches, other, a) {
+                    Some(r) => r?,
+                    None => return Err(format!("unknown native operation '{other}'")),
+                }
+            }
             other if other.starts_with("canvas_") => match crate::canvas_ops::canvas_op(self, other, a) {
                 Some(r) => r?,
                 None => return Err(format!("unknown native operation '{other}'")),
@@ -2601,6 +2874,39 @@ impl Host for DomHost {
             },
             other => return Err(format!("unknown native operation '{other}'")),
         })
+    }
+}
+
+impl DomHost {
+    /// Snapshot of live native resource counts across all subsystems (DevTools / leak diagnostics).
+    pub fn resource_stats_json(&self) -> serde_json::Value {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            return serde_json::json!({
+                "timers": self.timers.len(),
+                "pendingFetches": self.pending_fetches,
+                "wsSockets": self.ws_cmds.len(),
+                "liveNotifications": self.live_notifications.len(),
+                "shortcuts": self.shortcuts.len(),
+                "trayActive": self.tray.is_some(),
+                "cryptoKeys": self.crypto_keys.len(),
+                "fs": self.fs_state.counts(),
+                "sys": self.sys_state.counts(),
+                "db": self.db_state.counts(),
+                "net": self.net_state.counts(),
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            serde_json::json!({
+                "timers": self.timers.len(),
+                "pendingFetches": self.pending_fetches,
+                "wsSockets": self.ws_cmds.len(),
+                "liveNotifications": self.live_notifications.len(),
+                "shortcuts": self.shortcuts.len(),
+                "trayActive": self.tray.is_some(),
+            })
+        }
     }
 }
 
