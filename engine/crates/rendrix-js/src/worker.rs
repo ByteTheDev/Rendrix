@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 /// Maximum worker→main events delivered to script per frame; the rest stays queued for the next
 /// frame (mirrors the WebSocket `WS_MAX_PER_TICK` spill pattern).
@@ -327,14 +328,14 @@ impl WorkerEvent {
 
 struct WorkerSlot {
     cmd: Sender<WorkerCommand>,
-    handle: Option<std::thread::JoinHandle<()>>,
-    terminated: bool,
+    handle: std::thread::JoinHandle<()>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// Main-thread registry: owns worker threads, their module snapshots and the event channel.
 /// Never blocks: sends are unbounded-`mpsc` (never wait), receives are `try_recv`.
 pub struct WorkerRegistry {
-    modules: HashMap<String, String>,
+    modules: Arc<HashMap<String, String>>,
     network: bool,
     slots: HashMap<u32, WorkerSlot>,
     tx: Sender<WorkerEvent>,
@@ -349,7 +350,7 @@ impl WorkerRegistry {
     pub fn new() -> WorkerRegistry {
         let (tx, rx) = channel();
         WorkerRegistry {
-            modules: HashMap::new(),
+            modules: Arc::default(),
             network: false,
             slots: HashMap::new(),
             tx,
@@ -363,7 +364,7 @@ impl WorkerRegistry {
     /// `Session::new` (main-agent wiring); cheap enough to refresh any time — in-flight workers
     /// keep the snapshot they were spawned with.
     pub fn set_modules(&mut self, modules: HashMap<String, String>) {
-        self.modules = modules;
+        self.modules = Arc::new(modules);
     }
 
     /// Whether workers may fetch `http(s)` URLs (mirrors the bundle `network` permission).
@@ -375,29 +376,10 @@ impl WorkerRegistry {
     /// `kind` is `"module"` or `"classic"`. Failures (unknown module, thread spawn) surface as
     /// `Error` + `Closed` events so the main `Worker` object always settles.
     pub fn spawn(&mut self, id: u32, url: &str, kind: &str) {
-        if let Some(old) = self.slots.remove(&id) {
-            let _ = old.cmd.send(WorkerCommand::Terminate);
-            // The old thread reaps itself via its `Closed` event; a live handle that outlives the
-            // slot is joined in `reap_finished` / `shutdown`.
-            if let Some(h) = old.handle {
-                if h.is_finished() {
-                    let _ = h.join();
-                } else {
-                    self.slots.insert(
-                        id,
-                        WorkerSlot {
-                            cmd: old.cmd,
-                            handle: Some(h),
-                            terminated: true,
-                        },
-                    );
-                }
-            }
-            if !self.slots.contains_key(&id) {
-                // Old slot fully gone; fall through to fresh spawn below.
-            } else {
-                return; // Old thread still exiting; keep its slot (terminated) until `Closed`.
-            }
+        // The old id remains reserved until its FIFO Closed event is delivered.
+        if self.slots.contains_key(&id) {
+            self.terminate(id);
+            return;
         }
         let fail = |tx: &Sender<WorkerEvent>, message: String| {
             let _ = tx.send(WorkerEvent::Error {
@@ -416,14 +398,25 @@ impl WorkerRegistry {
         let (cmd_tx, cmd_rx) = channel();
         let tx = self.tx.clone();
         let modules = self.modules.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
         let network = self.network;
         let is_module = kind == "module";
         let spec = url.to_string();
         match std::thread::Builder::new()
             .name(format!("rendrix-worker-{id}"))
             .spawn(move || {
+                // Signal closure once, after dropping QuickJS and all prior messages,
+                // including when a worker unwinds. Reaping must not overtake the queue.
+                struct Closed(u32, Sender<WorkerEvent>);
+                impl Drop for Closed {
+                    fn drop(&mut self) {
+                        let _ = self.1.send(WorkerEvent::Closed { worker: self.0 });
+                    }
+                }
+                let _closed = Closed(id, tx.clone());
                 worker_main(
-                    id, key, source, is_module, spec, modules, network, tx, cmd_rx,
+                    id, key, source, is_module, spec, modules, network, tx, cmd_rx, flag,
                 );
             }) {
             Ok(handle) => {
@@ -431,8 +424,8 @@ impl WorkerRegistry {
                     id,
                     WorkerSlot {
                         cmd: cmd_tx,
-                        handle: Some(handle),
-                        terminated: false,
+                        handle,
+                        cancel,
                     },
                 );
             }
@@ -444,7 +437,7 @@ impl WorkerRegistry {
     /// the `terminate()-then-post` requirement).
     pub fn post(&mut self, id: u32, json: &str) {
         if let Some(slot) = self.slots.get(&id) {
-            if !slot.terminated {
+            if !slot.cancel.load(Ordering::Relaxed) {
                 let _ = slot.cmd.send(WorkerCommand::Post(json.to_string()));
             }
         }
@@ -454,41 +447,16 @@ impl WorkerRegistry {
     /// event arrives (or in `shutdown`). Never waits.
     pub fn terminate(&mut self, id: u32) {
         if let Some(slot) = self.slots.get_mut(&id) {
-            slot.terminated = true;
+            slot.cancel.store(true, Ordering::Relaxed);
             let _ = slot.cmd.send(WorkerCommand::Terminate);
         }
     }
 
-    /// Reap threads that already finished (covers panics, which never send `Closed`): join them
-    /// without blocking and synthesise the `Closed` event so the main `Worker` object settles.
-    fn reap_finished(&mut self) {
-        let mut closed = Vec::new();
-        for (id, slot) in self.slots.iter_mut() {
-            if let Some(h) = slot.handle.take() {
-                if h.is_finished() {
-                    let _ = h.join();
-                    closed.push(*id);
-                } else {
-                    slot.handle = Some(h);
-                }
-            }
-        }
-        for id in closed {
-            self.slots.remove(&id);
-            self.stash.push_back(WorkerEvent::Closed { worker: id });
-        }
-    }
-
-    /// Note a delivered `Closed` event: drop the slot (joining the already-exited thread) so ids
-    /// and OS threads are recycled — no leak on rapid create/terminate.
+    /// Closed is the final action on the worker thread, after context teardown.
     pub fn note_closed(&mut self, id: u32) {
         if let Some(slot) = self.slots.remove(&id) {
-            if let Some(h) = slot.handle {
-                // The thread sent `Closed` as its last act, so it has exited; `join` returns
-                // immediately. If it somehow hasn't, detach rather than stall the frame loop.
-                if h.is_finished() {
-                    let _ = h.join();
-                }
+            if slot.handle.is_finished() {
+                let _ = slot.handle.join();
             }
         }
         self.overflow = !self.stash.is_empty();
@@ -497,7 +465,6 @@ impl WorkerRegistry {
     /// Drain worker events, at most `cap` (the rest stays queued). Returns the events plus whether
     /// more are waiting (drives `Session` wake scheduling).
     pub fn drain_capped(&mut self, cap: usize) -> (Vec<WorkerEvent>, bool) {
-        self.reap_finished();
         let mut out = Vec::new();
         while out.len() < cap {
             if let Some(ev) = self.stash.pop_front() {
@@ -533,34 +500,27 @@ impl WorkerRegistry {
     /// are detached (they exit on their own via the runaway budget / channel disconnect). Never
     /// deadlocks: no blocking join, no frame-loop involvement.
     pub fn shutdown(&mut self) {
+        if self.slots.is_empty() {
+            self.stash.clear();
+            while self.rx.try_recv().is_ok() {}
+            self.overflow = false;
+            return;
+        }
         for slot in self.slots.values() {
+            slot.cancel.store(true, Ordering::Relaxed);
             let _ = slot.cmd.send(WorkerCommand::Terminate);
         }
         let deadline = Instant::now() + SHUTDOWN_BUDGET;
-        loop {
-            for slot in self.slots.values_mut() {
-                if let Some(h) = slot.handle.take() {
-                    if h.is_finished() {
-                        let _ = h.join();
-                    } else {
-                        slot.handle = Some(h);
-                    }
-                }
+        while !self.slots.is_empty() && Instant::now() < deadline {
+            self.slots.retain(|_, slot| !slot.handle.is_finished());
+            if !self.slots.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            self.slots.retain(|_, s| s.handle.is_some());
-            // Drain any final events so `Closed` bookkeeping stays consistent for a later reuse.
-            while let Ok(ev) = self.rx.try_recv() {
-                if let WorkerEvent::Closed { worker } = ev {
-                    self.slots.remove(&worker);
-                }
-            }
-            if self.slots.is_empty() || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
         }
-        // Anything left is detached (its sender dies with the slot); it exits on its own.
         self.slots.clear();
+        self.stash.clear();
+        // Disconnect even late senders before this registry can be reused.
+        (self.tx, self.rx) = channel();
         self.overflow = false;
     }
 }
@@ -573,7 +533,9 @@ impl Default for WorkerRegistry {
 
 impl Drop for WorkerRegistry {
     fn drop(&mut self) {
-        self.shutdown();
+        if !self.slots.is_empty() {
+            self.shutdown();
+        }
     }
 }
 
@@ -621,6 +583,7 @@ struct WorkerHost {
     console: Vec<(String, String)>,
     start: Instant,
     network: bool,
+        lifetime: crate::lifetime::Lifetime,
     fetch_tx: Sender<WorkerFetch>,
     fetch_rx: Receiver<WorkerFetch>,
     immediate: Vec<WorkerFetch>,
@@ -637,6 +600,7 @@ impl WorkerHost {
             console: Vec::new(),
             start: Instant::now(),
             network,
+                        lifetime: Default::default(),
             fetch_tx,
             fetch_rx,
             immediate: Vec::new(),
@@ -760,7 +724,9 @@ impl WorkerHost {
             return;
         }
         let tx = self.fetch_tx.clone();
+        let lifetime = self.lifetime.token();
         std::thread::spawn(move || {
+            if lifetime.cancelled() { return; }
             let mut req = ureq::request(&method, &url).timeout(std::time::Duration::from_secs(60));
             for (k, v) in &headers {
                 req = req.set(k, v);
@@ -781,7 +747,7 @@ impl WorkerHost {
                     }
                     let mut buf = Vec::new();
                     use std::io::Read;
-                    match r.into_reader().take(64 * 1024 * 1024).read_to_end(&mut buf) {
+                    match lifetime.reader(r.into_reader()).take(64 * 1024 * 1024).read_to_end(&mut buf) {
                         Ok(_) => WorkerFetch {
                             id: fid,
                             status,
@@ -946,23 +912,23 @@ fn worker_main(
     source: String,
     is_module: bool,
     url: String,
-    modules: HashMap<String, String>,
+    modules: Arc<HashMap<String, String>>,
     network: bool,
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerCommand>,
+    cancel: Arc<AtomicBool>,
 ) {
-    let done = |tx: &Sender<WorkerEvent>| {
-        let _ = tx.send(WorkerEvent::Closed { worker: id });
-    };
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let host = Rc::new(RefCell::new(WorkerHost::new(id, network, tx.clone())));
-    let mut js = match QuickJsEngine::new(host.clone()) {
+    let mut js = match QuickJsEngine::with_cancellation(host.clone(), Some(cancel.clone())) {
         Ok(js) => js,
         Err(e) => {
             let _ = tx.send(WorkerEvent::Error {
                 worker: id,
                 message: format!("worker runtime init failed: {e}"),
             });
-            done(&tx);
             return;
         }
     };
@@ -974,10 +940,9 @@ fn worker_main(
             worker: id,
             message: format!("worker prelude failed: {e}"),
         });
-        done(&tx);
         return;
     }
-    for (name, src) in &modules {
+    for (name, src) in modules.iter() {
         js.add_module(name, src.clone());
     }
     // A stuck initial evaluation must not hang shutdown: it runs under the task budget.
@@ -1026,11 +991,11 @@ fn worker_main(
         }
     };
 
-    loop {
+    while !cancel.load(Ordering::Relaxed) {
         // 1. Incoming posts (non-blocking drain; each dispatch is its own budgeted task).
         let mut exit = false;
         loop {
-            if host.borrow().closed {
+            if cancel.load(Ordering::Relaxed) || host.borrow().closed {
                 exit = true;
                 break;
             }
@@ -1122,7 +1087,7 @@ fn worker_main(
                 }
                 let _ = worker_task(&mut js, |js| js.run_jobs());
                 flush_diagnostics(&mut js, &host);
-                if host.borrow().closed {
+                if cancel.load(Ordering::Relaxed) || host.borrow().closed {
                     break;
                 }
             }
@@ -1130,5 +1095,56 @@ fn worker_main(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
-    done(&tx);
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_running_worker_and_discard_queued_events_on_reuse() {
+        let mut reg = WorkerRegistry::new();
+        reg.set_modules(HashMap::from([(
+            "spin.js".into(),
+            "postMessage(1);postMessage(2);while(true){}".into(),
+        )]));
+        reg.spawn(1, "spin.js", "classic");
+        assert!(matches!(
+            reg.rx.recv_timeout(Duration::from_secs(5)),
+            Ok(WorkerEvent::Message { .. })
+        ));
+        let stopped = Arc::downgrade(&reg.slots[&1].cancel);
+        reg.stash.push_back(WorkerEvent::Closed { worker: 1 });
+        reg.shutdown();
+        assert!(
+            stopped.upgrade().is_none(),
+            "the thread must exit, not just detach"
+        );
+        assert!(!reg.alive());
+        assert!(reg.drain_capped(10).0.is_empty());
+    }
+
+    #[test]
+    fn final_message_precedes_exactly_one_closed_event() {
+        let mut reg = WorkerRegistry::new();
+        reg.set_modules(HashMap::from([(
+            "done.js".into(),
+            "postMessage(42); close()".into(),
+        )]));
+        reg.spawn(1, "done.js", "classic");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !reg.slots[&1].handle.is_finished() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (events, more) = reg.drain_capped(3);
+        assert!(!more);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                WorkerEvent::Message { .. },
+                WorkerEvent::Closed { worker: 1 }
+            ]
+        ));
+    }
 }

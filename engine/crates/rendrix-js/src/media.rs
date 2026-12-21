@@ -103,6 +103,8 @@ fn open_media(bytes: Vec<u8>) -> Result<LoadedMedia, (u16, String)> {
 }
 
 struct Entry {
+    #[cfg(not(target_arch = "wasm32"))]
+    lifetime: crate::lifetime::Lifetime,
     src: String,
     token: u32,
     ready_state: u8,
@@ -131,6 +133,8 @@ struct Entry {
 impl Entry {
     fn new(src: String, token: u32) -> Entry {
         Entry {
+            #[cfg(not(target_arch = "wasm32"))]
+            lifetime: Default::default(),
             src,
             token,
             ready_state: HAVE_NOTHING,
@@ -211,7 +215,7 @@ impl MediaRegistry {
 
     /// Whether anything is playing: the frame loop uses this to keep ticking.
     pub fn is_active(&self) -> bool {
-        self.entries.values().any(|e| e.player.as_ref().is_some_and(|p| !p.paused()))
+        !self.events.is_empty() || self.entries.values().any(|e| e.network_state == NETWORK_LOADING || e.player.as_ref().is_some_and(|p| !p.paused()))
     }
 
     fn queue(&mut self, node: NodeId, event: &'static str) {
@@ -226,6 +230,7 @@ impl MediaRegistry {
     /// Point the element at `src` (an empty string unloads it) and start loading.
     pub fn set_src(&mut self, node: NodeId, src: &str, engine: &Rc<RefCell<Engine>>, network_allowed: bool) {
         self.release(node);
+        engine.borrow_mut().clear_video_frame(node);
         let src = src.trim();
         if src.is_empty() {
             return;
@@ -269,8 +274,10 @@ impl MediaRegistry {
                 return;
             }
             let (url, tx) = (src.to_string(), self.tx.clone());
+            let lifetime = self.entries[&node].lifetime.token();
             std::thread::spawn(move || {
-                let result = fetch_and_open(&url);
+                if lifetime.cancelled() { return; }
+                let result = fetch_and_open(&url, &lifetime);
                 let _ = tx.send(Loaded { node, token, result });
             });
         }
@@ -522,6 +529,7 @@ impl MediaRegistry {
     /// Drop everything an element owns (its device stream and decode thread included).
     pub fn release(&mut self, node: NodeId) {
         if let Some(entry) = self.entries.remove(&node) {
+            self.events.retain(|(id, _)| *id != node);
             if let Some(pipeline) = entry.pipeline {
                 pipeline.stop();
             }
@@ -604,7 +612,7 @@ fn open_output(rate: u32, channels: u16) -> Result<Box<dyn AudioSink>, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch_and_open(url: &str) -> Result<LoadedMedia, (u16, String)> {
+fn fetch_and_open(url: &str, lifetime: &crate::lifetime::Token) -> Result<LoadedMedia, (u16, String)> {
     let response = ureq::get(url).timeout(Duration::from_secs(30)).call();
     let reader = match response {
         Ok(r) | Err(ureq::Error::Status(_, r)) => r,
@@ -616,7 +624,7 @@ fn fetch_and_open(url: &str) -> Result<LoadedMedia, (u16, String)> {
     }
     let mut bytes = Vec::new();
     use std::io::Read;
-    if let Err(e) = reader.into_reader().take(256 * 1024 * 1024).read_to_end(&mut bytes) {
+    if let Err(e) = lifetime.reader(reader.into_reader()).take(256 * 1024 * 1024).read_to_end(&mut bytes) {
         return Err((MEDIA_ERR_NETWORK, e.to_string()));
     }
     open_media(bytes)

@@ -239,13 +239,15 @@ fn install_mobile_fonts(db: &mut fontdb::Database) {
 
 /// Cache hit or full scan, in either case producing the same database `FontSystem::new()`
 /// would have. Runs on the loader thread; the result is plain data and crosses back safely.
-fn load_font_db(locale: &str) -> FontDbLoad {
+fn load_font_db(locale: &str, path: Option<&std::path::Path>) -> FontDbLoad {
     let start = std::time::Instant::now();
-    if let Some(db) = load_font_db_cache(locale) {
+    if let Some(db) = path.and_then(|p| load_font_db_cache(locale, p)) {
         return FontDbLoad { cache_hit: true, locale: locale.to_string(), db, elapsed_nanos: start.elapsed().as_nanos() as u64 };
     }
     let db = scan_font_db();
-    save_font_db_cache(locale, &db);
+    if let Some(path) = path {
+        save_font_db_cache(locale, &db, path);
+    }
     FontDbLoad { cache_hit: false, locale: locale.to_string(), db, elapsed_nanos: start.elapsed().as_nanos() as u64 }
 }
 
@@ -287,12 +289,17 @@ impl TextSystem {
     /// `Send`, so it is (re)built on the owning thread from the loaded database.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Self {
+        Self::with_font_cache(font_cache_location())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_font_cache(cache: Option<std::path::PathBuf>) -> Self {
         let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("rendrix-fontdb".into())
             .spawn(move || {
-                let load = load_font_db(&locale);
+                let load = load_font_db(&locale, cache.as_deref());
                 // A dropped receiver just means the TextSystem went away; the load is moot.
                 let _ = tx.send(load);
             })
@@ -314,7 +321,7 @@ impl TextSystem {
                 // The loader thread died (never expected). Fall back to a synchronous
                 // load so a font-DB failure can never take the engine down.
                 let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
-                load_font_db(&locale)
+                load_font_db(&locale, font_cache_location().as_deref())
             }
         };
         self.fonts = FontSystem::new_with_locale_and_db(load.locale, load.db);
@@ -1347,6 +1354,10 @@ fn font_cache_key() -> String {
     )
 }
 
+fn font_cache_location() -> Option<std::path::PathBuf> {
+    std::env::var_os("RENDRIX_NO_FONT_CACHE").is_none().then(font_cache_path)
+}
+
 fn font_cache_path() -> std::path::PathBuf {
     use std::path::PathBuf;
     if let Some(dir) = std::env::var_os("RENDRIX_CACHE_DIR") {
@@ -1462,10 +1473,7 @@ fn width_from_number(n: u16) -> Option<fontdb::Stretch> {
 
 /// Serialize the system-font metadata of `db` to the cache path (atomic write).
 /// File-backed faces only; in-memory faces are re-registered via `load_font`.
-fn save_font_db_cache(locale: &str, db: &fontdb::Database) {
-    if std::env::var_os("RENDRIX_NO_FONT_CACHE").is_some() {
-        return;
-    }
+fn save_font_db_cache(locale: &str, db: &fontdb::Database, path: &std::path::Path) {
     let mut out = Vec::with_capacity(64 * 1024);
     cache_write_u32(&mut out, FONT_CACHE_MAGIC);
     cache_write_u32(&mut out, FONT_CACHE_VERSION);
@@ -1509,26 +1517,33 @@ fn save_font_db_cache(locale: &str, db: &fontdb::Database) {
         cache_write_u16(&mut out, face.stretch.to_number());
         out.push(face.monospaced as u8);
     }
-    let path = font_cache_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // Atomic publish: readers never see a half-written cache.
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, &out).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    // Concurrent loaders may publish the same cache. Never write through
+    // another loader's temp name after it has been renamed into place.
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let written = file.write_all(&out);
+        drop(file);
+        if written.is_err() || std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
     }
 }
 
 /// Rebuild a `fontdb::Database` from the cache path. `None` on any miss,
 /// corruption, font change (size/mtime) or key mismatch: the caller falls back
 /// to a full system scan.
-fn load_font_db_cache(locale: &str) -> Option<fontdb::Database> {
+fn load_font_db_cache(locale: &str, path: &std::path::Path) -> Option<fontdb::Database> {
     // Mobile builds mix embedded faces with system ones, which the path-based cache cannot express.
-    if cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("RENDRIX_NO_FONT_CACHE").is_some() {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
         return None;
     }
-    let data = std::fs::read(font_cache_path()).ok()?;
+    let data = std::fs::read(path).ok()?;
     let mut r = CacheReader { data: &data, pos: 0 };
     if r.u32()? != FONT_CACHE_MAGIC || r.u32()? != FONT_CACHE_VERSION {
         return None;
@@ -2172,45 +2187,27 @@ mod tests {
         let _ = super::last_font_db_cache_hit();
     }
 
-    /// Isolate the font-DB cache in a fresh temp dir; restores the env after.
-    /// A process-wide lock serializes the cache tests against each other because
-    /// `RENDRIX_CACHE_DIR` is process-global (other tests using `TextSystem::new`
-    /// concurrently are unaffected: they just full-scan or hit a valid cache).
-    static FONT_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    fn with_font_cache_dir(f: impl FnOnce()) {
-        let _guard = FONT_CACHE_LOCK.lock().unwrap();
+    fn with_font_cache_dir(f: impl FnOnce(std::path::PathBuf)) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!("rendrix-fontcache-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
-        let prev_dir = std::env::var_os("RENDRIX_CACHE_DIR");
-        let prev_off = std::env::var_os("RENDRIX_NO_FONT_CACHE");
-        std::env::set_var("RENDRIX_CACHE_DIR", &dir);
-        std::env::remove_var("RENDRIX_NO_FONT_CACHE");
-        f();
-        if let Some(v) = prev_dir {
-            std::env::set_var("RENDRIX_CACHE_DIR", v);
-        } else {
-            std::env::remove_var("RENDRIX_CACHE_DIR");
-        }
-        if let Some(v) = prev_off {
-            std::env::set_var("RENDRIX_NO_FONT_CACHE", v);
-        }
+        f(dir.join("fontdb-v1.cache"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn font_db_cache_roundtrip_preserves_faces() {
-        with_font_cache_dir(|| {
+        with_font_cache_dir(|path| {
             let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
             // Cold: no cache file yet.
-            assert!(load_font_db_cache(&locale).is_none(), "miss on empty dir");
+            assert!(load_font_db_cache(&locale, &path).is_none(), "miss on empty dir");
             // A full scan populates the cache as a side effect. The DB loads on a
             // background thread now, so join it before asserting on the file.
-            let mut sys = TextSystem::new();
+            let mut sys = TextSystem::with_font_cache(Some(path.clone()));
             let _ = sys.fonts();
-            assert!(font_cache_path().is_file(), "scan writes the cache");
-            let db = load_font_db_cache(&locale).expect("roundtrip hit");
+            assert!(path.is_file(), "scan writes the cache");
+            let db = load_font_db_cache(&locale, &path).expect("roundtrip hit");
             let (mut a, mut b): (Vec<_>, Vec<_>) =
                 (sys.fonts().db().faces().collect(), db.faces().collect());
             assert_eq!(a.len(), b.len(), "no faces lost");
@@ -2232,7 +2229,7 @@ mod tests {
                 }
             }
             // A cache-built system resolves the same families as a scanned one.
-            let mut cached = TextSystem::new();
+            let mut cached = TextSystem::with_font_cache(Some(path.clone()));
             let _ = cached.fonts();
             assert_eq!(cached.installed, sys.installed, "same installed-family set");
         });
@@ -2240,32 +2237,31 @@ mod tests {
 
     #[test]
     fn font_db_cache_rejects_garbage_and_tampering() {
-        with_font_cache_dir(|| {
+        with_font_cache_dir(|path| {
             let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
-            let path = font_cache_path();
             // Garbage bytes.
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             std::fs::write(&path, b"definitely not a font cache").unwrap();
-            assert!(load_font_db_cache(&locale).is_none(), "garbage rejected");
+            assert!(load_font_db_cache(&locale, &path).is_none(), "garbage rejected");
             // Truncated magic.
             std::fs::write(&path, &FONT_CACHE_MAGIC.to_le_bytes()[..2]).unwrap();
-            assert!(load_font_db_cache(&locale).is_none(), "truncation rejected");
+            assert!(load_font_db_cache(&locale, &path).is_none(), "truncation rejected");
             // Valid cache, then tampered: wrong locale, trailing bytes, truncation.
             // The scan (and cache write) happen on the loader thread; join it first.
-            let mut _sys = TextSystem::new();
+            let mut _sys = TextSystem::with_font_cache(Some(path.clone()));
             let _ = _sys.fonts();
-            assert!(load_font_db_cache(&locale).is_some());
-            assert!(load_font_db_cache("xx-OTHER-LOCALE-xx").is_none(), "locale-keyed");
+            assert!(load_font_db_cache(&locale, &path).is_some());
+            assert!(load_font_db_cache("xx-OTHER-LOCALE-xx", &path).is_none(), "locale-keyed");
             let mut bytes = std::fs::read(&path).unwrap();
             bytes.push(0xAA);
             std::fs::write(&path, &bytes).unwrap();
-            assert!(load_font_db_cache(&locale).is_none(), "trailing bytes rejected");
+            assert!(load_font_db_cache(&locale, &path).is_none(), "trailing bytes rejected");
             bytes.pop();
             bytes.pop();
             std::fs::write(&path, &bytes).unwrap();
-            assert!(load_font_db_cache(&locale).is_none(), "truncation rejected");
+            assert!(load_font_db_cache(&locale, &path).is_none(), "truncation rejected");
             // Oversized family count guard.
             assert!(language_from_disc(205).is_none(), "out-of-range language rejected");
             assert!(language_from_disc(u32::MAX).is_none());

@@ -1133,8 +1133,13 @@ function failWs(ws, e) {
 let workerSeq = 1;
 const pendingWorkers = new Map();
 const workerFreeIds = [];
-const workerOutbox = [];
-function __rendrix_workerTakeOutbox() { const q = workerOutbox.slice(); workerOutbox.length = 0; return q; }
+let workerOutbox = [];
+function __rendrix_workerTakeOutbox() {
+  if (!workerOutbox.length) return null;
+  const q = workerOutbox;
+  workerOutbox = [];
+  return q;
+}
 function __wEncode(v) {
   function enc(x) {
     if (x === undefined) return { $t: 'undef' };
@@ -1215,6 +1220,7 @@ class Worker extends EventTarget {
     Object.defineProperty(this, '_wid', { value: id });
     this._terminated = false;
     pendingWorkers.set(id, this);
+    if (!workerOutbox.length) N('raf_request');
     workerOutbox.push(['create', id, spec, type]);
   }
   postMessage(data, transfer) {
@@ -1222,11 +1228,13 @@ class Worker extends EventTarget {
     let json;
     try { json = __wEncode(data); }
     catch (e) { throw e instanceof DOMException ? e : new DOMException('The object could not be cloned.', 'DataCloneError'); }
+    if (!workerOutbox.length) N('raf_request');
     workerOutbox.push(['post', this._wid, json]);
   }
   terminate() {
     if (this._terminated) return;
     this._terminated = true;
+    if (!workerOutbox.length) N('raf_request');
     workerOutbox.push(['terminate', this._wid]);
   }
 }
@@ -1251,7 +1259,12 @@ function __rendrix_workerError(id, message) {
   w.dispatchEvent(new ErrorEvent('error', { message: String(message) }));
 }
 function __rendrix_workerClosed(id) {
-  if (pendingWorkers.has(id)) { pendingWorkers.delete(id); workerFreeIds.push(id); }
+  const worker = pendingWorkers.get(id);
+  if (!worker) return;
+  // A script may retain a self-closed worker after its id is recycled.
+  worker._terminated = true;
+  pendingWorkers.delete(id);
+  workerFreeIds.push(id);
 }
 global.__rendrix_workerTakeOutbox = __rendrix_workerTakeOutbox;
 global.__rendrix_workerDeliver = __rendrix_workerDeliver;

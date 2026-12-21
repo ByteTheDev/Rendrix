@@ -180,6 +180,7 @@ impl DevtoolsServer {
     pub fn start(port: u16, app_name: &str, app_title: &str) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .map_err(|e| format!("devtools server failed to bind 127.0.0.1:{port}: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -837,9 +838,8 @@ impl Drop for DevtoolsServer {
         for client in self.clients.values() {
             let _ = client.tx.send(WsOut::Close);
         }
-        // Wake the blocking `accept()` immediately.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(50));
         if let Some(h) = self.listener_thread.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
     }
@@ -1140,16 +1140,31 @@ fn overlay_state(session: &mut Session) -> Value {
 // ----- HTTP discovery + RFC 6455 WebSocket transport -------------------------------------------
 
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
-    for incoming in listener.incoming() {
-        if shared.shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        let Ok(stream) = incoming else { continue };
+    // The listener owns all connection threads, including clients that have
+    // only sent part of an HTTP handshake and never reached the session pump.
+    let mut connections: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
+    while !shared.shutdown.load(Ordering::Acquire) {
+        connections.retain(|(_, handle)| !handle.is_finished());
+        let Ok((stream, _)) = listener.accept() else {
+            thread::park_timeout(Duration::from_millis(10));
+            continue;
+        };
+        let Ok(socket) = stream.try_clone() else { continue };
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
         let shared = shared.clone();
-        let _ = thread::Builder::new()
+        if let Ok(handle) = thread::Builder::new()
             .name("rendrix-devtools-conn".into())
-            .spawn(move || handle_connection(stream, shared));
+            .spawn(move || handle_connection(stream, shared))
+        {
+            connections.push((socket, handle));
+        }
+    }
+    for (socket, _) in &connections {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
+    for (_, handle) in connections {
+        let _ = handle.join();
     }
 }
 

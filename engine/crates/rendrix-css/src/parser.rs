@@ -5,7 +5,6 @@ use crate::selector::{split_top_level, Selector};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,19 +94,16 @@ impl Stylesheet {
     }
 }
 
-/// P2: parse-once cache keyed by content hash. `refresh_rules` used to re-tokenise every
+/// P2: parse-once cache keyed by source text. `refresh_rules` used to re-tokenise every
 /// stylesheet on every resize; now unchanged sheets are parsed once and only the cheap
 /// `RuleSet` filter is rebuilt under the new `MediaContext`.
 pub fn parse_cached(source: &str) -> Arc<Stylesheet> {
     thread_local! {
-        static CACHE: RefCell<HashMap<u64, Arc<Stylesheet>>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<Box<str>, Arc<Stylesheet>>> = RefCell::new(HashMap::new());
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut h);
-    let key = h.finish();
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(hit) = c.get(&key) {
+        if let Some(hit) = c.get(source) {
             return hit.clone();
         }
         // Bounded: drop the whole generation if it grows without bound (e.g. HMR churn).
@@ -115,7 +111,7 @@ pub fn parse_cached(source: &str) -> Arc<Stylesheet> {
             c.clear();
         }
         let sheet = Arc::new(Stylesheet::parse(source));
-        c.insert(key, sheet.clone());
+        c.insert(source.into(), sheet.clone());
         sheet
     })
 }

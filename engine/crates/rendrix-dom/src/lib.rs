@@ -158,7 +158,6 @@ pub struct Document {
     record_mutations: bool,
     mutations: Vec<MutationRecord>,
     freed: Vec<NodeId>,
-    gc_pending: bool,
     /// Nodes that may root an unreferenced detached tree: every node that was created, detached or
     /// released since the last sweep. A detached tree can only become garbage through one of those
     /// three events, so `collect_garbage` inspects the trees holding these nodes instead of marking
@@ -271,7 +270,6 @@ impl Document {
             record_mutations: false,
             mutations: Vec::new(),
             freed: Vec::new(),
-            gc_pending: false,
             gc_candidates: Vec::new(),
             has_aria_modal: false,
             has_canvas: false,
@@ -325,6 +323,17 @@ impl Document {
         };
         self.note_gc_candidate(id);
         id
+    }
+
+    // A released wrapper or a subtree being moved away may have been the
+    // last reference keeping an entire detached tree alive.
+    fn note_detached_root(&mut self, mut id: NodeId) {
+        while let Some(parent) = self.nodes[id as usize].parent {
+            id = parent;
+        }
+        if id != self.root {
+            self.note_gc_candidate(id);
+        }
     }
 
     fn note_gc_candidate(&mut self, id: NodeId) {
@@ -579,6 +588,9 @@ impl Document {
         n.prev = None;
         n.next = None;
         self.note_gc_candidate(id);
+        if let Some(parent) = parent {
+            self.note_detached_root(parent);
+        }
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<NodeId, DomError> {
@@ -694,7 +706,6 @@ impl Document {
         self.dirty.layout = true;
         self.dirty.structure = true;
         self.version += 1;
-        self.gc_pending = true;
         Ok(child)
     }
 
@@ -1168,31 +1179,25 @@ impl Document {
     pub fn release(&mut self, id: NodeId) {
         if let Some(n) = self.nodes.get_mut(id as usize) {
             n.refs = n.refs.saturating_sub(1);
-            self.note_gc_candidate(id);
+            if n.refs == 0 {
+                self.note_detached_root(id);
+            }
         }
-        self.gc_pending = true;
     }
 
     /// Free detached subtrees that no JS wrapper can reach. Returns freed ids (caches must drop them).
     pub fn collect_garbage(&mut self) -> Vec<NodeId> {
-        if !self.gc_pending {
+        // The queue itself is the pending flag. A newly created orphan may
+        // never receive a detach or release event. Attached candidates can be
+        // skipped in O(1) because unlink and release enqueue the affected roots.
+        if self.gc_candidates.is_empty() {
             return Vec::new();
         }
-        self.gc_pending = false;
-        // Every unreferenced detached tree holds a node that was created, detached or released
-        // since it was last found alive, so only the trees of those candidates need a look.
         let candidates = std::mem::take(&mut self.gc_candidates);
         let mut seen: HashSet<NodeId> = HashSet::new();
         let mut freed = Vec::new();
-        for c in candidates {
-            if !self.nodes.get(c as usize).is_some_and(|n| !matches!(n.kind, NodeKind::Free)) {
-                continue;
-            }
-            let mut id = c;
-            while let Some(p) = self.nodes[id as usize].parent {
-                id = p;
-            }
-            if id == self.root || !seen.insert(id) {
+        for id in candidates {
+            if id == self.root || !self.is_alive(id) || self.node(id).parent.is_some() || !seen.insert(id) {
                 continue;
             }
             // `id` is the root of a detached tree.
@@ -1451,6 +1456,21 @@ mod tests {
         assert!(!d.is_alive(dropped) && d.is_alive(kept));
         let reused = el(&mut d, "p");
         assert!(freed.contains(&reused), "freed slots are reused");
+    }
+
+    #[test]
+    fn a_detached_parent_loses_its_last_reference_when_a_child_moves() {
+        let mut d = Document::new();
+        let parent = d.create_element("div");
+        let child = d.create_element("button");
+        d.append_child(parent, child).unwrap();
+        d.retain(child);
+        assert!(d.collect_garbage().is_empty());
+        d.append_child(d.body().unwrap(), child).unwrap();
+        assert_eq!(d.collect_garbage(), vec![parent]);
+        assert!(d.is_alive(child));
+        let orphan = d.create_element("canvas");
+        assert_eq!(d.collect_garbage(), vec![orphan]);
     }
 
     #[test]

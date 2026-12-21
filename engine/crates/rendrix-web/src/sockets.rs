@@ -29,6 +29,17 @@ struct Socket {
     listeners: Vec<Closure<dyn FnMut(web_sys::Event)>>,
 }
 
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.live.set(false);
+        self.ws.set_onopen(None);
+        self.ws.set_onmessage(None);
+        self.ws.set_onclose(None);
+        self.ws.set_onerror(None);
+        let _ = self.ws.close();
+    }
+}
+
 #[derive(Default)]
 pub struct WebSockets {
     sockets: RefCell<HashMap<u32, Socket>>,
@@ -50,13 +61,7 @@ impl WebSockets {
     pub fn reap(&self) {
         let ids: Vec<u32> = std::mem::take(&mut *self.reap.borrow_mut());
         for id in ids {
-            if let Some(mut socket) = self.sockets.borrow_mut().remove(&id) {
-                socket.ws.set_onopen(None);
-                socket.ws.set_onmessage(None);
-                socket.ws.set_onclose(None);
-                socket.ws.set_onerror(None);
-                // Dropping `listeners` here frees the closures (and the `Sender` each holds).
-            }
+            self.sockets.borrow_mut().remove(&id);
         }
     }
 }
@@ -93,7 +98,7 @@ impl SocketBackend for WebSockets {
             })
         };
         let message = {
-            let (events, live) = (events.clone(), live.clone());
+            let (events, live, reap) = (events.clone(), live.clone(), self.reap.clone());
             Closure::<dyn FnMut(web_sys::Event)>::new(move |e: web_sys::Event| {
                 if !live.get() {
                     return;
@@ -111,6 +116,7 @@ impl SocketBackend for WebSockets {
                     let _ = blob;
                     emit(&events, id, TAG_WS_ERROR, 1006, b"binary messages must arrive as ArrayBuffer".to_vec(), true);
                     live.set(false);
+                    reap.borrow_mut().push(id);
                 }
             })
         };

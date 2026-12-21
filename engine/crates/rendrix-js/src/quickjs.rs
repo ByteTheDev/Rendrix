@@ -107,6 +107,13 @@ fn install_native<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<dyn Host>>) -> QResult<(
 
 impl QuickJsEngine {
     pub fn new(host: Rc<RefCell<dyn Host>>) -> Result<QuickJsEngine, JsError> {
+        Self::with_cancellation(host, None)
+    }
+
+    pub(crate) fn with_cancellation(
+        host: Rc<RefCell<dyn Host>>,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<QuickJsEngine, JsError> {
         let rt = Runtime::new().map_err(|e| JsError { message: e.to_string(), stack: None })?;
         rt.set_memory_limit(1024 * 1024 * 1024);
         rt.set_max_stack_size(2 * 1024 * 1024);
@@ -118,6 +125,9 @@ impl QuickJsEngine {
             let deadline = deadline.clone();
             let interrupted = interrupted.clone();
             rt.set_interrupt_handler(Some(Box::new(move || {
+                if cancel.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return true;
+                }
                 let expired = match *deadline.borrow() {
                     Some(t) => Instant::now() >= t,
                     None => false,

@@ -541,3 +541,91 @@ fn session_cookie_jar_round_trip() {
     assert_eq!(eval(&mut s, "first"), "no-cookie:first");
     assert!(eval(&mut s, "second").contains("session=abc123"), "{}", eval(&mut s, "second"));
 }
+
+#[test]
+fn concurrent_window_sessions_release_contexts_and_scene_snapshots() {
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            scope.spawn(move || {
+                let b = bundle(
+                    "<button id=b>focus</button><canvas id=c width=16 height=16></canvas>",
+                    "",
+                );
+                for cycle in 0..10 {
+                    let mut s = Session::new_in_memory(
+                        &b,
+                        Box::new(MemoryClipboard::default()),
+                        (80., 80., 1.),
+                    )
+                    .unwrap();
+                    let marker = thread * 10 + cycle;
+                    s.js.run_script(
+                        "setup",
+                        &format!(
+                            r#"
+                        globalThis.marker = {marker};
+                        const button = document.getElementById('b');
+                        button.addEventListener('click', () => marker++);
+                        button.focus();
+                        button.click();
+                        setTimeout(() => marker += 100, 0);
+                        setInterval(() => marker++, 60000);
+                        RendrixScene.createScene('c', Rendrix3D.createBoxScene({{}}));
+                    "#
+                        ),
+                    )
+                    .unwrap();
+                    s.frame();
+                    assert_eq!(eval(&mut s, "marker"), (marker + 101).to_string());
+                    assert_eq!(eval(&mut s, "document.activeElement.id"), "b");
+                    let engine = std::rc::Rc::downgrade(&s.engine);
+                    let host = std::rc::Rc::downgrade(&s.js.host);
+                    let scenes = std::sync::Arc::downgrade(
+                        s.engine.borrow().display_list().scenes.as_ref().unwrap(),
+                    );
+                    drop(s);
+                    assert!(host.upgrade().is_none() && engine.upgrade().is_none());
+                    assert!(scenes.upgrade().is_none());
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn repeated_secondary_windows_cannot_replace_primary_scene() {
+    let b = bundle(
+        "<style>body{margin:0}canvas{display:block;width:64px;height:64px}</style><canvas id=c data-3d width=64 height=64></canvas>",
+        "",
+    );
+    if rendrix_gfx::GpuContext::headless().is_err() {
+        return;
+    }
+    let mut primary = Headless::new(&b, (64, 64), 1.).unwrap();
+    primary
+        .session
+        .js
+        .run_script(
+            "primary",
+            "RendrixScene.createScene('c', Rendrix3D.createBoxScene({color:[1,0,0,1]}));",
+        )
+        .unwrap();
+    let red = primary.screenshot().pixel(32, 32);
+    assert!(red[0] > red[2]);
+    for _ in 0..3 {
+        let mut child = primary.open_secondary(&b).unwrap();
+        child
+            .session
+            .js
+            .run_script(
+                "child",
+                "RendrixScene.createScene('c', Rendrix3D.createBoxScene({color:[0,0,1,1]}));",
+            )
+            .unwrap();
+        let blue = child.screenshot().pixel(32, 32);
+        assert!(blue[2] > blue[0]);
+        assert_eq!(primary.screenshot().pixel(32, 32), red);
+        drop(child);
+        assert_eq!(primary.screenshot().pixel(32, 32), red);
+    }
+}

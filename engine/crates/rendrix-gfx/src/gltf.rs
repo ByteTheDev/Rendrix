@@ -28,7 +28,7 @@ use std::collections::HashMap;
 /// Texture ids for glTF images start here, well clear of ids script stages by hand.
 pub const TEXTURE_ID_BASE: u32 = 1_000_000;
 
-/// One decoded texture ready for `scene3d::set_scene_texture`.
+/// One decoded texture ready for `SceneStore::set_scene_texture`.
 #[derive(Debug)]
 pub struct StagedTexture {
     pub id: u32,

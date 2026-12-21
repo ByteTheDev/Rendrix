@@ -1,35 +1,7 @@
 //! Native Canvas 2D operations (A3, approved subset).
 //!
-//! This module owns **all** canvas native code so `host.rs` stays untouched: the main agent
-//! wires one dispatch arm (see below) plus `pub mod canvas_ops;` in `lib.rs`. Canvas bitmaps
-//! live in `rendrix_gfx::canvas`, keyed by hosting document, so every window keeps its own
-//! pixels with no changes to `DomHost` or `Engine`.
-//!
-//! ## Wiring snippet for `host.rs` (`DomHost::call`, before the `other =>` arm)
-//! ```ignore
-//! op if op.starts_with("canvas_") => match crate::canvas_ops::canvas_op(self, op, a) {
-//!     Some(r) => r?,
-//!     None => return Err(format!("unknown native operation '{op}'")),
-//! },
-//! ```
-//! ## Wiring snippet for `lib.rs`
-//! ```ignore
-//! pub mod canvas_ops;
-//! ```
-//! ## Wiring snippet for the frame shell (`window.rs` redraw + `headless.rs` screenshot,
-//! ## after the `take_image_uploads` loop)
-//! ```ignore
-//! for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
-//!     if up.rgba.is_empty() { state.renderer.remove_canvas(up.node); continue; }
-//!     match up.dirty {
-//!         // Dirty-region re-upload when cheap, full upload otherwise.
-//!         Some(r) if r[2] * r[3] * 2 < up.width * up.height => {
-//!             state.renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r)
-//!         }
-//!         _ => state.renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
-//!     }
-//! }
-//! ```
+//! The engine owns canvas bitmaps and the JS host owns its Path2D handles.
+//! Each frame driver drains only its own engine's dirty bitmaps.
 
 use crate::engine_trait::Val;
 use crate::host::{base64_decode, base64_encode, DomHost};
@@ -150,7 +122,7 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
             if pid == 0 {
                 with(host, n, 0, 0, |c| c.fill())?;
             } else {
-                with(host, n, 0, 0, |c| c.fill_with(pid, evenodd))??;
+                with(host, n, 0, 0, |c| c.fill_with(&host.paths.borrow(), pid, evenodd))??;
             }
             touch(host, n);
             Ok(Val::Undefined)
@@ -161,7 +133,7 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
             if pid == 0 {
                 with(host, n, 0, 0, |c| c.stroke())?;
             } else {
-                with(host, n, 0, 0, |c| c.stroke_with(pid))??;
+                with(host, n, 0, 0, |c| c.stroke_with(&host.paths.borrow(), pid))??;
             }
             touch(host, n);
             Ok(Val::Undefined)
@@ -173,7 +145,7 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
             if pid == 0 {
                 with(host, n, 0, 0, |c| c.clip())?;
             } else {
-                with(host, n, 0, 0, |c| c.clip_with(pid, evenodd))??;
+                with(host, n, 0, 0, |c| c.clip_with(&host.paths.borrow(), pid, evenodd))??;
             }
             Ok(Val::Undefined)
         }
@@ -251,7 +223,7 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
         }
         "canvas_get_composite" => {
             let n = node(args, 0)?;
-            let name = canvas::read_canvas(doc_key(host), n, |c| c.map(|c| c.composite().as_str()).unwrap_or("source-over"));
+            let name = host.engine.borrow().canvases.read_canvas(n, |c| c.map(|c| c.composite().as_str()).unwrap_or("source-over"));
             Ok(Val::Str(name.to_string()))
         }
         "canvas_set_shadow_color" => {
@@ -305,49 +277,49 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
             let n = node(args, 0)?;
             Ok(Val::Str(measure_text(host, n, &str_of(args, 1))?))
         }
-        "canvas_path_create" => Ok(Val::Num(canvas::path_create() as f64)),
+        "canvas_path_create" => Ok(Val::Num(host.paths.borrow_mut().path_create() as f64)),
         "canvas_path_clone" => {
             let src = args.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            canvas::path_clone(src)
+            host.paths.borrow_mut().path_clone(src)
                 .map(|id| Val::Num(id as f64))
                 .ok_or_else(|| "InvalidStateError: unknown Path2D".to_string())
         }
         "canvas_path_drop" => {
             let id = args.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            canvas::path_drop(id);
+            host.paths.borrow_mut().path_drop(id);
             Ok(Val::Undefined)
         }
         "canvas_path_move_to" => {
             let id = args.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            if !canvas::path_move_to(id, num(args, 1), num(args, 2)) {
+            if !host.paths.borrow_mut().path_move_to(id, num(args, 1), num(args, 2)) {
                 return Err("InvalidStateError: unknown Path2D".to_string());
             }
             Ok(Val::Undefined)
         }
         "canvas_path_line_to" => {
             let id = args.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            if !canvas::path_line_to(id, num(args, 1), num(args, 2)) {
+            if !host.paths.borrow_mut().path_line_to(id, num(args, 1), num(args, 2)) {
                 return Err("InvalidStateError: unknown Path2D".to_string());
             }
             Ok(Val::Undefined)
         }
         "canvas_path_rect" => {
             let id = args.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            if !canvas::path_rect(id, num(args, 1), num(args, 2), num(args, 3), num(args, 4)) {
+            if !host.paths.borrow_mut().path_rect(id, num(args, 1), num(args, 2), num(args, 3), num(args, 4)) {
                 return Err("InvalidStateError: unknown Path2D".to_string());
             }
             Ok(Val::Undefined)
         }
         "canvas_path_close" => {
             let id = args.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            if !canvas::path_close(id) {
+            if !host.paths.borrow_mut().path_close(id) {
                 return Err("InvalidStateError: unknown Path2D".to_string());
             }
             Ok(Val::Undefined)
         }
         "canvas_path_arc" => {
             let id = args.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            let known = canvas::path_arc(
+            let known = host.paths.borrow_mut().path_arc(
                 id,
                 num(args, 1),
                 num(args, 2),
@@ -363,7 +335,7 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
         }
         "canvas_path_ellipse" => {
             let id = args.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            let known = canvas::path_ellipse(
+            let known = host.paths.borrow_mut().path_ellipse(
                 id,
                 num(args, 1),
                 num(args, 2),
@@ -397,7 +369,7 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
                 return Err("IndexSizeError: getImageData dimensions must be positive".to_string());
             }
             let (w, h) = (w as u32, h as u32);
-            let data = canvas::read_canvas(doc_key(host), n, |c| {
+            let data = host.engine.borrow().canvases.read_canvas(n, |c| {
                 c.map(|c| c.get_data(x, y, w, h))
                     .unwrap_or_else(|| vec![0u8; (w * h * 4) as usize])
             });
@@ -422,7 +394,7 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
         }
         "canvas_data_url" => {
             let n = node(args, 0)?;
-            let url = canvas::read_canvas(doc_key(host), n, |c| {
+            let url = host.engine.borrow().canvases.read_canvas(n, |c| {
                 match c.and_then(|c| c.to_png_bytes()) {
                     Some(png) => format!("data:image/png;base64,{}", base64_encode(&png)),
                     None => "data:,".to_string(),
@@ -467,12 +439,6 @@ fn m6(args: &[Val], i: usize) -> [f32; 6] {
     ]
 }
 
-/// The hosting document's address: stable for the engine's lifetime, identical from `DomHost`
-/// and from `paint.rs`, so bitmaps and the pending set never cross windows.
-pub fn doc_key(host: &DomHost) -> usize {
-    (&host.engine.borrow().doc as *const rendrix_dom::Document) as usize
-}
-
 /// Attribute size: `width`/`height` content attributes, defaults 300×150, negatives clamp to 0,
 /// anything huge clamps to `MAX_CANVAS_DIM` (the attribute itself is untouched).
 fn attr_dim(host: &DomHost, n: u32, name: &str, def: f32) -> u32 {
@@ -489,18 +455,12 @@ fn attr_dim(host: &DomHost, n: u32, name: &str, def: f32) -> u32 {
 }
 
 /// Create/reconcile the bitmap (attribute changes via `setAttribute` resize here, per spec the
-/// bitmap clears on resize) and prune bitmaps of dead nodes.
+/// bitmap clears on resize).
 fn ensure(host: &DomHost, n: u32) {
-    let key = doc_key(host);
-    let (w, h) = {
-        let e = host.engine.borrow();
-        (
-            attr_dim_inner(&e, n, "width", 300.0),
-            attr_dim_inner(&e, n, "height", 150.0),
-        )
-    };
-    canvas::with_canvas(key, n, w, h, |_| {});
-    canvas::prune(key, |m| host.engine.borrow().doc.is_alive(m));
+    let e = host.engine.borrow();
+    let w = attr_dim_inner(&e, n, "width", 300.0);
+    let h = attr_dim_inner(&e, n, "height", 150.0);
+    e.canvases.with_canvas(n, w, h, |_| {});
 }
 
 fn attr_dim_inner(e: &rendrix_core::Engine, n: u32, name: &str, def: f32) -> u32 {
@@ -523,27 +483,21 @@ fn with<R>(
     _h: u32,
     f: impl FnOnce(&mut Canvas2D) -> R,
 ) -> Result<R, String> {
-    let key = doc_key(host);
-    {
-        let e = host.engine.borrow();
-        if !e.doc.is_alive(n) || e.doc.tag(n) != Some("canvas") {
-            return Err("InvalidStateError: canvas element is not in the document".to_string());
-        }
-        let (w, h) = (
-            attr_dim_inner(&e, n, "width", 300.0),
-            attr_dim_inner(&e, n, "height", 150.0),
-        );
-        drop(e);
-        Ok(canvas::with_canvas(key, n, w, h, f))
+    let e = host.engine.borrow();
+    if !e.doc.is_alive(n) || e.doc.tag(n) != Some("canvas") {
+        return Err("InvalidStateError: canvas element is not in the document".to_string());
     }
+    let w = attr_dim_inner(&e, n, "width", 300.0);
+    let h = attr_dim_inner(&e, n, "height", 150.0);
+    Ok(e.canvases.with_canvas(n, w, h, f))
 }
 
 /// Invalidation for a canvas draw: only the canvas element is marked (pending set), plus the
 /// global `paint` flag so `Engine::update` repaints **without** restyle or relayout.
 fn touch(host: &DomHost, n: u32) {
-    let key = doc_key(host);
-    canvas::mark_dirty(key, n);
-    host.engine.borrow_mut().doc.dirty.paint = true;
+    let mut engine = host.engine.borrow_mut();
+    engine.canvases.mark_dirty(n);
+    engine.doc.dirty.paint = true;
 }
 
 fn paint_of(json: String) -> Result<Paint, String> {
@@ -798,9 +752,8 @@ fn draw_image(host: &DomHost, n: u32, src_json: &str, args: &[Val]) -> Result<()
     if sw == 0.0 || sh == 0.0 {
         return Ok(());
     }
-    let key = doc_key(host);
     if let Some(src_id) = v.get("canvas").and_then(|x| x.as_f64()).map(|x| x as u32) {
-        let bits = canvas::read_canvas(key, src_id, |c| c.map(|c| (c.pixels().to_vec(), c.size())));
+        let bits = host.engine.borrow().canvases.read_canvas(src_id, |c| c.map(|c| (c.pixels().to_vec(), c.size())));
         let Some((bits, (sw_full, sh_full))) = bits else {
             return Ok(());
         };
@@ -851,66 +804,35 @@ fn draw_image(host: &DomHost, n: u32, src_json: &str, args: &[Val]) -> Result<()
     Err("SyntaxError: invalid drawImage source".to_string())
 }
 
-/// One upload per canvas with undischarged pixels (clears dirty flags). The frame shell drains
-/// this after `Engine::update` and feeds `Renderer::{upload_canvas, update_canvas_region}`.
-pub struct CanvasUpload {
-    pub node: u32,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-    pub dirty: Option<[u32; 4]>,
-}
+pub use rendrix_gfx::canvas::CanvasUpload;
 
 pub fn take_canvas_uploads(engine: &rendrix_core::Engine) -> Vec<CanvasUpload> {
-    let key = (&engine.doc as *const rendrix_dom::Document) as usize;
-    // The canvas and scene stores are process-global and keyed by document
-    // address. A fresh Engine can reuse a freed one's address, so drop entries
-    // for nodes that are not live canvases in THIS document first: otherwise a
-    // stale dirty bitmap — or a stale scene repainting one — from an earlier
-    // document uploads here as a phantom extra upload. Observed as a flaky
-    // `first.len() == 2` with a single <canvas> on macOS CI.
-    let live_canvas = |n: u32| engine.doc.is_alive(n) && engine.doc.tag(n) == Some("canvas");
-    canvas::prune(key, live_canvas);
-    crate::scene3d::prune_stale(key, live_canvas);
-    // 3D scenes render into their canvas bitmaps first, so the drain below uploads 3D
-    // content through the existing canvas texture path (windowed + headless screenshots).
+    if !engine.doc.has_canvas {
+        return Vec::new();
+    }
     crate::scene3d::flush_scenes(engine);
     // Reconcile attribute sizes first (a `setAttribute('width',…)` without a JS setter call
     // still resizes + clears the bitmap, per spec). A size change marks the whole bitmap so
     // the recreated GPU target is refreshed even with no further draws.
     for (n, w, h) in doc_canvases(engine) {
-        let changed = canvas::read_canvas(key, n, |c| {
+        let changed = engine.canvases.read_canvas(n, |c| {
             c.map(|c| c.size() != (w, h)).unwrap_or(w != 0 && h != 0)
         });
-        canvas::with_canvas(key, n, w, h, |_| {});
+        engine.canvases.with_canvas(n, w, h, |_| {});
         if changed {
-            canvas::with_canvas(key, n, w, h, |c| c.mark_full());
+            engine.canvases.with_canvas(n, w, h, |c| c.mark_full());
         }
     }
-    canvas::take_uploads(key)
-        .into_iter()
-        .map(|u| CanvasUpload {
-            node: u.node,
-            width: u.width,
-            height: u.height,
-            rgba: u.rgba,
-            dirty: u.dirty,
-        })
-        .collect()
+    engine.canvases.take_uploads()
 }
 
-fn doc_canvases(engine: &rendrix_core::Engine) -> Vec<(u32, u32, u32)> {
-    // Runs every rendered frame: a document that never created a `<canvas>` has none to find.
-    if !engine.doc.has_canvas {
-        return Vec::new();
-    }
+fn doc_canvases(engine: &rendrix_core::Engine) -> impl Iterator<Item=(u32, u32, u32)> + '_ {
     let root = engine.doc.root();
     engine
         .doc
-        .depth_first(root)
-        .into_iter()
-        .filter(|n| engine.doc.tag(*n) == Some("canvas"))
-        .map(|n| {
+        .walk(root)
+        .filter(move |n| engine.doc.tag(*n) == Some("canvas"))
+        .map(move |n| {
             let dim = |name: &str, def: f32| {
                 engine
                     .doc
@@ -922,5 +844,4 @@ fn doc_canvases(engine: &rendrix_core::Engine) -> Vec<(u32, u32, u32)> {
             };
             (n, dim("width", 300.0), dim("height", 150.0))
         })
-        .collect()
 }

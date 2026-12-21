@@ -225,6 +225,9 @@ pub enum Item {
 
 #[derive(Debug, Clone)]
 pub struct DisplayList {
+    /// Optional to keep ordinary 2D documents allocation-free. Layer sublists
+    /// and explicit snapshots share the scene data until the next write.
+    pub scenes: Option<std::sync::Arc<crate::SceneStore>>,
     /// Logical viewport size.
     pub width: f32,
     pub height: f32,
@@ -240,8 +243,12 @@ pub struct DisplayList {
 
 impl DisplayList {
     pub fn new(width: f32, height: f32, background: Color) -> Self {
-        DisplayList { width, height, background, items: Vec::new(), has_3d: false, has_layers: false }
+        DisplayList { scenes: None, width, height, background, items: Vec::new(), has_3d: false, has_layers: false }
     }
+    pub fn scenes_mut(&mut self) -> &mut crate::SceneStore {
+        std::sync::Arc::make_mut(self.scenes.get_or_insert_with(Default::default))
+    }
+
     pub fn push(&mut self, item: Item) {
         if matches!(item, Item::Scene3D(_)) {
             self.has_3d = true;

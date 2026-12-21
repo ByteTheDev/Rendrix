@@ -113,7 +113,7 @@ fn bench_flatten_traversal(c: &mut Criterion) {
             let list = e.display_list();
             let mut n = 0usize;
             for item in &list.items {
-                n += std::mem::size_of_val(item) & 0;
+                black_box(std::mem::discriminant(item));
                 n += 1;
             }
             black_box(n);

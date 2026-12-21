@@ -35,7 +35,7 @@
 
 use rendrix_css::Color;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
 
 /// Maximum canvas edge in pixels. Larger attribute values are clamped; the clamp is observable
 /// through `width`/`height` (attributes keep their value, the bitmap clamps).
@@ -732,11 +732,11 @@ impl Canvas2D {
     }
 
     /// `fill(path)` / `fill(path, fillRule)`: unknown `Path2D` ids are an error.
-    pub fn fill_with(&mut self, id: u64, evenodd: bool) -> Result<(), String> {
-        match path_get(id) {
+    pub fn fill_with(&mut self, paths: &PathStore, id: u64, evenodd: bool) -> Result<(), String> {
+        match paths.paths.get(&id) {
             Some(p) => {
                 if self.width != 0 && self.height != 0 {
-                    self.fill_impl(&p, evenodd);
+                    self.fill_impl(p, evenodd);
                 }
                 Ok(())
             }
@@ -761,11 +761,11 @@ impl Canvas2D {
     }
 
     /// `stroke(path)`: unknown `Path2D` ids are an error.
-    pub fn stroke_with(&mut self, id: u64) -> Result<(), String> {
-        match path_get(id) {
+    pub fn stroke_with(&mut self, paths: &PathStore, id: u64) -> Result<(), String> {
+        match paths.paths.get(&id) {
             Some(p) => {
                 if self.width != 0 && self.height != 0 {
-                    self.stroke_impl(&p);
+                    self.stroke_impl(p);
                 }
                 Ok(())
             }
@@ -788,10 +788,10 @@ impl Canvas2D {
     }
 
     /// `clip(path)` / `clip(path, fillRule)`: unknown `Path2D` ids are an error.
-    pub fn clip_with(&mut self, id: u64, evenodd: bool) -> Result<(), String> {
-        match path_get(id) {
+    pub fn clip_with(&mut self, paths: &PathStore, id: u64, evenodd: bool) -> Result<(), String> {
+        match paths.paths.get(&id) {
             Some(p) => {
-                self.clip_impl(&p, evenodd);
+                self.clip_impl(p, evenodd);
                 Ok(())
             }
             None => Err("InvalidStateError: unknown Path2D".to_string()),
@@ -2168,111 +2168,108 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-// ---- cross-frame store --------------------------------------------------------------------------
-//
-// The store lives here (not in `DomHost`/`Engine`, which other agents own) keyed by the hosting
-// document's address — stable for the engine's lifetime — plus the canvas `NodeId`, so two
-// windows never share a bitmap. `PENDING` is the invalidation set: draws add, `paint.rs` drains
-// per composited canvas, so a canvas draw never restyles/relayouts siblings (only
-// `doc.dirty.paint` is set, which skips the relayout branch in `Engine::update`).
-
-// ---- Path2D objects -----------------------------------------------------------------------
-//
-// Independent path objects (no canvas attached). Each id owns a `Vec<PathCmd>` built by the
-// `path_*` helpers and consumed by `fill_with`/`stroke_with`/`clip_with`. Ids are process
-// global; the JS `Path2D` wrapper drops its id through a finalizer. String (SVG)
-// constructors are unsupported — `new Path2D(string)` throws `NotSupportedError` in JS.
-
-fn paths() -> &'static Mutex<HashMap<u64, Vec<PathCmd>>> {
-    static S: OnceLock<Mutex<HashMap<u64, Vec<PathCmd>>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
+/// Path handles are scoped to one JS host. Dropping the host also drops unfinalized paths.
+#[derive(Default)]
+pub struct PathStore {
+    next: u64,
+    paths: HashMap<u64, Vec<PathCmd>>,
 }
 
-fn path_next() -> &'static std::sync::atomic::AtomicU64 {
-    static S: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
-    S.get_or_init(|| std::sync::atomic::AtomicU64::new(1))
-}
-
-/// Create an empty path object.
-pub fn path_create() -> u64 {
-    let id = path_next().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    paths().lock().unwrap().insert(id, Vec::new());
-    id
-}
-
-/// Clone a path object (`new Path2D(other)`). `None` for unknown ids.
-pub fn path_clone(src: u64) -> Option<u64> {
-    let cmds = paths().lock().unwrap().get(&src)?.clone();
-    let id = path_next().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    paths().lock().unwrap().insert(id, cmds);
-    Some(id)
-}
-
-/// Drop a path object (`None` is fine — double drops are ignored).
-pub fn path_drop(id: u64) {
-    paths().lock().unwrap().remove(&id);
-}
-
-fn path_get(id: u64) -> Option<Vec<PathCmd>> {
-    paths().lock().unwrap().get(&id).cloned()
-}
-
-/// Run `f` on a path object. `None` for unknown ids.
-fn path_with<R>(id: u64, f: impl FnOnce(&mut Vec<PathCmd>) -> R) -> Option<R> {
-    let mut p = paths().lock().unwrap();
-    p.get_mut(&id).map(f)
-}
-
-/// Path builders for the JS `Path2D` methods. Each returns `false` for unknown ids (the
-/// caller reports `InvalidStateError`).
-pub fn path_move_to(id: u64, x: f32, y: f32) -> bool {
-    path_with(id, |c| c.push(PathCmd::Move([x, y]))).is_some()
-}
-
-pub fn path_line_to(id: u64, x: f32, y: f32) -> bool {
-    path_with(id, |c| c.push(PathCmd::Line([x, y]))).is_some()
-}
-
-pub fn path_rect(id: u64, x: f32, y: f32, w: f32, h: f32) -> bool {
-    path_with(id, |c| c.push(PathCmd::Rect([x, y, w, h]))).is_some()
-}
-
-pub fn path_close(id: u64) -> bool {
-    path_with(id, |c| c.push(PathCmd::Close)).is_some()
-}
-
-pub fn path_arc(
-    id: u64,
-    x: f32,
-    y: f32,
-    r: f32,
-    a0: f32,
-    a1: f32,
-    ccw: bool,
-) -> Result<bool, String> {
-    match path_with(id, |c| push_arc_cmd(c, x, y, r, a0, a1, ccw)) {
-        None => Ok(false),
-        Some(r) => r.map(|()| true),
+impl PathStore {
+    /// Create an empty path object.
+    pub fn path_create(&mut self) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.paths.insert(id, Vec::new());
+        id
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-pub fn path_ellipse(
-    id: u64,
-    x: f32,
-    y: f32,
-    rx: f32,
-    ry: f32,
-    rot: f32,
-    a0: f32,
-    a1: f32,
-    ccw: bool,
-) -> Result<bool, String> {
-    match path_with(id, |c| {
-        push_ellipse_cmd(c, x, y, rx, ry, rot, a0, a1, ccw)
-    }) {
-        None => Ok(false),
-        Some(r) => r.map(|()| true),
+    /// Clone a path object (`new Path2D(other)`). `None` for unknown ids.
+    pub fn path_clone(&mut self, src: u64) -> Option<u64> {
+        let cmds = self.paths.get(&src)?.clone();
+        self.next += 1;
+        let id = self.next;
+        self.paths.insert(id, cmds);
+        Some(id)
+    }
+
+    /// Drop a path object (`None` is fine — double drops are ignored).
+    pub fn path_drop(&mut self, id: u64) {
+        self.paths.remove(&id);
+    }
+
+    /// Path builders for the JS `Path2D` methods. Each returns `false` for unknown ids (the
+    /// caller reports `InvalidStateError`).
+    pub fn path_move_to(&mut self, id: u64, x: f32, y: f32) -> bool {
+        self.paths
+            .get_mut(&id)
+            .map(|c| c.push(PathCmd::Move([x, y])))
+            .is_some()
+    }
+
+    pub fn path_line_to(&mut self, id: u64, x: f32, y: f32) -> bool {
+        self.paths
+            .get_mut(&id)
+            .map(|c| c.push(PathCmd::Line([x, y])))
+            .is_some()
+    }
+
+    pub fn path_rect(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) -> bool {
+        self.paths
+            .get_mut(&id)
+            .map(|c| c.push(PathCmd::Rect([x, y, w, h])))
+            .is_some()
+    }
+
+    pub fn path_close(&mut self, id: u64) -> bool {
+        self.paths
+            .get_mut(&id)
+            .map(|c| c.push(PathCmd::Close))
+            .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn path_arc(
+        &mut self,
+        id: u64,
+        x: f32,
+        y: f32,
+        r: f32,
+        a0: f32,
+        a1: f32,
+        ccw: bool,
+    ) -> Result<bool, String> {
+        match self
+            .paths
+            .get_mut(&id)
+            .map(|c| push_arc_cmd(c, x, y, r, a0, a1, ccw))
+        {
+            None => Ok(false),
+            Some(r) => r.map(|()| true),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn path_ellipse(
+        &mut self,
+        id: u64,
+        x: f32,
+        y: f32,
+        rx: f32,
+        ry: f32,
+        rot: f32,
+        a0: f32,
+        a1: f32,
+        ccw: bool,
+    ) -> Result<bool, String> {
+        match self
+            .paths
+            .get_mut(&id)
+            .map(|c| push_ellipse_cmd(c, x, y, rx, ry, rot, a0, a1, ccw))
+        {
+            None => Ok(false),
+            Some(r) => r.map(|()| true),
+        }
     }
 }
 
@@ -2329,74 +2326,52 @@ fn push_ellipse_cmd(
     Ok(())
 }
 
-type StoreKey = (usize, u32);
-
-fn store() -> &'static Mutex<HashMap<StoreKey, Canvas2D>> {
-    static S: OnceLock<Mutex<HashMap<StoreKey, Canvas2D>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
+/// Bitmaps and invalidation belong to the engine. Painting and upload draining
+/// run through shared engine references, on its owning thread.
+#[derive(Default)]
+pub struct CanvasStore {
+    bitmaps: RefCell<HashMap<u32, Canvas2D>>,
+    pending: RefCell<HashSet<u32>>,
 }
 
-fn pending() -> &'static Mutex<HashSet<StoreKey>> {
-    static S: OnceLock<Mutex<HashSet<StoreKey>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// Run `f` on the canvas for `(doc, node)`, creating a `width`×`height` bitmap if needed.
-pub fn with_canvas<R>(
-    doc: usize,
-    node: u32,
-    width: u32,
-    height: u32,
-    f: impl FnOnce(&mut Canvas2D) -> R,
-) -> R {
-    let mut s = store().lock().unwrap();
-    let c = s
-        .entry((doc, node))
-        .or_insert_with(|| Canvas2D::new(width, height));
-    if c.size() != (width.min(MAX_CANVAS_DIM), height.min(MAX_CANVAS_DIM)) {
-        c.resize(width, height);
+impl CanvasStore {
+    pub fn with_canvas<R>(
+        &self,
+        node: u32,
+        width: u32,
+        height: u32,
+        f: impl FnOnce(&mut Canvas2D) -> R,
+    ) -> R {
+        let mut bitmaps = self.bitmaps.borrow_mut();
+        let c = bitmaps
+            .entry(node)
+            .or_insert_with(|| Canvas2D::new(width, height));
+        if c.size() != (width.min(MAX_CANVAS_DIM), height.min(MAX_CANVAS_DIM)) {
+            c.resize(width, height);
+        }
+        f(c)
     }
-    f(c)
-}
 
-/// Read-only access (uploads, snapshots).
-pub fn read_canvas<T>(doc: usize, node: u32, f: impl FnOnce(Option<&Canvas2D>) -> T) -> T {
-    let s = store().lock().unwrap();
-    f(s.get(&(doc, node)))
-}
+    pub fn read_canvas<T>(&self, node: u32, f: impl FnOnce(Option<&Canvas2D>) -> T) -> T {
+        f(self.bitmaps.borrow().get(&node))
+    }
 
-/// Mark a canvas dirty: adds to the pending set (drained by `paint.rs`) — the only invalidation
-/// a canvas draw performs.
-pub fn mark_dirty(doc: usize, node: u32) {
-    pending().lock().unwrap().insert((doc, node));
-}
+    pub fn mark_dirty(&self, node: u32) {
+        self.pending.borrow_mut().insert(node);
+    }
 
-/// Called from `paint.rs` after a canvas is composited into the display list.
-pub fn note_painted(doc: usize, node: u32) {
-    pending().lock().unwrap().remove(&(doc, node));
-}
+    pub fn note_painted(&self, node: u32) {
+        self.pending.borrow_mut().remove(&node);
+    }
 
-/// Canvases with undisplayed draws for this document.
-pub fn pending_for(doc: usize) -> Vec<u32> {
-    pending()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(d, _)| *d == doc)
-        .map(|(_, n)| *n)
-        .collect()
-}
+    pub fn pending_for(&self) -> Vec<u32> {
+        self.pending.borrow().iter().copied().collect()
+    }
 
-/// Drop bitmaps whose nodes are gone (checked under the caller's document lock).
-pub fn prune(doc: usize, is_alive: impl Fn(u32) -> bool) {
-    store()
-        .lock()
-        .unwrap()
-        .retain(|(d, n), _| *d != doc || is_alive(*n));
-    pending()
-        .lock()
-        .unwrap()
-        .retain(|(d, n)| *d != doc || is_alive(*n));
+    pub fn remove(&self, node: u32) -> bool {
+        self.note_painted(node);
+        self.bitmaps.borrow_mut().remove(&node).is_some()
+    }
 }
 
 /// One upload per canvas with undischarged pixels. Clears dirty flags.
@@ -2408,24 +2383,22 @@ pub struct CanvasUpload {
     pub dirty: Option<[u32; 4]>,
 }
 
-pub fn take_uploads(doc: usize) -> Vec<CanvasUpload> {
-    let mut s = store().lock().unwrap();
-    let mut out = Vec::new();
-    for ((d, n), c) in s.iter_mut() {
-        if *d != doc {
-            continue;
+impl CanvasStore {
+    pub fn take_uploads(&self) -> Vec<CanvasUpload> {
+        let mut out = Vec::new();
+        for (n, c) in self.bitmaps.borrow_mut().iter_mut() {
+            if let Some(r) = c.take_dirty() {
+                out.push(CanvasUpload {
+                    node: *n,
+                    width: c.width,
+                    height: c.height,
+                    rgba: c.pixels.clone(),
+                    dirty: Some(r),
+                });
+            }
         }
-        if let Some(r) = c.take_dirty() {
-            out.push(CanvasUpload {
-                node: *n,
-                width: c.width,
-                height: c.height,
-                rgba: c.pixels.clone(),
-                dirty: Some(r),
-            });
-        }
+        out
     }
-    out
 }
 
 #[cfg(test)]
@@ -2642,23 +2615,24 @@ mod tests {
 
     #[test]
     fn store_and_pending_track_one_canvas() {
-        with_canvas(0xC0FFEE, 7, 4, 4, |c| {
+        let store = CanvasStore::default();
+        store.with_canvas(7, 4, 4, |c| {
             c.set_fill(Paint::Solid(Color::BLACK));
             c.fill_rect(0.0, 0.0, 4.0, 4.0);
-            mark_dirty(0xC0FFEE, 7);
+            store.mark_dirty(7);
         });
-        assert_eq!(pending_for(0xC0FFEE), vec![7]);
-        note_painted(0xC0FFEE, 7);
-        assert!(pending_for(0xC0FFEE).is_empty());
-        let ups = take_uploads(0xC0FFEE);
+        assert_eq!(store.pending_for(), vec![7]);
+        store.note_painted(7);
+        assert!(store.pending_for().is_empty());
+        let ups = store.take_uploads();
         assert_eq!(ups.len(), 1);
         assert_eq!((ups[0].width, ups[0].height), (4, 4));
         assert!(
-            take_uploads(0xC0FFEE).is_empty(),
+            store.take_uploads().is_empty(),
             "dirty flags are discharged by the upload"
         );
-        prune(0xC0FFEE, |_| false);
-        read_canvas(0xC0FFEE, 7, |c| assert!(c.is_none()));
+        assert!(store.remove(7));
+        store.read_canvas(7, |c| assert!(c.is_none()));
     }
 
     #[test]
@@ -2727,27 +2701,28 @@ mod tests {
     fn evenodd_fill_leaves_holes() {
         let mut c = Canvas2D::new(20, 20);
         c.set_fill(Paint::Solid(Color::from_u8(255, 0, 255, 1.0)));
-        let id = path_create();
-        assert!(path_rect(id, 0.0, 0.0, 20.0, 20.0));
-        assert!(path_rect(id, 5.0, 5.0, 10.0, 10.0));
-        c.fill_with(id, false).unwrap();
+        let mut paths = PathStore::default();
+        let id = paths.path_create();
+        assert!(paths.path_rect(id, 0.0, 0.0, 20.0, 20.0));
+        assert!(paths.path_rect(id, 5.0, 5.0, 10.0, 10.0));
+        c.fill_with(&paths, id, false).unwrap();
         assert_eq!(px(&c, 10, 10), [255, 0, 255, 255], "nonzero fills the hole");
         let mut d = Canvas2D::new(20, 20);
         d.set_fill(Paint::Solid(Color::from_u8(255, 0, 255, 1.0)));
-        d.fill_with(id, true).unwrap();
+        d.fill_with(&paths, id, true).unwrap();
         assert_eq!(px(&d, 10, 10), [0, 0, 0, 0], "evenodd leaves the hole");
         assert_eq!(px(&d, 2, 2), [255, 0, 255, 255]);
         // Unknown ids and bad radii are errors, not panics.
-        assert!(c.fill_with(0xDEAD_BEEF, false).is_err());
-        assert!(c.stroke_with(0xDEAD_BEEF).is_err());
-        assert!(c.clip_with(0xDEAD_BEEF, false).is_err());
-        assert!(path_arc(id, 0.0, 0.0, -1.0, 0.0, 1.0, false).is_err());
+        assert!(c.fill_with(&paths, 0xDEAD_BEEF, false).is_err());
+        assert!(c.stroke_with(&paths, 0xDEAD_BEEF).is_err());
+        assert!(c.clip_with(&paths, 0xDEAD_BEEF, false).is_err());
+        assert!(paths.path_arc(id, 0.0, 0.0, -1.0, 0.0, 1.0, false).is_err());
         // Clone round-trips the commands.
-        let id2 = path_clone(id).unwrap();
-        assert!(path_close(id2));
-        path_drop(id);
-        path_drop(id2);
-        assert!(path_clone(id).is_none(), "dropped ids are gone");
+        let id2 = paths.path_clone(id).unwrap();
+        assert!(paths.path_close(id2));
+        paths.path_drop(id);
+        paths.path_drop(id2);
+        assert!(paths.path_clone(id).is_none(), "dropped ids are gone");
     }
 
     #[test]
@@ -2755,22 +2730,23 @@ mod tests {
         let mut c = Canvas2D::new(24, 24);
         c.set_stroke(Paint::Solid(Color::BLACK));
         c.set_line_width(4.0);
-        let id = path_create();
-        assert!(path_move_to(id, 2.0, 12.0));
-        assert!(path_line_to(id, 22.0, 12.0));
-        c.stroke_with(id).unwrap();
+        let mut paths = PathStore::default();
+        let id = paths.path_create();
+        assert!(paths.path_move_to(id, 2.0, 12.0));
+        assert!(paths.path_line_to(id, 22.0, 12.0));
+        c.stroke_with(&paths, id).unwrap();
         assert_eq!(px(&c, 12, 12), [0, 0, 0, 255]);
-        path_drop(id);
+        paths.path_drop(id);
         // Clip through a Path2D id.
         let mut d = Canvas2D::new(16, 16);
         d.set_fill(Paint::Solid(Color::WHITE));
-        let cid = path_create();
-        assert!(path_rect(cid, 0.0, 0.0, 4.0, 4.0));
-        d.clip_with(cid, false).unwrap();
+        let cid = paths.path_create();
+        assert!(paths.path_rect(cid, 0.0, 0.0, 4.0, 4.0));
+        d.clip_with(&paths, cid, false).unwrap();
         d.fill_rect(0.0, 0.0, 16.0, 16.0);
         assert_eq!(px(&d, 2, 2), [255, 255, 255, 255]);
         assert_eq!(px(&d, 8, 8), [0, 0, 0, 0]);
-        path_drop(cid);
+        paths.path_drop(cid);
     }
 
     #[test]

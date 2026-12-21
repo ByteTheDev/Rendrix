@@ -13,5 +13,6 @@ pub mod webfont;
 pub use context::GpuContext;
 pub use display::*;
 pub use renderer::Renderer;
-pub use scene3d::{remove_scene, scene_ids, upsert_scene};
+pub use scene3d::SceneStore;
+pub mod canvas_scene;
 pub use text::TextSystem;

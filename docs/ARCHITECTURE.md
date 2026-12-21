@@ -78,6 +78,10 @@ modules natively (static imports, `import()`, top-level `await`). JSX compiles t
 
 ## Memory model
 
+Each window owns a session and a renderer. Node ids are local to one document.
+See [Runtime isolation](RUNTIME_ISOLATION.md) for resource ownership, shutdown,
+shared caches and the Rust scene API.
+
 DOM nodes live in a Rust arena. JavaScript wrappers are weak handles registered with a
 `FinalizationRegistry`; wrappers of connected nodes are also held strongly so identity, expando properties
 and listeners survive GC. Listener state is keyed by node id, never stored on the wrapper. Detached subtrees
