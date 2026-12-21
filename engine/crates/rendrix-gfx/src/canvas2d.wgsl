@@ -229,11 +229,12 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     var skip_clear = false; // a transparent source pixel leaves the canvas alone
     if (kind == IMAGE || kind == IMAGE_PREMUL || kind == GLYPH_MASK || kind == GLYPH_COLOR) {
         let at = v.src.xy + v.local * v.src.zw;
-        if (any(at < vec2<f32>(0.0)) || any(at >= vec2<f32>(textureDimensions(src_tex)))) { discard; }
-        // Scaled draws land on exact texel boundaries; the nudge keeps interpolation error from
-        // picking the texel before.
+        // Interpolation can place the first covered pixel just below texel zero.
+        // Use the same rounding allowance there as at interior texel boundaries.
+        let rounded = at + 1.0 / 1024.0;
         let size = vec2<i32>(textureDimensions(src_tex));
-        var t = textureLoad(src_tex, min(vec2<i32>(at + 1.0 / 1024.0), size - 1), 0);
+        if (any(rounded < vec2<f32>(0.0)) || any(at >= vec2<f32>(size))) { discard; }
+        var t = textureLoad(src_tex, min(vec2<i32>(rounded), size - 1), 0);
         if (kind == GLYPH_MASK) {
             if (v.m.y != 0u) { c = paint_at(v.m.y, v.pos.xy) * vec4<f32>(1.0, 1.0, 1.0, c.a); }
             c.a = c.a * t.a;
