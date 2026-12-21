@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+- **System APIs (`rendrix.sys`, `rendrix.env`, `rendrix.process`, `rendrix.ipc`, `rendrix.app`)**: OS info, CPU/memory/battery/network/disk metrics, theme, monitor enumeration, permission-gated env vars and shell-free process spawning with output streaming, Unix domain socket IPC, single-instance locking, startup/protocol/file-association registration (Linux XDG), and deep-link polling.
+- **Filesystem expansion (`rendrix.fs`)**: Binary I/O, atomic writes, `stat`/`lstat`, `mkdir`/`remove`/`rename`/`copyFile`/`chmod`, temp files/dirs, advisory file locks, read-only `mmap` (`memmap2`), streaming chunk handles, directory watching, streaming checksums (`sha-1`/`256`/`384`/`512`, `crc32`), `dirSize`, `walkDir`, trash integration (Linux/macOS), GZIP, and ZIP/TAR archives with traversal protection.
+- **Storage & databases (`rendrix.db`, `rendrix.kv`, `rendrix.preferences`, `rendrix.credentials`, `indexedDB`)**: Background-thread async SQLite with prepared statements, parameterized queries, transactions, migrations, `VACUUM INTO` backup, `InterruptHandle` cancellation, query diagnostics, persistent KV/preferences, AES-256-GCM + PBKDF2 record encryption helpers, OS keychain bridge (`secret-tool`/`security`), and SQLite-backed `indexedDB` subset. Fixed missing `store` named ES module export.
+- **Native networking (`rendrix.net`, `rendrix.http`, `rendrix.ws`, `EventSource`)**: TCP client/server, UDP sockets, HTTP/1.1 server, RFC 6455 WebSocket server, DNS lookup, streaming file downloads with progress/cancellation, configurable HTTP cache, proxy/timeout settings, and request/byte diagnostics.
+- **Desktop & diagnostics**: Expanded `WindowCommand` controls (min/max size, position, always-on-top, decorations, resizable, click-through, transparent, fullscreen, minimize/maximize/unmaximize, focus, center, relaunch, state persistence), `logging.rs` rotating structured logger + JSON crash reports, and DevTools CDP extensions (`Rendrix.getResourceStats`, `getMemoryStats`, `getPermissions`, `getNetworkLog`, `getQueryLog`, `getDiagnosticsReport`).
+- **Web Platform compatibility**: Full `SubtleCrypto` (`AES-GCM`, `HMAC`, `ECDSA` P-256/P-384, `Ed25519`, `PBKDF2`, `HKDF` via `ring`), bulk `crypto.getRandomValues`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream` (`flate2`), `MessageChannel`/`MessagePort`, `BroadcastChannel`, `URLPattern`, `PerformanceObserver`/User Timing, `EventSource`, and enhanced `structuredClone`.
+- **Security & permissions**: Expanded default-deny `Permissions`/`PermissionConfig` (`network_allowlist`, `network_server`, `env_read`/`write`, `process`/`process_allowlist`, `keychain`, `screen_capture`, `media_capture`, `background_service`, `db`, `max_execution_ms`, `max_memory_mb`, `csp`), runtime permission revocation, and Ed25519 detached signature verification (`rendrix.security.verifyEd25519`).
+- **Mobile & media**: Truthful `MobileBackend` capability abstraction (`rendrix.mobile`), `Player` playback rate control, WebVTT/SRT subtitle parser (`rendrix-media::subtitles`), and audio waveform RMS/peak/bucket analyzer (`rendrix-media::waveform`).
+- **CLI & packaging**: Added `info`, `inspect`, `benchmark`, `profile`, `test`, `audit`, `migrate`, `sbom` (CycloneDX 1.5), `licenses`, `verify`, `upgrade`, Linux `.deb`/Flatpak/AppImage metadata generators, config validation, and `database`/`service`/`utility` templates. Updated `packages/types/index.d.ts`.
+
 ## 0.6.6
 
 ### Added
