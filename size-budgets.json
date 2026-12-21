@@ -9,16 +9,16 @@
   ],
   "budgets": {
     "win32-x64": {
-      "bytes": 22713344,
-      "measured": 22267392,
-      "date": "2026-12-18",
-      "note": "PR #69 release CI at aa4f65ff, 848,896 B above the previous measurement. The runtime now ships expanded CSS parsing, gradient and mask rendering, 3D and view transitions, and Kurbo-based motion paths. Budget uses the standard 2% headroom rounded up to KiB."
+      "bytes": 24243200,
+      "measured": 23767552,
+      "date": "2026-12-21",
+      "note": "PR #76 CI at db965d1, 1,500,160 B above the previous measurement. The runtime now includes native platform expansion modules (crypto_ext, compress, fs_ext, sys, db, net, mobile), Web Platform JS preludes (Streams, CompressionStream, MessageChannel, BroadcastChannel, URLPattern, PerformanceObserver, SubtleCrypto, indexedDB), window commands, rotating logging, and DevTools diagnostics. Budget uses the standard 2% headroom rounded up to KiB."
     },
     "android-arm64": {
-      "bytes": 17620992,
-      "measured": 17274984,
-      "date": "2026-12-18",
-      "note": "PR #69 release CI at aa4f65ff, 555,072 B above the previous measurement. The runtime now ships expanded CSS parsing, gradient and mask rendering, 3D and view transitions, and Kurbo-based motion paths. Budget uses the standard 2% headroom rounded up to KiB."
+      "bytes": 18392064,
+      "measured": 18030440,
+      "date": "2026-12-21",
+      "note": "PR #76 CI at db965d1, 755,456 B above the previous measurement. The runtime now includes native platform expansion modules (crypto_ext, compress, fs_ext, sys, db, net, mobile), Web Platform JS preludes (Streams, CompressionStream, MessageChannel, BroadcastChannel, URLPattern, PerformanceObserver, SubtleCrypto, indexedDB), window commands, rotating logging, and DevTools diagnostics. Budget uses the standard 2% headroom rounded up to KiB."
     }
   }
 }
