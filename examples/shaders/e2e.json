@@ -1,0 +1,6 @@
+[
+  { "type": "wait", "ms": 500 },
+  { "type": "expect", "js": "document.getElementById('status').textContent", "equals": "compute: 262144" },
+  { "type": "expect", "js": "rendrix.gfx.stats().errors.length", "equals": "0" },
+  { "type": "screenshot", "path": "shaders.png" }
+]

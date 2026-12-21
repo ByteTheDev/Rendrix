@@ -3,7 +3,7 @@
 The `rendrix` command builds and runs TypeScript applications on the Rendrix engine.
 
 ```sh
-rendrix init my-app     # new project; --template app (default) | form | list-detail | 3d
+rendrix init my-app     # new project; --template app (default) | form | list-detail | 3d | webgpu | shader-playground
 rendrix dev             # build, open a native window, rebuild + restart on change
 rendrix build           # type-check + compile to dist/<name>.rdxapp
 rendrix run             # build and run once   (--headless --screenshot out.png --script steps.json --size WxH)

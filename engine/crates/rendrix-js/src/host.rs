@@ -334,6 +334,8 @@ pub struct DomHost {
     #[cfg(not(target_arch = "wasm32"))]
     lifetime: crate::lifetime::Lifetime,
     pub(crate) paths: RefCell<rendrix_gfx::canvas::PathStore>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub gpu: RefCell<crate::webgpu::Gpu>,
     pub engine: Rc<RefCell<Engine>>,
     start: Instant,
     pub timers: BTreeMap<u32, (f64, Option<f64>)>,
@@ -549,6 +551,8 @@ impl DomHost {
             #[cfg(not(target_arch = "wasm32"))]
             lifetime: Default::default(),
             paths: RefCell::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu: RefCell::default(),
             engine,
             start: Instant::now(),
             timers: BTreeMap::new(),
@@ -2595,6 +2599,8 @@ impl Host for DomHost {
                 Some(r) => r?,
                 None => return Err(format!("unknown native operation '{other}'")),
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            other if other.starts_with("gpu_") || other.starts_with("gfx_") => crate::webgpu::gpu_op(self, other, a)?,
             other if other.starts_with("scene3d_") => match crate::scene3d::scene_op(self, other, a) {
                 Some(r) => r?,
                 None => return Err(format!("unknown native operation '{other}'")),

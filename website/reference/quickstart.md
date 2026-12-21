@@ -22,7 +22,7 @@ The CLI looks for the runtime in `RENDRIX_RUNTIME`, then `engine/target/{release
 ## Create an app
 
 ```sh
-rendrix init my-app              # --template app (default) | form | list-detail | 3d
+rendrix init my-app              # --template app (default) | form | list-detail | 3d | webgpu | shader-playground
 cd my-app
 rendrix dev                      # native window; rebuilds and hot-swaps on change
 ```

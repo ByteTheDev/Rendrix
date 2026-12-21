@@ -27,6 +27,93 @@ const NO_CLIP: [f32; 4] = [-1.0e6, -1.0e6, 2.0e6, 2.0e6];
 /// cycling through many distinct layer sizes grows GPU memory without limit.
 const MAX_TARGETS: usize = 32;
 
+/// GPU memory spent on keeping the content of unchanged layers between frames.
+const LAYER_CACHE_BYTES: u64 = 64 << 20;
+/// Frames with small changes in a row before the page is kept in a texture of its own.
+const RETAIN_AFTER: u32 = 3;
+
+/// The rasterized children of a layer, kept while they do not change.
+struct CachedLayer {
+    /// What the texture shows: the leading transforms as one matrix, then the other items.
+    xf: Matrix,
+    skip: usize,
+    items: Vec<Item>,
+    /// Revisions of the images and effects among the items.
+    revs: Vec<u64>,
+    size: (u32, u32),
+    scale: f32,
+    /// Filled the second time the same content shows up, so content that changes every frame
+    /// is only compared, never stored.
+    tex: Option<TargetTex>,
+    /// Its horizontal blur at a given sigma.
+    blur: Option<(f32, TargetTex)>,
+    used: u64,
+}
+
+/// What the last flat frame drew, to find out how much of the next one is different.
+struct FlatFrame {
+    insts: Vec<Inst>,
+    textures: Vec<Tex>,
+    size: (u32, u32),
+    background: Color,
+    atlas: u64,
+}
+
+/// Counters of the last frame, for DevTools and benchmarks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameStats {
+    pub instances: usize,
+    pub draws: usize,
+    pub passes: usize,
+    pub layers: usize,
+    /// Layers whose content came from the cache.
+    pub layers_reused: usize,
+    pub layer_cache_bytes: u64,
+    pub meshes_3d: usize,
+    /// Pixels redrawn, out of `pixels`; fewer when only part of the page changed.
+    pub damaged_pixels: u64,
+    pub pixels: u64,
+    /// Recording and submitting the frame.
+    pub cpu_micros: u64,
+    /// Execution on the GPU, a few frames ago; only measured while timing is on.
+    pub gpu_micros: Option<f64>,
+}
+
+type Mapped = std::sync::Arc<std::sync::Mutex<Option<bool>>>;
+
+/// Brackets a frame with two timestamps and reads them back without waiting.
+struct Timing {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    /// The measurement under way; its slot fills when the mapping completes.
+    pending: Option<Mapped>,
+    period: f64,
+}
+
+impl Timing {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Timing> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let buffer = |usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some("rendrix frame time"), size: 16, usage, mapped_at_creation: false });
+        Some(Timing {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("rendrix frame time"), ty: wgpu::QueryType::Timestamp, count: 2 }),
+            resolve: buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            read: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            pending: None,
+            period: queue.get_timestamp_period() as f64,
+        })
+    }
+
+    fn stamp(&self, enc: &mut wgpu::CommandEncoder, index: u32) {
+        enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("rendrix timestamp"),
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &self.set, beginning_of_pass_write_index: Some(index), end_of_pass_write_index: None }),
+        });
+    }
+}
+
 /// Round `n` up to the next multiple of `align` (`align` is a power of two).
 fn align_to(n: usize, align: usize) -> usize {
     (n + align - 1) / align * align
@@ -84,10 +171,12 @@ struct ImageTex {
     /// Needed by the composite pass, which binds the mask image directly instead of
     /// going through the 2D atlas.
     view: wgpu::TextureView,
-    #[allow(dead_code)]
-    texture: wgpu::Texture,
-    pub width: u32,
-    pub height: u32,
+    /// `None` when the pixels belong to someone else (accelerated and WebGPU canvases).
+    texture: Option<wgpu::Texture>,
+    width: u32,
+    height: u32,
+    /// Show the texture as opaque whatever its alpha says (WebGPU `alphaMode: "opaque"`).
+    opaque: bool,
 }
 
 /// A shared RGBA8 texture packing many small images into one GPU texture. Consecutive
@@ -648,6 +737,9 @@ pub struct Renderer {
     /// Shared texture for small decoded images (one bind group, batched draws).
     image_atlas: ImageAtlas,
     images: HashMap<ImageId, ImageTex>,
+    /// Last change of each image's pixels, on `image_clock`.
+    image_revs: HashMap<ImageId, u64>,
+    image_clock: u64,
     next_image: ImageId,
     #[allow(dead_code)] // template buffer retained for renderer compatibility
     inst_buf: wgpu::Buffer,
@@ -718,6 +810,17 @@ pub struct Renderer {
     pub last_layers: usize,
     /// True while rendering a layer's children/backdrop (nested renders must not reset counters).
     rendering_layer: bool,
+    /// Top-level frames drawn, the clock of `layer_cache`.
+    frame: u64,
+    layer_cache: Vec<CachedLayer>,
+    /// Redraw everything every frame (`set_reuse`).
+    no_reuse: bool,
+    stats: FrameStats,
+    timing: Option<Timing>,
+    last_flat: Option<FlatFrame>,
+    /// The page as of `last_flat`, once small changes keep coming; updated in place then.
+    retained: Option<TargetTex>,
+    small_changes: u32,
 }
 
 impl Renderer {
@@ -1076,6 +1179,8 @@ impl Renderer {
             atlas: Atlas { texture: atlas_tex, bind: atlas_bind, size: atlas_size, map: HashMap::new(), recency: HashMap::new(), clock: 0, cursor_x: 3, cursor_y: 0, row_h: 3, evictions: 0, generation: 0, overflowed: false },
             image_atlas: ImageAtlas { texture: image_atlas_tex, bind: image_atlas_bind, view: image_atlas_view, size: IMAGE_ATLAS_SIZE, slots: HashMap::new(), cursor_x: 0, cursor_y: 0, row_h: 0 },
             images: HashMap::new(),
+            image_revs: HashMap::new(),
+            image_clock: 0,
             next_image: 1,
             inst_buf,
             inst_cap,
@@ -1117,6 +1222,14 @@ impl Renderer {
             next_target_uid: 1,
             last_layers: 0,
             rendering_layer: false,
+            frame: 0,
+            layer_cache: Vec::new(),
+            no_reuse: false,
+            stats: FrameStats::default(),
+            timing: None,
+            last_flat: None,
+            retained: None,
+            small_changes: 0,
         }
     }
 
@@ -1389,6 +1502,7 @@ impl Renderer {
 
     /// Upload under a caller-chosen id (the engine owns id allocation).
     pub fn upload_image_as(&mut self, id: ImageId, rgba: &[u8], width: u32, height: u32) {
+        self.touch_image(id);
         let mut pm = rgba.to_vec();
         Self::premultiply(&mut pm);
         // Canvas ids (high bit set) own a dynamic texture that `upload_canvas` /
@@ -1432,12 +1546,37 @@ impl Renderer {
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         let view = texture.create_view(&Default::default());
+        self.insert_image(id, view, Some(texture), width, height, false);
+    }
+
+    fn insert_image(&mut self, id: ImageId, view: wgpu::TextureView, texture: Option<wgpu::Texture>, width: u32, height: u32, opaque: bool) {
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rendrix image bind"),
             layout: &self.tex_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
         });
-        self.images.insert(id, ImageTex { bind, view, texture, width, height });
+        self.images.insert(id, ImageTex { bind, view, texture, width, height, opaque });
+    }
+
+    /// Pixels behind `id` changed; cached layers that show it are stale.
+    fn touch_image(&mut self, id: ImageId) {
+        self.image_clock += 1;
+        self.image_revs.insert(id, self.image_clock);
+    }
+
+    /// The texture to overwrite in place when `id` has one of this size.
+    fn own_texture(&self, id: ImageId, width: u32, height: u32) -> Option<&wgpu::Texture> {
+        self.images.get(&id).filter(|t| t.width == width && t.height == height).and_then(|t| t.texture.as_ref())
+    }
+
+    /// Composite a canvas straight from a texture on this renderer's device: premultiplied, and
+    /// drawn by the time this frame is submitted. Nothing is copied.
+    pub fn bind_canvas(&mut self, node: u32, view: &wgpu::TextureView, width: u32, height: u32, opaque: bool) {
+        let id = crate::display::canvas_image_id(node);
+        self.touch_image(id);
+        if !self.images.get(&id).is_some_and(|t| t.view == *view && t.opaque == opaque) {
+            self.insert_image(id, view.clone(), None, width, height, opaque);
+        }
     }
 
     // A renderer never consumes another renderer's uploads. Compare one stamp
@@ -1498,7 +1637,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        self.td_textures.insert(id, ImageTex { bind, view, texture, width, height });
+        self.td_textures.insert(id, ImageTex { bind, view, texture: Some(texture), width, height, opaque: false });
     }
 
     pub fn image_size(&self, id: ImageId) -> Option<(u32, u32)> {
@@ -1509,6 +1648,7 @@ impl Renderer {
     pub fn free_image(&mut self, id: ImageId) {
         self.images.remove(&id);
         self.image_atlas.slots.remove(&id);
+        self.image_revs.remove(&id);
     }
 
     // ---- Canvas 2D targets (A3) ------------------------------------------------------------
@@ -1526,31 +1666,34 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
-        let id = crate::display::canvas_image_id(node);
-        let same_size = self.images.get(&id).is_some_and(|t| t.width == width && t.height == height);
-        if same_size {
-            let mut pm = rgba.to_vec();
-            Self::premultiply(&mut pm);
-            self.queue.write_texture(
-                self.images.get(&id).unwrap().texture.as_image_copy(),
-                &pm,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
-                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            );
-        } else {
+        self.replace_image(crate::display::canvas_image_id(node), rgba, width, height);
+    }
+
+    /// Overwrite the texture of `id`, recreating it when the size changed.
+    fn replace_image(&mut self, id: ImageId, rgba: &[u8], width: u32, height: u32) {
+        let Some(texture) = self.own_texture(id, width, height) else {
             self.upload_image_as(id, rgba, width, height);
-        }
+            return;
+        };
+        let mut pm = rgba.to_vec();
+        Self::premultiply(&mut pm);
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            &pm,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.touch_image(id);
     }
 
     /// Re-upload only `region` (`[x, y, w, h]` in pixels) of a same-size canvas bitmap.
     /// Falls back to a full upload when the texture is missing or the size changed.
     pub fn update_canvas_region(&mut self, node: u32, full: &[u8], full_w: u32, full_h: u32, region: [u32; 4]) {
         let id = crate::display::canvas_image_id(node);
-        let same = self.images.get(&id).is_some_and(|t| t.width == full_w && t.height == full_h);
-        if !same {
+        let Some(texture) = self.own_texture(id, full_w, full_h) else {
             self.upload_canvas(node, full, full_w, full_h);
             return;
-        }
+        };
         let [x, y, w, h] = region;
         let (w, h) = (w.min(full_w.saturating_sub(x)), h.min(full_h.saturating_sub(y)));
         if w == 0 || h == 0 {
@@ -1563,16 +1706,17 @@ impl Renderer {
         }
         Self::premultiply(&mut pm);
         self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &self.images.get(&id).unwrap().texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
             &pm,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
+        self.touch_image(id);
     }
 
     /// Drop a canvas texture (call when its element leaves the document).
     pub fn remove_canvas(&mut self, node: u32) {
-        self.images.remove(&crate::display::canvas_image_id(node));
+        self.free_image(crate::display::canvas_image_id(node));
     }
 
     /// Upload a `<video>` frame, reusing (or recreating on size change) the texture that
@@ -1581,25 +1725,12 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
-        let id = crate::display::video_image_id(node);
-        let same_size = self.images.get(&id).is_some_and(|t| t.width == width && t.height == height);
-        if same_size {
-            let mut pm = rgba.to_vec();
-            Self::premultiply(&mut pm);
-            self.queue.write_texture(
-                self.images.get(&id).unwrap().texture.as_image_copy(),
-                &pm,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
-                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            );
-        } else {
-            self.upload_image_as(id, rgba, width, height);
-        }
+        self.replace_image(crate::display::video_image_id(node), rgba, width, height);
     }
 
     /// Drop a `<video>` element's texture (its element was released).
     pub fn clear_video(&mut self, node: u32) {
-        self.images.remove(&crate::display::video_image_id(node));
+        self.free_image(crate::display::video_image_id(node));
     }
 
     /// Current GPU target size, if one exists.
@@ -1729,11 +1860,213 @@ impl Renderer {
             self.last_3d_meshes = 0;
             self.comp.slot_used = 0;
         }
+        let started = web_time::Instant::now();
+        self.frame += 1;
+        let pixels = size_px.0 as u64 * size_px.1 as u64;
+        self.stats = FrameStats { gpu_micros: self.read_timing(), pixels, damaged_pixels: pixels, ..Default::default() };
+        if list.has_layers || list.has_3d {
+            self.last_flat = None;
+            self.drop_retained();
+        }
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rendrix frame") });
+        let timed = self.timing.as_ref().is_some_and(|t| t.pending.is_none());
+        if let Some(t) = self.timing.as_ref().filter(|_| timed) {
+            t.stamp(&mut enc, 0);
+        }
         self.render_inner(list, text, target, size_px, scale, &mut enc);
+        if let Some(t) = self.timing.as_ref().filter(|_| timed) {
+            t.stamp(&mut enc, 1);
+            enc.resolve_query_set(&t.set, 0..2, &t.resolve, 0);
+            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+        }
         self.queue.submit(Some(enc.finish()));
+        if let Some(t) = self.timing.as_mut().filter(|_| timed) {
+            let slot = Mapped::default();
+            t.pending = Some(slot.clone());
+            t.read.slice(..).map_async(wgpu::MapMode::Read, move |r| *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.is_ok()));
+        }
         self.draw_slots.append(&mut self.active_draw_slots);
         self.last_size = size_px;
+        // A layer that was not drawn this frame gives its textures back.
+        for c in std::mem::take(&mut self.layer_cache) {
+            if c.used == self.frame {
+                self.layer_cache.push(c);
+            } else {
+                for t in c.tex.into_iter().chain(c.blur.map(|b| b.1)) {
+                    self.release_target(t);
+                }
+            }
+        }
+        let cached = self.layer_cache.iter().map(CachedLayer::bytes).sum();
+        let s = &mut self.stats;
+        s.draws += self.last_batches + if self.last_3d_meshes > 0 { self.last_3d_draws } else { 0 };
+        (s.instances, s.layers, s.meshes_3d, s.layer_cache_bytes) = (self.last_instances, self.last_layers, self.last_3d_meshes, cached);
+        s.cpu_micros = started.elapsed().as_micros() as u64;
+    }
+
+    pub fn frame_stats(&self) -> FrameStats {
+        self.stats
+    }
+
+    /// Bytes of the textures this renderer holds: glyphs, images, offscreen targets and cached layers.
+    pub fn texture_bytes(&self) -> u64 {
+        let atlases = 4 * (self.atlas.size as u64 * self.atlas.size as u64 + self.image_atlas.size as u64 * self.image_atlas.size as u64);
+        let images: u64 = self.images.values().filter(|i| i.texture.is_some()).map(|i| 4 * i.width as u64 * i.height as u64).sum();
+        let targets: u64 = self.targets.iter().chain(&self.retained).map(TargetTex::bytes).sum();
+        atlases + images + targets + self.layer_cache.iter().map(CachedLayer::bytes).sum::<u64>()
+    }
+
+    /// Whether frames may reuse what earlier ones drew (cached layers, partial redraws). On by
+    /// default; off, every frame is drawn from nothing, which benchmarks and tests compare against.
+    pub fn set_reuse(&mut self, on: bool) {
+        self.no_reuse = !on;
+        self.last_flat = None;
+        self.drop_retained();
+    }
+
+    /// Measure how long frames take on the GPU (`FrameStats::gpu_micros`). Returns whether the
+    /// device can.
+    pub fn set_timing(&mut self, on: bool) -> bool {
+        if !on {
+            self.timing = None;
+        } else if self.timing.is_none() {
+            self.timing = Timing::new(&self.device, &self.queue);
+        }
+        self.timing.is_some()
+    }
+
+    /// The last measurement that finished, without waiting for one.
+    fn read_timing(&mut self) -> Option<f64> {
+        let before = self.stats.gpu_micros;
+        let t = self.timing.as_mut()?;
+        let Some(slot) = &t.pending else { return before };
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let Some(ok) = *slot.lock().unwrap_or_else(|e| e.into_inner()) else { return before };
+        t.pending = None;
+        if !ok {
+            return before;
+        }
+        let ticks: [u64; 2] = bytemuck::pod_read_unaligned(&t.read.slice(..).get_mapped_range());
+        t.read.unmap();
+        Some(ticks[1].saturating_sub(ticks[0]) as f64 * t.period / 1000.0)
+    }
+
+    fn drop_retained(&mut self) {
+        self.small_changes = 0;
+        if let Some(t) = self.retained.take() {
+            self.release_target(t);
+        }
+    }
+
+    /// Decide where a flat frame is drawn. `None`: straight to the caller's target. Otherwise into
+    /// the retained page, the whole of it or only the returned area (which may be empty).
+    ///
+    /// The retained page is ours, so nothing here relies on what a swapchain image still holds.
+    fn plan_flat(&mut self, insts: &[Inst], batches: &[Batch], size: (u32, u32), background: Color) -> Option<(TargetTex, Option<[u32; 4]>)> {
+        let textures: Vec<Tex> = batches.iter().map(|b| b.tex).collect();
+        let atlas = self.atlas.generation;
+        let area = self.last_flat.as_ref().filter(|f| f.size == size && f.background == background && f.atlas == atlas && f.textures == textures).map(|f| damage(&f.insts, insts, size));
+        let f = self.last_flat.get_or_insert_with(|| FlatFrame { insts: Vec::new(), textures: Vec::new(), size, background, atlas });
+        f.insts.clear();
+        f.insts.extend_from_slice(insts);
+        (f.textures, f.size, f.background, f.atlas) = (textures, size, background, atlas);
+        let Some(area) = area.filter(|a| a[2] as u64 * a[3] as u64 * 5 < size.0 as u64 * size.1 as u64 * 2 && background.a >= 1.0) else {
+            self.drop_retained();
+            return None;
+        };
+        self.small_changes += 1;
+        if let Some(t) = self.retained.take() {
+            self.stats.damaged_pixels = area[2] as u64 * area[3] as u64;
+            return Some((t, Some(area)));
+        }
+        (self.small_changes >= RETAIN_AFTER).then(|| (self.target(size.0, size.1), None))
+    }
+
+    /// Everything outside a layer's items that its pixels depend on, or `None` when they can
+    /// change without any of it (3D scenes, animated effects).
+    fn content_revisions(&self, items: &[Item]) -> Option<Vec<u64>> {
+        if self.no_reuse {
+            return None;
+        }
+        let mut out = Vec::new();
+        let image = |id: ImageId| self.image_revs.get(&id).copied().unwrap_or(0);
+        for i in items {
+            match i {
+                Item::Scene3D(_) => return None,
+                Item::Image(i) => out.push(image(i.image)),
+                Item::PushLayer(l) => {
+                    out.extend(l.mask.as_ref().map(|m| image(m.image as ImageId)));
+                    if let Some(e) = &l.effect {
+                        if e.animate {
+                            return None;
+                        }
+                        out.push(e.revision());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// The children of a layer in a texture of their own, from the cache when nothing about them
+    /// changed. Hand both results to [`Self::finish_content`] once the layer is composited.
+    fn layer_content(&mut self, list: DisplayList, text: &mut TextSystem, size: (u32, u32), scale: f32, enc: &mut wgpu::CommandEncoder) -> (TargetTex, Option<usize>) {
+        let revs = self.content_revisions(&list.items);
+        let (xf, skip) = leading_transform(&list.items);
+        let found = revs.as_ref().and_then(|revs| {
+            self.layer_cache.iter().position(|c| {
+                c.size == size && c.scale == scale && c.revs == *revs && c.xf.iter().zip(&xf).all(|(a, b)| (a - b).abs() < 1.0 / 512.0) && c.items[c.skip..] == list.items[skip..]
+            })
+        });
+        if let Some(i) = found {
+            self.layer_cache[i].used = self.frame;
+            if let Some(t) = self.layer_cache[i].tex.take() {
+                self.stats.layers_reused += 1;
+                return (t, Some(i));
+            }
+        }
+        let t = self.target(size.0, size.1);
+        let outer = std::mem::replace(&mut self.rendering_layer, true);
+        self.render_inner(&list, text, &t.view, size, scale, enc);
+        self.rendering_layer = outer;
+        // Glyphs left out of a full atlas appear next frame.
+        let whole = !self.atlas.overflowed;
+        match (found, revs) {
+            (Some(i), _) if whole && self.layer_cache.iter().map(CachedLayer::bytes).sum::<u64>() + t.bytes() <= LAYER_CACHE_BYTES => (t, Some(i)),
+            (None, Some(revs)) if whole => {
+                self.layer_cache.push(CachedLayer { xf, skip, items: list.items, revs, size, scale, tex: None, blur: None, used: self.frame });
+                (t, None)
+            }
+            _ => (t, None),
+        }
+    }
+
+    fn finish_content(&mut self, t: TargetTex, slot: Option<usize>) {
+        match slot {
+            Some(i) => self.layer_cache[i].tex = Some(t),
+            None => self.release_target(t),
+        }
+    }
+
+    /// Run `effect` over a layer's content. `to_layer` maps box-local logical pixels to texels.
+    fn run_effect(&mut self, effect: &crate::effects::Effect, content: &TargetTex, to_layer: Matrix, info: &LayerInfo, enc: &mut wgpu::CommandEncoder) -> TargetTex {
+        let out = self.target(content.width, content.height);
+        let [a, b, c, d, x, y] = to_layer;
+        let det = if (a * d - b * c).abs() < 1e-9 { 1e-9 } else { a * d - b * c };
+        let frame = crate::effects::Frame {
+            fwd: [a, b, c, d],
+            inv: [d / det, -b / det, -c / det, a / det],
+            origin: [x, y, content.width as f32, content.height as f32],
+            bounds: [info.rect[2], info.rect[3], effect.margin, info.radius],
+            time: [effect.time(), det.abs().sqrt(), 0.0, 0.0],
+        };
+        let slot = self.take_comp_slot();
+        self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&frame));
+        effect.draw(enc, self.format, &self.comp.slots[slot].u_buf, &content.view, &self.comp.sampler, &out.view);
+        self.stats.passes += 1;
+        self.stats.draws += 1;
+        out
     }
 
     /// Record a display list into `enc` without submitting. The ordinary no-layer path
@@ -1742,7 +2075,7 @@ impl Renderer {
     fn render_inner(&mut self, list: &DisplayList, text: &mut TextSystem, target: &wgpu::TextureView, size_px: (u32, u32), scale: f32, enc: &mut wgpu::CommandEncoder) {
         if !list.has_layers {
             let mut slot = self.take_draw_slot();
-            self.render_chunk(list, text, enc, target, size_px, scale, !self.rendering_layer, &mut slot);
+            self.render_chunk(list, text, enc, target, size_px, scale, true, &mut slot);
             self.active_draw_slots.push(slot);
             return;
         }
@@ -1822,6 +2155,23 @@ impl Renderer {
         self.last_batches += batches.len();
         self.last_size = size_px;
 
+        let flat = clear && !self.rendering_layer && !list.has_layers && !list.has_3d && !self.webgl2 && !self.no_reuse;
+        let retained = if flat { self.plan_flat(&insts, &batches, size_px, list.background) } else { None };
+        let area = retained.as_ref().and_then(|r| r.1);
+        let page = insts.len() as u32;
+        if area.is_some() {
+            // The background of the area being redrawn, in place of a clear.
+            insts.push(Inst {
+                rect: [0.0, 0.0, size_px.0 as f32, size_px.1 as f32],
+                xf0: [1.0, 0.0, 0.0, 1.0],
+                clip: NO_CLIP,
+                uv: [1.0 / ATLAS_SIZE as f32, 1.0 / ATLAS_SIZE as f32, 0.0, 0.0],
+                clip_info: [0.0, 0.0, 1.0, 0.0],
+                c: [mul_alpha(list.background, 1.0), [0.0; 4], [0.0; 4], [0.0; 4]],
+                ..Default::default()
+            });
+        }
+
         if insts.len() > slot.inst_cap {
             // Headroom growth: 25% + 256 instances of slack, rounded up, so a
             // frame that jitters around a power of two does not reallocate
@@ -1848,16 +2198,18 @@ impl Renderer {
         self.queue.write_buffer(&slot.globals_buf, 0, bytemuck::bytes_of(&Globals { viewport: [size_px.0 as f32, size_px.1 as f32], pad: [0.0; 2] }));
 
         let bg = list.background;
-        let load = if clear {
+        let load = if clear && area.is_none() {
             wgpu::LoadOp::Clear(wgpu::Color { r: bg.r as f64, g: bg.g as f64, b: bg.b as f64, a: bg.a as f64 })
         } else {
             wgpu::LoadOp::Load
         };
-        {
+        let out = retained.as_ref().map_or(target, |r| &r.0.view);
+        if area.is_none_or(|a| a[2] > 0 && a[3] > 0) {
+            self.stats.passes += 1;
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rendrix pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: out,
                     resolve_target: None,
                     ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
@@ -1895,6 +2247,11 @@ impl Renderer {
                 }
             } else {
                 pass.set_bind_group(0, &slot.globals_bind, &[]);
+                if let Some([x, y, w, h]) = area {
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.set_bind_group(1, &self.atlas.bind, &[]);
+                    pass.draw(0..4, page..page + 1);
+                }
                 for b in &batches {
                     let bind = match b.tex {
                         Tex::White => &self.white_bind,
@@ -1910,6 +2267,10 @@ impl Renderer {
                 }
             }
         }
+        if let Some((t, _)) = retained {
+            self.blit_frame(enc, &t, target, size_px);
+            self.retained = Some(t);
+        }
         // 3D viewports composite on top of the 2D frame in the same encoder, so
         // `render_to_rgba` captures them too. Pure-2D frames skip everything: no
         // store lock (flag check), no depth texture, no extra submit.
@@ -1921,6 +2282,7 @@ impl Renderer {
             std::mem::swap(&mut self.td_frame_buf, &mut slot.td_frame_buf);
             std::mem::swap(&mut self.td_mesh_buf, &mut slot.td_mesh_buf);
             std::mem::swap(&mut self.td_bind, &mut slot.td_bind);
+            self.stats.passes += 1;
             self.last_3d_meshes += self.composite_3d(enc, target, &dv, &scenes, size_px, list.scenes.as_deref());
             std::mem::swap(&mut self.td_frame_buf, &mut slot.td_frame_buf);
             std::mem::swap(&mut self.td_mesh_buf, &mut slot.td_mesh_buf);
@@ -1979,6 +2341,11 @@ impl Renderer {
     /// Return a target to the bounded LRU pool.
     fn release_target(&mut self, mut t: TargetTex) {
         t.last_use = self.target_clock;
+        if self.targets.len() >= MAX_TARGETS {
+            if let Some(i) = self.targets.iter().enumerate().min_by_key(|(_, t)| t.last_use).map(|(i, _)| i) {
+                self.targets.remove(i);
+            }
+        }
         self.targets.push(t);
     }
 
@@ -2105,6 +2472,7 @@ impl Renderer {
             quv: [0.0, 0.0, 1.0, 1.0],
         };
         self.queue.write_buffer(&self.comp.u_buf, 0, bytemuck::bytes_of(&u));
+        self.stats.passes += 1;
         let tb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rendrix blit bind"),
             layout: &self.comp.t_layout,
@@ -2132,11 +2500,13 @@ impl Renderer {
             pass.set_bind_group(0, &self.comp.u_bind, &[]);
             pass.set_bind_group(1, &tb, &[]);
             pass.draw(0..3, 0..1);
+            self.stats.draws += 1;
         }
     }
 
     /// Clear one offscreen target to `bg`, recorded into the shared frame encoder.
     fn clear_target(&mut self, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, bg: Color) {
+        self.stats.passes += 1;
         {
             let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rendrix layer clear pass"),
@@ -2178,6 +2548,7 @@ impl Renderer {
         let slot = self.take_comp_slot();
         self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
         let ub = self.comp.slots[slot].bind.clone();
+        self.stats.passes += 1;
         let tb = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rendrix blur-h bind"),
             layout: &self.comp.t_layout,
@@ -2205,6 +2576,7 @@ impl Renderer {
             pass.set_bind_group(0, &ub, &[]);
             pass.set_bind_group(1, &tb, &[]);
             pass.draw(0..4, 0..1);
+            self.stats.draws += 1;
         }
     }
 
@@ -2268,18 +2640,13 @@ impl Renderer {
             has_3d: children.iter().any(|i| matches!(i, Item::Scene3D(_))),
             has_layers: children.iter().any(|i| matches!(i, Item::PushLayer(_))),
         };
-        let layer_tex = self.target(lw, lh);
-        self.clear_target(enc, &layer_tex.view, Color::from_u8(0, 0, 0, 0.0));
-        let prev = self.rendering_layer;
-        self.rendering_layer = true;
-        self.render_inner(&child_list, text, &layer_tex.view, (lw, lh), k, enc);
-        self.rendering_layer = prev;
+        let (layer_tex, slot) = self.layer_content(child_list, text, (lw, lh), k, enc);
         // The quad covers the whole padded texture (the plane grown by the pad), so the
         // transparent ring fades the edges under bilinear sampling.
         let (tw, th) = (lw as f32 / k, lh as f32 / k);
         let cs = [corner(r[0] - ex, r[1] - ex), corner(r[0] - ex + tw, r[1] - ex), corner(r[0] - ex, r[1] - ex + th), corner(r[0] - ex + tw, r[1] - ex + th)];
         if cs.iter().any(|c| c.2 <= 1e-4) {
-            self.release_target(layer_tex);
+            self.finish_content(layer_tex, slot);
             return;
         }
         let (bx0, by0, bx1, by1) = cs.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |a, c| (a.0.min(c.0 / c.2), a.1.min(c.1 / c.2), a.2.max(c.0 / c.2), a.3.max(c.1 / c.2)));
@@ -2301,9 +2668,10 @@ impl Renderer {
             qw: [cs[0].2, cs[1].2, cs[2].2, cs[3].2],
             quv: [0.0, 0.0, 1.0, 1.0],
         };
-        let slot = self.take_comp_slot();
-        self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
-        let ub = self.comp.slots[slot].bind.clone();
+        let us = self.take_comp_slot();
+        self.queue.write_buffer(&self.comp.slots[us].u_buf, 0, bytemuck::bytes_of(&u));
+        let ub = self.comp.slots[us].bind.clone();
+        self.stats.passes += 1;
         let tbind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rendrix projected layer bind"),
             layout: &self.comp.t_layout,
@@ -2335,8 +2703,9 @@ impl Renderer {
             pass.set_bind_group(0, &ub, &[]);
             pass.set_bind_group(1, &tbind, &[]);
             pass.draw(0..4, 0..1);
+            self.stats.draws += 1;
         }
-        self.release_target(layer_tex);
+        self.finish_content(layer_tex, slot);
     }
 
     /// Render one isolated layer: children into a transparent target, then composite it
@@ -2385,7 +2754,8 @@ impl Renderer {
             .filter_map(|op| if let FilterOp::DropShadow { dx, dy, sigma, color } = *op { (color.a > 0.0).then_some((dx, dy, sigma, color)) } else { None })
             .collect();
         let shadow_reach = shadows.iter().map(|(dx, dy, s, _)| dx.abs().max(dy.abs()) + s * 3.5).fold(0.0f32, f32::max);
-        let reach = ((cb + bb) * 3.5 + shadow_reach) * scale + 2.0;
+        let margin = info.effect.as_ref().map_or(0.0, |e| e.margin * (xf[0].abs() + xf[2].abs()).max(xf[1].abs() + xf[3].abs()));
+        let reach = ((cb + bb) * 3.5 + shadow_reach) * scale + margin + 2.0;
         let x0 = (x0f - reach).floor().max(0.0);
         let y0 = (y0f - reach).floor().max(0.0);
         let x1 = (x1f + reach).ceil().min(size_px.0 as f32);
@@ -2415,15 +2785,11 @@ impl Renderer {
             has_3d: children.iter().any(|i| matches!(i, Item::Scene3D(_))),
             has_layers: children.iter().any(|i| matches!(i, Item::PushLayer(_))),
         };
-        let mut layer_tex = self.target(lw, lh);
-        // Pooled targets keep their previous contents. The layer quad covers the padded
-        // rect (reach + 2px), which `coverage()` treats as fully inside, so any stale
-        // pixel in that ring would be composited. Always start transparent.
-        self.clear_target(enc, &layer_tex.view, Color::from_u8(0, 0, 0, 0.0));
-        let prev_rendering_layer = self.rendering_layer;
-        self.rendering_layer = true;
-        self.render_inner(&child_list, text, &layer_tex.view, (lw, lh), scale, enc);
-        self.rendering_layer = prev_rendering_layer;
+        let (content, slot) = self.layer_content(child_list, text, (lw, lh), scale, enc);
+        let (mut layer_tex, content) = match &info.effect {
+            Some(e) => (self.run_effect(e, &content, mat_mul([1.0, 0.0, 0.0, 1.0, -x0, -y0], mat_mul(xf, [1.0, 0.0, 0.0, 1.0, r[0], r[1]])), info, enc), Some(content)),
+            None => (content, None),
+        };
 
         // The raw backdrop is the accumulated prefix snapshot (never the texture being
         // written to), so the REPLACE composite can cross-fade antialiased edges with it.
@@ -2434,13 +2800,20 @@ impl Renderer {
         let (csig, bsig) = (cb * scale, bb * scale);
         // Separable blur: horizontal half into a layer-sized / full-viewport intermediate,
         // vertical half in the composite fragment shader. No-blur layers skip both passes.
-        let content_h = if csig > 0.05 {
-            Some(self.target(lw, lh))
-        } else {
-            None
-        };
-        if let Some(h) = content_h.as_ref() {
-            self.blur_horizontal(enc, h, csig, false, &layer_tex.view, &raw_view);
+        // The blur of cached content is as good as new.
+        let blur_slot = slot.filter(|_| content.is_none());
+        let mut content_h = None;
+        if let Some((s, t)) = blur_slot.and_then(|i| self.layer_cache[i].blur.take()) {
+            if s == csig {
+                content_h = Some(t);
+            } else {
+                self.release_target(t);
+            }
+        }
+        if content_h.is_none() && csig > 0.05 {
+            let h = self.target(lw, lh);
+            self.blur_horizontal(enc, &h, csig, false, &layer_tex.view, &raw_view);
+            content_h = Some(h);
         }
         let backdrop_h = if backdrop_needed && bsig > 0.05 {
             Some(self.target(size_px.0, size_px.1))
@@ -2514,16 +2887,16 @@ impl Renderer {
             qw: [0.0; 4],
             quv: [0.0, 0.0, 1.0, 1.0],
         };
-        let slot = self.take_comp_slot();
-        self.queue.write_buffer(&self.comp.slots[slot].u_buf, 0, bytemuck::bytes_of(&u));
+        let us = self.take_comp_slot();
+        self.queue.write_buffer(&self.comp.slots[us].u_buf, 0, bytemuck::bytes_of(&u));
         if !poly_px.is_empty() {
             let mut data = vec![[0.0f32, 0.0f32, 0.0f32, 0.0f32]; MAX_POLY_POINTS];
             for (d, p) in data.iter_mut().zip(poly_px.iter().take(MAX_POLY_POINTS)) {
                 *d = [p[0], p[1], 0.0, 0.0];
             }
-            self.queue.write_buffer(&self.comp.slots[slot].poly_buf, 0, bytemuck::cast_slice(&data));
+            self.queue.write_buffer(&self.comp.slots[us].poly_buf, 0, bytemuck::cast_slice(&data));
         }
-        let ub = self.comp.slots[slot].bind.clone();
+        let ub = self.comp.slots[us].bind.clone();
         if layer_tex.comp_bind.as_ref().is_none_or(|(s, _)| *s != sig) {
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rendrix composite textures bind"),
@@ -2592,7 +2965,9 @@ impl Renderer {
                 pass.set_bind_group(0, &ub, &[]);
                 pass.set_bind_group(1, &sbind, &[]);
                 pass.draw(0..4, 0..1);
+                self.stats.draws += 1;
             }
+            self.stats.passes += 1;
             if let Some(h) = blurred {
                 self.release_target(h);
             }
@@ -2622,14 +2997,24 @@ impl Renderer {
             pass.set_bind_group(0, &ub, &[]);
             pass.set_bind_group(1, &tbind, &[]);
             pass.draw(0..4, 0..1);
+            self.stats.draws += 1;
         }
-        if let Some(h) = content_h {
-            self.release_target(h);
+        self.stats.passes += 1;
+        match (content_h, blur_slot) {
+            (Some(h), Some(i)) => self.layer_cache[i].blur = Some((csig, h)),
+            (Some(h), None) => self.release_target(h),
+            _ => {}
         }
         if let Some(h) = backdrop_h {
             self.release_target(h);
         }
-        self.release_target(layer_tex);
+        match content {
+            Some(c) => {
+                self.release_target(layer_tex);
+                self.finish_content(c, slot);
+            }
+            None => self.finish_content(layer_tex, slot),
+        }
     }
 
     /// Render to an offscreen RGBA8 image and read it back (used for screenshots and tests).
@@ -2669,7 +3054,10 @@ impl Renderer {
             let _ = tx.send(r);
         });
         let _ = self.device.poll(wgpu::PollType::Wait);
-        rx.recv().expect("map channel").expect("map readback");
+        // A device lost meanwhile has no pixels to give.
+        if !matches!(rx.try_recv(), Ok(Ok(()))) {
+            return vec![0; (w * h * 4) as usize];
+        }
         let data = slice.get_mapped_range();
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for row in 0..h {
@@ -2782,6 +3170,8 @@ impl Renderer {
                     let mut i = base(im.rect, 4.0);
                     i.radii = clamp_radii(im.radii, im.rect[2], im.rect[3]);
                     i.c[0] = [1.0, 1.0, 1.0, op];
+                    // The shader ignores this for images; `damage` sees new pixels by it.
+                    i.clip_info[3] = self.image_revs.get(&im.image).copied().unwrap_or(0) as f32;
                     // Small images live in the shared atlas: remap their normalised
                     // sub-rect into the slot's patch of that texture so consecutive
                     // images share one bind group and merge into one batch. Canvas
@@ -2798,6 +3188,7 @@ impl Renderer {
                         push_inst(insts, batches, Tex::ImageAtlas, i, blur_local);
                     } else {
                         i.uv = im.uv;
+                        i.extra[1] = self.images.get(&im.image).is_some_and(|t| t.opaque) as u8 as f32;
                         push_inst(insts, batches, Tex::Image(im.image), i, blur_local);
                     }
                 }
@@ -3309,6 +3700,72 @@ impl Renderer {
     }
 }
 
+/// The device pixels an instance can touch, as the vertex shader places it.
+fn footprint(i: &Inst) -> [f32; 4] {
+    let pad = i.extra[3] + 1.5;
+    let (x0, y0, x1, y1) = (i.rect[0] - pad, i.rect[1] - pad, i.rect[0] + i.rect[2] + pad, i.rect[1] + i.rect[3] + pad);
+    let m = [i.xf0[0], i.xf0[1], i.xf0[2], i.xf0[3], i.xf1[0], i.xf1[1]];
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        let (x, y) = mat_apply(m, x, y);
+        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+    }
+    let c = i.clip;
+    [b[0].max(c[0] - 1.0), b[1].max(c[1] - 1.0), b[2].min(c[0] + c[2] + 1.0), b[3].min(c[1] + c[3] + 1.0)]
+}
+
+/// Bounds of every pixel that can differ between two frames, given everything they draw in
+/// order: what lies between their common beginning and their common end.
+fn damage(old: &[Inst], new: &[Inst], size: (u32, u32)) -> [u32; 4] {
+    let same = |a: &Inst, b: &Inst| bytemuck::bytes_of(a) == bytemuck::bytes_of(b);
+    let head = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
+    let (old, new) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+    let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    let mut add = |i: &Inst| {
+        let f = footprint(i);
+        if f[2] > f[0] && f[3] > f[1] {
+            b = [b[0].min(f[0]), b[1].min(f[1]), b[2].max(f[2]), b[3].max(f[3])];
+        }
+    };
+    if old.len() == new.len() {
+        // Same shape: only the pairs that differ count.
+        for (a, b) in old.iter().zip(new).filter(|(a, b)| !same(a, b)) {
+            add(a);
+            add(b);
+        }
+    } else {
+        old.iter().chain(new).for_each(add);
+    }
+    let x = |v: f32| v.clamp(0.0, size.0 as f32) as u32;
+    let y = |v: f32| v.clamp(0.0, size.1 as f32) as u32;
+    let (x0, y0, x1, y1) = (x(b[0].floor()), y(b[1].floor()), x(b[2].ceil()), y(b[3].ceil()));
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+/// The transforms a display list opens with, multiplied together, and how many there are.
+fn leading_transform(items: &[Item]) -> (Matrix, usize) {
+    let mut m = IDENTITY;
+    let mut n = 0;
+    while let Some(Item::PushTransform(t)) = items.get(n) {
+        m = mat_mul(m, *t);
+        n += 1;
+    }
+    (m, n)
+}
+
+impl CachedLayer {
+    fn bytes(&self) -> u64 {
+        self.tex.iter().chain(self.blur.iter().map(|b| &b.1)).map(TargetTex::bytes).sum()
+    }
+}
+
+impl TargetTex {
+    fn bytes(&self) -> u64 {
+        4 * self.width as u64 * self.height as u64
+    }
+}
+
 fn is_open(item: &Item) -> bool {
     matches!(item, Item::PushTransform(_) | Item::PushClip { .. } | Item::PushEllipseClip { .. } | Item::PushOpacity(_) | Item::PushFilter(_) | Item::PushBackdrop(_))
 }
@@ -3381,21 +3838,22 @@ fn plan_segments(items: &[Item]) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut open: Vec<Item> = Vec::new();
     let mut chunk: Vec<Item> = Vec::new();
-    let mut chunk_base = 0usize;
+    // What was open where the current run starts. The run may close some of it, but everything
+    // before that point is still drawn inside it.
+    let mut prefix: Vec<Item> = Vec::new();
+    let flush = |chunk: &mut Vec<Item>, prefix: &[Item], open: &[Item], out: &mut Vec<Segment>| {
+        if !chunk.is_empty() {
+            let mut flat = prefix.to_vec();
+            flat.append(chunk);
+            flat.extend(open.iter().rev().filter_map(closing));
+            out.push(Segment::Flat(FlatSegment { items: flat }));
+        }
+    };
     let mut i = 0usize;
     while i < items.len() {
         match &items[i] {
             Item::PushLayer(info) => {
-                if !chunk.is_empty() {
-                    let mut flat = open[..chunk_base].to_vec();
-                    flat.append(&mut chunk);
-                    for item in open[..chunk_base].iter().rev() {
-                        if let Some(c) = closing(item) {
-                            flat.push(c);
-                        }
-                    }
-                    out.push(Segment::Flat(FlatSegment { items: flat }));
-                }
+                flush(&mut chunk, &prefix, &open, &mut out);
                 let end = matching_pop(items, i + 1);
                 out.push(Segment::Layer {
                     info: info.clone(),
@@ -3403,42 +3861,22 @@ fn plan_segments(items: &[Item]) -> Vec<Segment> {
                     children: if end > i + 1 { items[i + 1..end].to_vec() } else { Vec::new() },
                 });
                 i = (end + 1).min(items.len());
-                chunk_base = open.len();
+                prefix = open.clone();
+                continue;
             }
-            Item::PopLayer => {
-                i += 1;
-            }
-            item if is_open(item) => {
-                open.push(item.clone());
-                chunk.push(item.clone());
-                i += 1;
-            }
-            item if is_close(item) => {
-                open.pop();
-                // If this closed an ancestor that was open when the chunk started, the
-                // replay prefix shrinks with it.
-                if chunk_base > open.len() {
-                    chunk_base = open.len();
+            Item::PopLayer => {}
+            item => {
+                if is_open(item) {
+                    open.push(item.clone());
+                } else if is_close(item) {
+                    open.pop();
                 }
                 chunk.push(item.clone());
-                i += 1;
-            }
-            item => {
-                chunk.push(item.clone());
-                i += 1;
             }
         }
+        i += 1;
     }
-    if !chunk.is_empty() {
-        let mut flat = open[..chunk_base].to_vec();
-        flat.append(&mut chunk);
-        for item in open[..chunk_base].iter().rev() {
-            if let Some(c) = closing(item) {
-                flat.push(c);
-            }
-        }
-        out.push(Segment::Flat(FlatSegment { items: flat }));
-    }
+    flush(&mut chunk, &prefix, &open, &mut out);
     out
 }
 

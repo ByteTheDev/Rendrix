@@ -1580,6 +1580,7 @@ function afterTask() {
   upgradePending();
   let again = true, guard = 0;
   while (again && guard++ < 8) { again = deliverMutations(); }
+  canvasFlush();
   reconcileStrong();
   nodesFreed();
 }
@@ -1707,8 +1708,19 @@ const rendrixApi = { dispatch: rendrixDispatch, timer: runTimer, raf: runRaf, af
 for (const [k, v] of Object.entries(rendrixApi)) Object.defineProperty(global, '__rendrix_' + k, { value: v, configurable: true, enumerable: false, writable: false });
 
 // Public application API (also importable as the `rendrix` module).
+const noGfx = () => { throw new DOMException('rendrix.gfx is not available on this platform', 'NotSupportedError'); };
+const gfxModule = () => gpuLoader ? gpuLoader().gfx : noGfx();
+const gfxApi = Object.freeze({
+  get supported() { return !!gpuLoader && gfxModule().supported; },
+  get adapter() { return gpuLoader ? gfxModule().adapter : null; },
+  stats: () => gfxModule().stats(),
+  get memoryBudget() { return gfxModule().memoryBudget; },
+  set memoryBudget(bytes) { gfxModule().memoryBudget = bytes; },
+  createShader: desc => gfxModule().createShader(desc),
+  createCompute: desc => gfxModule().createCompute(desc),
+});
 const rendrixPublic = Object.freeze({
-  version: '0.6.6', engine: 'rendrix',
+  version: '0.6.7', engine: 'rendrix',
   quit: () => N('quit'),
   window: Object.freeze({ setTitle: t => { document.title = String(t); }, close: () => N('window_close'), resize: (w, h) => N('window_resize', +w, +h), open: (url, target, features) => openWindow(url, target, features) }),
   clipboard: navigatorObj.clipboard,
@@ -1724,6 +1736,8 @@ const rendrixPublic = Object.freeze({
   }),
   globalShortcut,
   tray: trayApi,
+  /** Shader effects, compute and GPU statistics. Loads with its first use; absent in browsers. */
+  gfx: gfxApi,
   shell: Object.freeze({ openExternal: url => { N('open_external', String(url)); return Promise.resolve(); } }),
   update: Object.freeze({
     check: (feedUrl, currentVersion) => nativeUpdate('update_check', String(feedUrl), String(currentVersion === undefined ? rendrixPublic.version : currentVersion)),

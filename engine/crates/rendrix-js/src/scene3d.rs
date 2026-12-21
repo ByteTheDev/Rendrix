@@ -2,17 +2,7 @@
 use crate::engine_trait::Val;
 use crate::host::{base64_decode, DomHost};
 use rendrix_core::Engine;
-use rendrix_gfx::{canvas, canvas_scene::CanvasScene};
-
-fn attr_dim(engine: &rendrix_core::Engine, n: u32, name: &str, def: f32) -> u32 {
-    engine
-        .doc
-        .get_attr(n, name)
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .unwrap_or(def as f64)
-        .max(0.0)
-        .min(canvas::MAX_CANVAS_DIM as f64) as u32
-}
+use rendrix_gfx::canvas_scene::CanvasScene;
 
 /// Route a `scene3d_*` op. Returns `None` when `op` is not a scene op.
 pub fn scene_op(host: &DomHost, op: &str, args: &[Val]) -> Option<Result<Val, String>> {
@@ -152,10 +142,7 @@ fn upsert(host: &DomHost, n: u32, json: &str) -> Result<(), String> {
 }
 
 fn size(engine: &Engine, node: u32) -> (u32, u32) {
-    (
-        attr_dim(engine, node, "width", 300.0),
-        attr_dim(engine, node, "height", 150.0),
-    )
+    crate::canvas_ops::canvas_dims(engine, node)
 }
 
 /// Only visit scene hosts. GC handles both CPU scenes and GPU-only glTF hosts.

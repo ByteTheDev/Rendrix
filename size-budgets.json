@@ -9,10 +9,10 @@
   ],
   "budgets": {
     "win32-x64": {
-      "bytes": 22713344,
-      "measured": 22267392,
-      "date": "2026-12-18",
-      "note": "PR #69 release CI at aa4f65ff, 848,896 B above the previous measurement. The runtime now ships expanded CSS parsing, gradient and mask rendering, 3D and view transitions, and Kurbo-based motion paths. Budget uses the standard 2% headroom rounded up to KiB."
+      "bytes": 23774208,
+      "measured": 23307264,
+      "date": "2026-12-21",
+      "note": "0.6.7 local release build (x64, fat LTO), 870,912 B above a 0.6.6 build from the same machine. Adds the WebGPU API and wgpu's compute and mapping paths behind it, rendrix.gfx, the GPU Canvas 2D backend, the layer cache and device recovery. Budget uses the standard 2% headroom rounded up to KiB. Replace with the CI number when the release is built."
     },
     "android-arm64": {
       "bytes": 17620992,

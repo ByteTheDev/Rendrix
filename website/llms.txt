@@ -17,11 +17,14 @@ Everything in one response: [documentation.html](documentation.html). Machine-re
 - [Build pipeline](reference/pipeline.md): TypeScript to bundle to executable, and hot reload.
 - [Frame loop and input](reference/frame-loop.md): Input, events, one frame, and runtime limits.
 - [Engine internals](reference/engine.md): Crates, DOM, CSS, layout, text and the GPU renderer.
+- [Graphics architecture](reference/graphics.md): GPU ownership, Canvas 2D, layer cache, damage tracking and graphics DevTools.
 - [JavaScript runtime and JSX](reference/javascript.md): QuickJS, the JSX runtime and which Web APIs exist.
 
 ## Reference
 
 - [Native API: the rendrix module](reference/native-api.md): The rendrix module: window, files, dialogs, tray, updates, 3D.
+- [WebGPU](reference/webgpu.md): navigator.gpu on native targets: what works, what does not, memory and device loss.
+- [Shaders on elements](reference/shaders.md): rendrix.gfx: WGSL effects on elements, and compute shaders.
 - [CLI reference](reference/cli.md): Commands, flags, targets, exit codes and environment variables.
 - [Headless testing and screenshots](reference/headless.md): Screenshots, scripted tests and the inspector.
 - [Compatibility matrix](reference/compatibility.md): Exactly what is supported, partial and missing.

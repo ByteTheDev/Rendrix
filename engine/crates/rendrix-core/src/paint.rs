@@ -421,7 +421,7 @@ impl<'a> Painter<'a> {
         // Cull boxes whose whole footprint (including scrollable overflow, shadows and outlines) is
         // outside the current clip: nothing below them can be visible or hit.
         if node.id != self.root as u64 {
-            let reach = style.box_shadow.iter().map(|s| s.blur + s.spread.abs() + s.dx.abs().max(s.dy.abs())).fold(0.0f32, f32::max) + style.outline_width + style.outline_offset.abs() + 2.0;
+            let reach = style.box_shadow.iter().map(|s| s.blur + s.spread.abs() + s.dx.abs().max(s.dy.abs())).fold(0.0f32, f32::max) + style.outline_width + style.outline_offset.abs() + 2.0 + self.engine.effect(node.id as NodeId).map_or(0.0, |e| e.margin);
             let (ew, eh) = (b.width.max(b.content_width + b.border[3]), b.height.max(b.content_height + b.border[0]));
             let ext = [rect[0] - reach, rect[1] - reach, ew + 2.0 * reach, eh + 2.0 * reach];
             let screen = aabb(self.cur_xf(), if style.has_transform() { transformed_bounds(&style, ext, rect) } else { ext });
@@ -531,6 +531,13 @@ impl<'a> Painter<'a> {
         // A gradient `mask-image` is drawn, alpha inverted, into a `destination-out` layer over
         // the box's isolated group, just before that group closes.
         let mask_gradient = style.mask_gradient.as_ref().map(|g| self.mask_gradient_items(g, &style, rect));
+        let effect = if is_real { self.engine.effect(node.id as NodeId).cloned() } else { None };
+        if let Some(e) = &effect {
+            e.tick(self.engine.now);
+            if e.animate {
+                self.engine.effect_running.set(true);
+            }
+        }
         let needs_layer = mask.is_some()
             || mask_gradient.is_some()
             || style.opacity < 1.0
@@ -538,7 +545,8 @@ impl<'a> Painter<'a> {
             || style.filter.iter().any(|o| !o.is_instance_foldable())
             || polygon.is_some()
             || style.mix_blend_mode != rendrix_css::BlendMode::Normal
-            || style.isolation;
+            || style.isolation
+            || effect.is_some();
         if needs_layer {
             self.list.push(Item::PushLayer(LayerInfo {
                 blend: style.mix_blend_mode,
@@ -551,6 +559,7 @@ impl<'a> Painter<'a> {
                 backdrop: style.backdrop_filter.clone(),
                 polygon: polygon.unwrap_or_default(),
                 projection: None,
+                effect,
             }));
             pops.push(Item::PopLayer);
             // Emitted (in reverse) just before the group's `PopLayer`.
@@ -1403,7 +1412,7 @@ impl<'a> Painter<'a> {
         let mut order: Vec<(i32, i32, usize)> = Vec::with_capacity(node.children.len());
         for (i, c) in node.children.iter().enumerate() {
             let cs = &c.style;
-            let positioned = cs.position != rendrix_css::Position::Static || cs.creates_stacking_context();
+            let positioned = cs.position != rendrix_css::Position::Static || cs.creates_stacking_context() || (c.id & ANON == 0 && engine.effect(c.id as NodeId).is_some());
             let z = if positioned { cs.z_index.unwrap_or(0) } else { 0 };
             let group = if !positioned { 1 } else if z < 0 { 0 } else if z == 0 { 2 } else { 3 };
             order.push((group, if group == 0 || group == 3 { z } else { 0 }, i));

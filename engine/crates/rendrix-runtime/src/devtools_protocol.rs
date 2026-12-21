@@ -759,6 +759,12 @@ impl DevtoolsServer {
             // ---- Rendrix extensions ----
             "Rendrix.getSnapshot" => Ok(inspector::snapshot(session)),
             "Rendrix.getStats" => Ok(compact_stats(session)),
+            // Frames are measured from the first call on; `{"measure": false}` stops it.
+            "Rendrix.getGraphics" => {
+                let graphics = inspector::graphics(session);
+                session.measure_gpu = params.get("measure").and_then(Value::as_bool).unwrap_or(true);
+                Ok(graphics)
+            }
             "Rendrix.overlay.open" => {
                 let d = self.ensure_overlay(session).map_err(runtime_err)?;
                 session.js.eval("__rendrixDevtools.open()").map_err(|e| runtime_err(e.to_string()))?;

@@ -94,7 +94,7 @@ The runtime prints `[devtools] listening on http://127.0.0.1:<port> (ws://127.0.
 - `Page`: `enable`, `disable`, `getLayoutMetrics`, `captureScreenshot` (PNG base64)
 - `Input`: `dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`
 - `Overlay`: `enable`, `disable`, `highlightNode`, `hideHighlight`
-- `Rendrix`: `getSnapshot` (same payload as `--inspect`), `getStats`, `overlay.{open,close,toggle,select,state}`, `reload` (state-preserving hot reload), `close`
+- `Rendrix`: `getSnapshot` (same payload as `--inspect`), `getStats`, `getGraphics` (adapter, GPU resources, canvas backends, shader errors; draw calls, passes, layers and timings of the last frame from the second call on, until `{ "measure": false }`), `overlay.{open,close,toggle,select,state}`, `reload` (state-preserving hot reload), `close`
 
 Requests with non-loopback `Host` headers or non-loopback `Origin` headers on WebSocket upgrade are rejected
 with `403 Forbidden`. When `--devtools-port` is omitted, no listener thread or socket is created.

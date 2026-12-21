@@ -18,6 +18,8 @@ pub mod sourcemap;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod store;
 pub mod canvas_ops;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod webgpu;
 
 pub use engine_trait::{Host, JsEngine, JsError, Val};
 pub use host::{DomHost, Permissions, SocketBackend, StorageBackend, WindowCommand, WindowOpenRequest};
