@@ -3357,6 +3357,7 @@ dependencies = [
  "rendrix-dom",
  "rendrix-gfx",
  "rendrix-layout",
+ "rendrix-sched",
  "web-time",
  "wgpu",
 ]
@@ -3392,6 +3393,7 @@ dependencies = [
  "read-fonts",
  "rendrix-css",
  "rendrix-layout",
+ "rendrix-sched",
  "serde",
  "serde_json",
  "sys-locale",
@@ -3472,6 +3474,7 @@ dependencies = [
  "rendrix-dom",
  "rendrix-gfx",
  "rendrix-js",
+ "rendrix-sched",
  "serde",
  "serde_json",
  "tray-icon",
@@ -3482,6 +3485,10 @@ dependencies = [
  "winit",
  "zbus",
 ]
+
+[[package]]
+name = "rendrix-sched"
+version = "0.6.7"
 
 [[package]]
 name = "rendrix-web"

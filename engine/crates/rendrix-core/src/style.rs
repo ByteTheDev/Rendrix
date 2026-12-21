@@ -3,10 +3,11 @@
 use crate::Engine;
 use rendrix_css::animation::{interpolate_property, property_differs, sample_animation, ANIMATABLE};
 use rendrix_css::parser::{MediaQueryList, Rule};
-use rendrix_css::{compute_style, with_container_basis, ComputedStyle, ContainerInfo, ContainerType, MediaContext, Origin, PseudoElement, RuleSet, StyleContext, TimingFunction};
+use rendrix_css::{compute_style, compute_style_shared, with_container_basis, ComputedStyle, ContainerInfo, ContainerType, MediaContext, Origin, PseudoElement, RuleSet, StyleCache, StyleContext, TimingFunction};
 use rendrix_dom::{ElRef, NodeId, NodeKind};
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct ActiveTransition {
     pub prop: &'static str,
     /// The effective (possibly mid-transition) style when the transition started.
@@ -23,6 +24,65 @@ pub struct ActiveAnimation {
     pub spec_index: usize,
     pub finished: bool,
     pub start: f64,
+}
+
+/// Elements a restyle must cover before other threads help, so that small updates do not pay for
+/// wakeups. Provisional: not yet tuned with `examples/pipeline_bench.rs`.
+const PARALLEL_STYLE_MIN: usize = 512;
+
+/// What computing styles reads. Nothing in it changes while subtrees are computed.
+struct StyleView<'a> {
+    doc: &'a rendrix_dom::Document,
+    rules: &'a RuleSet,
+    styles: &'a [Option<Arc<ComputedStyle>>],
+    pseudo: &'a std::collections::HashMap<(NodeId, bool), Arc<ComputedStyle>>,
+    sc: &'a StyleContext,
+    shallow: bool,
+}
+
+/// One element's new style, not stored yet.
+struct Restyled {
+    id: NodeId,
+    /// The element's previous style object if nothing changed.
+    style: Arc<ComputedStyle>,
+    changed: bool,
+    /// The change can move boxes.
+    layout: bool,
+    /// `::before` and `::after`, where they differ from the stored ones.
+    before: Option<Option<Arc<ComputedStyle>>>,
+    after: Option<Option<Arc<ComputedStyle>>>,
+}
+
+impl StyleView<'_> {
+    /// Compute one node, append it to `done` and its children to `next`, last child first: popping
+    /// from the end walks the tree in document order.
+    fn compute(&self, id: NodeId, parent: Option<&Arc<ComputedStyle>>, cache: &mut StyleCache, done: &mut Vec<Restyled>, next: &mut Vec<(NodeId, Option<Arc<ComputedStyle>>)>) {
+        let first = next.len();
+        match &self.doc.node(id).kind {
+            NodeKind::Document => next.extend(self.doc.children(id).map(|k| (k, None))),
+            NodeKind::Element(data) => {
+                let el = ElRef::new(self.doc, id);
+                let new = compute_style_shared(&el, self.rules, &data.inline_style, parent, self.sc, None, cache).expect("an element always has a style");
+                let pseudo = |which, key, cache: &mut StyleCache| {
+                    let fresh = compute_style_shared(&el, self.rules, &[], Some(&new), self.sc, Some(which), cache).filter(|s| s.content.is_some());
+                    (fresh.as_deref() != self.pseudo.get(&(id, key)).map(|s| &**s)).then_some(fresh)
+                };
+                let before = pseudo(PseudoElement::Before, true, cache);
+                let after = pseudo(PseudoElement::After, false, cache);
+                let old = self.styles.get(id as usize).and_then(|s| s.as_ref());
+                let changed = !old.is_some_and(|o| Arc::ptr_eq(o, &new) || **o == *new);
+                let layout = changed && !old.is_some_and(|o| o.layout_eq(&new));
+                // Keep the old object when nothing changed so cached comparisons stay cheap.
+                let style = if changed { new } else { old.cloned().unwrap_or(new) };
+                let skip = |k: NodeId| self.shallow && !changed && self.styles.get(k as usize).is_some_and(|s| s.is_some());
+                let element = |k: NodeId| matches!(self.doc.node(k).kind, NodeKind::Element(_));
+                next.extend(self.doc.children(id).filter(|k| element(*k) && !skip(*k)).map(|k| (k, Some(style.clone()))));
+                done.push(Restyled { id, style, changed, layout, before, after });
+            }
+            _ => {}
+        }
+        next[first..].reverse();
+    }
 }
 
 #[derive(Default)]
@@ -318,80 +378,83 @@ impl Engine {
         self.style_changed
     }
 
-    fn restyle_subtree(&mut self, id: NodeId, parent_style: Option<Arc<ComputedStyle>>, sc: &StyleContext, shallow: bool) {
-        match &self.doc.node(id).kind {
-            NodeKind::Document => {
-                let kids: Vec<NodeId> = self.doc.children(id).collect();
-                for k in kids {
-                    self.restyle_subtree(k, None, sc, shallow);
+    /// Restyle `start` and everything below it. `shallow` leaves out children of elements whose
+    /// style came out unchanged.
+    ///
+    /// Styles are computed first, from data nothing writes meanwhile, and stored afterwards on this
+    /// thread in an order that does not depend on how the work was split. An element needs only its
+    /// parent's style, so disjoint subtrees are independent and large ones are computed in parallel.
+    fn restyle_subtree(&mut self, start: NodeId, parent_style: Option<Arc<ComputedStyle>>, sc: &StyleContext, shallow: bool) {
+        let view = StyleView { doc: &self.doc, rules: &self.rules, styles: &self.styles, pseudo: &self.pseudo, sc, shallow };
+        let mut done = Vec::new();
+        let mut cache = StyleCache::default();
+        let mut front = vec![(start, parent_style)];
+        // Counting stops at the threshold, so a small restyle pays for a few nodes only.
+        let parallel = self.threads > 1 && !shallow && self.doc.walk(start).take(PARALLEL_STYLE_MIN).count() == PARALLEL_STYLE_MIN;
+        if !parallel {
+            while let Some((id, parent)) = front.pop() {
+                view.compute(id, parent.as_ref(), &mut cache, &mut done, &mut front);
+            }
+            (self.stats.style_shared, self.stats.style_computed) = (self.stats.style_shared + cache.hits, self.stats.style_computed + cache.misses);
+            self.store_styles(done);
+            return;
+        }
+        // Widen level by level until there are enough subtrees to hand out.
+        while !front.is_empty() && front.len() < self.threads * 16 {
+            for (id, parent) in std::mem::take(&mut front) {
+                view.compute(id, parent.as_ref(), &mut cache, &mut done, &mut front);
+            }
+        }
+        // Several pieces per thread level out subtrees of different sizes; each piece keeps its own
+        // cache, so no style is shared under a lock.
+        let grain = front.len().div_ceil(self.threads * 8).max(1);
+        let parts = rendrix_sched::pool().map(front.len().div_ceil(grain), 1, self.threads, |piece| {
+            let mut cache = StyleCache::default();
+            let mut done = Vec::new();
+            let mut stack = Vec::new();
+            for root in &front[piece * grain..((piece + 1) * grain).min(front.len())] {
+                stack.push(root.clone());
+                while let Some((id, parent)) = stack.pop() {
+                    view.compute(id, parent.as_ref(), &mut cache, &mut done, &mut stack);
                 }
             }
-            NodeKind::Element(_) => {
-                let new = {
-                    let el = ElRef::new(&self.doc, id);
-                    let inline = self.doc.element(id).unwrap().inline_style.clone();
-                    Arc::new(compute_style(&el, &self.rules, &inline, parent_style.as_deref(), sc, None))
-                };
-                for (which, key) in [(PseudoElement::Before, true), (PseudoElement::After, false)] {
-                    let fresh = self.pseudo_style(id, which, &new, sc);
-                    let prev = self.pseudo.get(&(id, key)).cloned();
-                    if fresh.as_deref() != prev.as_deref() {
-                        self.style_changed = true;
-                        // Generated boxes affect layout; be conservative.
-                        self.style_layout_changed = true;
-                    }
-                    match fresh {
-                        Some(s) => {
-                            if let Some(prev) = self.pseudo.insert((id, key), s.clone()) {
-                                self.retire_style_features(Some(&prev));
-                            }
-                            self.count_style_features(&s);
-                        }
-                        None => {
-                            if let Some(prev) = self.pseudo.remove(&(id, key)) {
-                                self.retire_style_features(Some(&prev));
-                            }
-                        }
-                    }
-                }
-                let old = self.styles[id as usize].take();
-                let unchanged = old.as_ref().is_some_and(|o| **o == *new);
-                if !unchanged {
-                    self.style_changed = true;
-                    // New boxes always need layout; otherwise only when a
-                    // layout-affecting property differs (paint-only changes skip Taffy).
-                    let layout_diff = match old.as_ref() {
-                        None => true,
-                        Some(o) => !o.layout_eq(&new),
-                    };
-                    if layout_diff {
-                        self.style_layout_changed = true;
-                    }
-                }
-                self.update_motion(id, old.as_ref(), &new);
-                if !unchanged {
-                    self.retire_style_features(old.as_deref());
-                }
-                // Keep the old Arc when nothing changed so cached comparisons stay cheap.
-                let kept = if unchanged { old.unwrap() } else { new };
-                self.count_style_features(&kept);
-                self.styles[id as usize] = Some(kept.clone());
-                let kids: Vec<NodeId> = self.doc.children(id).collect();
-                for k in kids {
-                    if shallow && unchanged && self.styles.get(k as usize).is_some_and(|s| s.is_some()) {
-                        continue;
-                    }
-                    self.restyle_subtree(k, Some(kept.clone()), sc, shallow);
-                }
-            }
-            _ => {}
+            (done, cache.hits, cache.misses)
+        });
+        self.stats.style_shared += cache.hits + parts.iter().map(|p| p.1).sum::<u64>();
+        self.stats.style_computed += cache.misses + parts.iter().map(|p| p.2).sum::<u64>();
+        self.store_styles(done);
+        for (done, ..) in parts {
+            self.store_styles(done);
         }
     }
 
-    fn pseudo_style(&self, id: NodeId, which: PseudoElement, parent: &Arc<ComputedStyle>, sc: &StyleContext) -> Option<Arc<ComputedStyle>> {
-        let el = ElRef::new(&self.doc, id);
-        let s = compute_style(&el, &self.rules, &[], Some(parent), sc, Some(which));
-        s.content.is_some().then(|| Arc::new(s))
+    /// Put computed styles in place, parents before their children.
+    fn store_styles(&mut self, done: Vec<Restyled>) {
+        for r in done {
+            for (key, fresh) in [(true, r.before), (false, r.after)] {
+                let Some(fresh) = fresh else { continue };
+                self.style_changed = true;
+                // Generated boxes affect layout; be conservative.
+                self.style_layout_changed = true;
+                let prev = match fresh {
+                    Some(s) => {
+                        self.count_style_features(&s);
+                        self.pseudo.insert((r.id, key), s)
+                    }
+                    None => self.pseudo.remove(&(r.id, key)),
+                };
+                self.retire_style_features(prev.as_deref());
+            }
+            let slot = r.id as usize;
+            let old = if r.changed { self.styles[slot].replace(r.style.clone()) } else { self.styles[slot].clone() };
+            if r.changed {
+                self.style_changed = true;
+                self.style_layout_changed |= r.layout;
+                self.retire_style_features(old.as_deref());
+                self.count_style_features(&r.style);
+            }
+            self.update_motion(r.id, old.as_ref(), &r.style);
+        }
     }
 
     /// Start transitions / animations implied by the change from `old` to `new`.
@@ -461,10 +524,7 @@ impl Engine {
         let Some(state) = self.anim.get(&id) else { return base.clone() };
         let parent_style = self.doc.parent(id).and_then(|p| self.styles.get(p as usize).cloned().flatten());
         let default_parent = ComputedStyle::default();
-        let mut sc = self.style_context();
-        if !sc.container_sizes.is_empty() {
-            sc = with_container_basis(&ElRef::new(&self.doc, id), &sc, false);
-        }
+        let sc = self.motion_context(id);
         // Animated custom properties (`@keyframes { to { --angle: 360deg } }`) re-cascade the
         // element with the sampled values, so every property using `var(--angle)` follows.
         let mut overrides: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
@@ -485,27 +545,21 @@ impl Engine {
             recomputed = Arc::new(compute_style(&ElRef::new(&self.doc, id), &self.rules, &inline, parent_style.as_deref(), &sc2, None));
             &recomputed
         };
-        let mut out = (**base).clone();
-        for t in &state.transitions {
-            let elapsed = (now - t.start) as f32 - t.delay;
-            let p = if elapsed < 0.0 { 0.0 } else if t.duration <= 0.0 { 1.0 } else { (elapsed / t.duration).min(1.0) };
-            if p < 1.0 {
-                let progress = if elapsed < 0.0 { 0.0 } else { t.timing.eval(p) };
-                if let Some(height) = t.auto_target {
-                    out.height = rendrix_css::animation::lerp_dim(t.from.height, rendrix_css::Dim::Px(height), progress);
-                } else {
-                    interpolate_property(t.prop, &t.from, base, progress, &mut out);
-                }
-            }
+        let animations = state.animations.iter().filter_map(|a| {
+            let (kf, spec) = (self.rules.keyframes.get(&a.name)?, base.animations.get(a.spec_index)?);
+            let (spec, elapsed) = self.animation_time(id, base, spec, a.spec_index, (now - a.start) as f32)?;
+            Some((&**kf, spec, elapsed))
+        });
+        Arc::new(sample_motion(base, parent_style.as_deref().unwrap_or(&default_parent), &sc, &state.transitions, animations, now))
+    }
+
+    /// What values in an element's keyframes are computed against.
+    pub(crate) fn motion_context(&self, id: NodeId) -> StyleContext {
+        let sc = self.style_context();
+        if sc.container_sizes.is_empty() {
+            return sc;
         }
-        for a in &state.animations {
-            let (Some(kf), Some(spec)) = (self.rules.keyframes.get(&a.name), base.animations.get(a.spec_index)) else { continue };
-            let Some((spec, elapsed)) = self.animation_time(id, base, spec, a.spec_index, (now - a.start) as f32) else { continue };
-            if let Some(sample) = sample_animation(&out, parent_style.as_deref().unwrap_or(&default_parent), kf, &spec, elapsed, &sc) {
-                out = sample.style;
-            }
-        }
-        Arc::new(out)
+        with_container_basis(&ElRef::new(&self.doc, id), &sc, false)
     }
 
     /// Return nodes needing their final sample and whether it can change geometry.
@@ -553,6 +607,19 @@ impl Engine {
             self.anim.remove(&id);
         }
         (ended, layout)
+    }
+
+    /// Whether any transition or animation still changes something. One that only holds its last
+    /// keyframe (`animation-fill-mode: forwards`) does not, so the page can rest.
+    pub(crate) fn motion_running(&self) -> bool {
+        self.anim.iter().any(|(id, st)| {
+            let base = self.styles.get(*id as usize).and_then(|s| s.as_ref());
+            !st.transitions.is_empty()
+                || st.animations.iter().any(|a| {
+                    let spec = base.and_then(|b| b.animations.get(a.spec_index));
+                    !a.finished && !spec.is_some_and(|s| s.duration <= 0.0 && self.now - a.start > s.delay as f64)
+                })
+        })
     }
 
     /// True when any currently-running transition or keyframe animation can
@@ -691,6 +758,37 @@ impl Engine {
     }
 }
 
+/// `base` as displayed at `now`: transitions first, then each keyframe animation over the result.
+/// Animations come with the time elapsed since they started.
+pub(crate) fn sample_motion<'a>(
+    base: &ComputedStyle,
+    parent: &ComputedStyle,
+    sc: &StyleContext,
+    transitions: &[ActiveTransition],
+    animations: impl Iterator<Item = (&'a rendrix_css::parser::Keyframes, std::borrow::Cow<'a, rendrix_css::AnimationSpec>, f32)>,
+    now: f64,
+) -> ComputedStyle {
+    let mut out = base.clone();
+    for t in transitions {
+        let elapsed = (now - t.start) as f32 - t.delay;
+        let p = if elapsed < 0.0 { 0.0 } else if t.duration <= 0.0 { 1.0 } else { (elapsed / t.duration).min(1.0) };
+        if p < 1.0 {
+            let progress = if elapsed < 0.0 { 0.0 } else { t.timing.eval(p) };
+            if let Some(height) = t.auto_target {
+                out.height = rendrix_css::animation::lerp_dim(t.from.height, rendrix_css::Dim::Px(height), progress);
+            } else {
+                interpolate_property(t.prop, &t.from, base, progress, &mut out);
+            }
+        }
+    }
+    for (kf, spec, elapsed) in animations {
+        if let Some(sample) = sample_animation(&out, parent, kf, &spec, elapsed, sc) {
+            out = sample.style;
+        }
+    }
+    out
+}
+
 fn extract_url(src: &str) -> Option<String> {
     let start = src.find("url(")? + 4;
     let rest = &src[start..];
@@ -779,6 +877,47 @@ mod tests {
         assert_eq!(e.stats.full_restyles, full_before, "P3 skips the resize restyle");
         assert_eq!(e.rules.len(), len, "P2 rebuilds the identical RuleSet without reparsing");
         assert_eq!(width_of(&e, "a"), w_before);
+    }
+
+    #[test]
+    fn a_finished_animation_that_holds_its_end_lets_the_page_rest() {
+        let mut e = engine(r#"<div id="a"></div>"#, "@keyframes f{from{opacity:0}to{opacity:.5}} #a{height:10px;animation:f 1s linear forwards}", 100.0, 100.0);
+        assert!(e.update(0.5).animating);
+        assert!(e.update(1.2).repainted, "the final state is painted");
+        let info = e.update(1.3);
+        assert!(!info.animating && !info.repainted && !e.needs_update());
+        let a = e.doc.get_element_by_id("a").unwrap();
+        assert_eq!(e.computed_value(a, "opacity"), "0.5");
+    }
+
+    #[test]
+    fn a_presenter_moves_a_frame_to_what_a_repaint_shows() {
+        let css = "@keyframes m{from{transform:translateX(0) rotate(0deg);opacity:1}to{transform:translateX(100px) rotate(90deg);opacity:.2}}
+                   body{margin:0} div{width:20px;height:20px;background:red} #a{animation:m 2s ease infinite} #b{animation:m 3s linear .1s alternate infinite;margin-left:2em}";
+        let mut e = engine(r#"<div id="a"></div><div id="b">x</div>"#, css, 400.0, 300.0);
+        e.record_motion = true;
+        e.force_repaint = true;
+        e.update(0.3);
+        let mut moved = (*e.display_snapshot()).clone();
+        let motions = e.take_motions();
+        assert_eq!(motions.len(), 2);
+        assert!(motions.iter().all(|m| m.ends().is_infinite()));
+        for t in [0.31, 0.9, 1.7, 2.6] {
+            motions.iter().for_each(|m| m.apply(&mut moved.items, t));
+            e.update(t);
+            // Text contents compare by identity, which a repaint does not keep.
+            assert_eq!(format!("{:?}", moved.items), format!("{:?}", e.display_list().items), "at {t}");
+        }
+    }
+
+    #[test]
+    fn motion_that_needs_the_page_is_left_to_it() {
+        let css = "@keyframes w{to{width:90px}} @keyframes v{to{--x:1}} @keyframes o{to{opacity:0}}
+                   div{width:20px;height:20px} #a{animation:w 2s infinite} #b{animation:v 2s infinite,o 2s infinite} #c{animation:o 2s infinite;animation-timeline:scroll()}";
+        let mut e = engine(r#"<div id="a"></div><div id="b"></div><div id="c"></div>"#, css, 400.0, 300.0);
+        e.record_motion = true;
+        e.update(0.3);
+        assert!(e.take_motions().is_empty());
     }
 
     #[test]

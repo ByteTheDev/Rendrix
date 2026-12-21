@@ -1190,19 +1190,29 @@ class HTMLImageElement extends HTMLElement {
   get currentSrc() { return this.src; }
   get naturalWidth() { const i = N('image_info', this.getAttribute('src') || ''); return i ? i[0] : 0; }
   get naturalHeight() { const i = N('image_info', this.getAttribute('src') || ''); return i ? i[1] : 0; }
-  get complete() { return !this.hasAttribute('src') || N('image_info', this.getAttribute('src')) !== null; }
+  get complete() { if (!this.hasAttribute('src')) return true; const i = N('image_info', this.getAttribute('src')); return i !== null && i[2]; }
   get width() { return this.hasAttribute('width') ? parseFloat(this.getAttribute('width')) : (this.offsetWidth || this.naturalWidth); }
   set width(v) { this.setAttribute('width', String(v)); }
   get height() { return this.hasAttribute('height') ? parseFloat(this.getAttribute('height')) : (this.offsetHeight || this.naturalHeight); }
   set height(v) { this.setAttribute('height', String(v)); }
-  decode() { return this.complete ? Promise.resolve() : Promise.reject(new DOMException('Image failed to decode', 'EncodingError')); }
+  decode() {
+    return new Promise((ok, fail) => whenDecoded(this, (good) => good ? ok() : fail(new DOMException('Image failed to decode', 'EncodingError'))));
+  }
 }
 reflectStr(HTMLImageElement.prototype, 'alt'); reflectStr(HTMLImageElement.prototype, 'loading'); reflectStr(HTMLImageElement.prototype, 'decoding');
+// Large pictures may be decoded on another thread. Report once that is over either way.
+function whenDecoded(img, done) {
+  if (!img.hasAttribute('src')) return done(true);
+  const src = img.getAttribute('src'), i = N('image_info', src);
+  if (i && !i[2]) setTimeout(() => { if (img.getAttribute('src') === src) whenDecoded(img, done); else done(false); }, 4);
+  else done(i !== null);
+}
 function scheduleImageEvents(img) {
   setTimeout(() => {
     const src = img.getAttribute('src');
     if (!src) return;
-    img.dispatchEvent(new Event(N('image_info', src) ? 'load' : 'error'));
+    // A changed `src` schedules its own event.
+    whenDecoded(img, (good) => { if (img.getAttribute('src') === src) img.dispatchEvent(new Event(good ? 'load' : 'error')); });
   }, 0);
 }
 

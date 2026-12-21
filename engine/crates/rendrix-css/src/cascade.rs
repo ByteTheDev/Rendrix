@@ -6,6 +6,7 @@ use crate::properties::{apply_declaration, StyleContext};
 use crate::selector::{PseudoElement, Selector, SelectorElement};
 use crate::style::{ComputedStyle, Display, Position};
 use crate::values::{substitute_env, substitute_vars, value_uses_container_units, value_uses_viewport_units};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -34,7 +35,7 @@ pub struct RuleSet {
     by_class: HashMap<String, Vec<u32>>,
     by_tag: HashMap<String, Vec<u32>>,
     universal: Vec<u32>,
-    pub keyframes: HashMap<String, Keyframes>,
+    pub keyframes: HashMap<String, Arc<Keyframes>>,
     /// Registered custom properties (`@property`), by name.
     pub properties: HashMap<String, PropertyRule>,
     pub font_faces: Vec<FontFace>,
@@ -56,6 +57,9 @@ pub struct RuleSet {
     /// styles can be reused.
     pub uses_viewport_units: bool,
     pub uses_container_units: bool,
+    /// Some selector names `::before` / `::after`. Without one, no element can have that box.
+    has_before: bool,
+    has_after: bool,
     /// Some declaration value contains a `%` (informational; percentages resolve at layout time
     /// and never force a restyle by themselves).
     pub uses_percent: bool,
@@ -145,7 +149,7 @@ impl RuleSet {
                     for (_, decls) in &k.frames {
                         self.note_viewport_flags(decls);
                     }
-                    self.keyframes.insert(k.name.clone(), k.clone());
+                    self.keyframes.insert(k.name.clone(), Arc::new(k.clone()));
                 }
                 Rule::FontFace(f) => self.font_faces.push(f.clone()),
                 Rule::Property(p) => {
@@ -223,6 +227,8 @@ impl RuleSet {
                     self.state_deps_nonlocal = true;
                 }
             }
+            self.has_before |= sel.pseudo_element == Some(PseudoElement::Before);
+            self.has_after |= sel.pseudo_element == Some(PseudoElement::After);
             let idx = self.rules.len() as u32;
             let subject = sel.compounds.last().unwrap();
             if let Some(id) = &subject.id {
@@ -257,6 +263,9 @@ impl RuleSet {
     /// Rules matching `el` (for `pseudo`, the originating element of that pseudo-element), sorted by
     /// ascending cascade precedence: (origin, specificity, source order).
     fn matching<E: SelectorElement>(&self, el: &E, pseudo: Option<PseudoElement>, sc: &StyleContext) -> Vec<&IndexedRule> {
+        if (pseudo == Some(PseudoElement::Before) && !self.has_before) || (pseudo == Some(PseudoElement::After) && !self.has_after) {
+            return Vec::new();
+        }
         let mut candidates: Vec<u32> = Vec::new();
         if let Some(id) = el.id() {
             if let Some(v) = self.by_id.get(id) {
@@ -386,20 +395,116 @@ pub fn compute_style<E: SelectorElement>(
     sc: &StyleContext,
     pseudo: Option<PseudoElement>,
 ) -> ComputedStyle {
-    let scoped;
-    let sc = if sc.container_sizes.is_empty() {
-        sc
-    } else {
-        scoped = with_container_basis(el, sc, pseudo.is_some());
-        &scoped
+    let scoped = scope(el, sc, pseudo);
+    let sc = scoped.as_ref().unwrap_or(sc);
+    cascade(el, rules, &rules.matching(el, pseudo, sc), inline, parent, sc, pseudo, &Cell::new(false))
+}
+
+fn scope<E: SelectorElement>(el: &E, sc: &StyleContext, pseudo: Option<PseudoElement>) -> Option<StyleContext> {
+    (!sc.container_sizes.is_empty()).then(|| with_container_basis(el, sc, pseudo.is_some()))
+}
+
+/// Styles already computed during one restyle, shared between elements that must come out equal:
+/// the same parent style and the same matched rules. Everything else a style depends on (`attr()`,
+/// a `style` attribute) keeps an element out of the cache.
+///
+/// Valid for one [`RuleSet`] and one [`StyleContext`] only: make a new one per restyle.
+#[derive(Default)]
+pub struct StyleCache {
+    map: HashMap<StyleKey, CachedStyle>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct StyleKey {
+    /// Address of the parent style, which the entry keeps alive.
+    parent: usize,
+    pseudo: Option<PseudoElement>,
+    basis: (Option<u32>, Option<u32>),
+    rules: Box<[u32]>,
+}
+
+struct CachedStyle {
+    _parent: Option<Arc<ComputedStyle>>,
+    style: Arc<ComputedStyle>,
+}
+
+/// Entries a cache holds before it starts over. Only documents whose elements have nearly all
+/// different parents get there, and those gain nothing from it.
+const STYLE_CACHE_MAX: usize = 4096;
+
+/// [`compute_style`], reusing the result of an equal element. `None` for a pseudo-element no rule
+/// matches, which therefore has no `content` and no box.
+pub fn compute_style_shared<E: SelectorElement>(
+    el: &E,
+    rules: &RuleSet,
+    inline: &[Declaration],
+    parent: Option<&Arc<ComputedStyle>>,
+    sc: &StyleContext,
+    pseudo: Option<PseudoElement>,
+    cache: &mut StyleCache,
+) -> Option<Arc<ComputedStyle>> {
+    let scoped = scope(el, sc, pseudo);
+    let sc = scoped.as_ref().unwrap_or(sc);
+    let matched = rules.matching(el, pseudo, sc);
+    if pseudo.is_some() && matched.is_empty() {
+        return None;
+    }
+    let own = Cell::new(false);
+    let compute = || cascade(el, rules, &matched, inline, parent.map(|p| &**p), sc, pseudo, &own);
+    if (pseudo.is_none() && !inline.is_empty()) || sc.custom_overrides.is_some() {
+        cache.misses += 1;
+        return Some(Arc::new(compute()));
+    }
+    let key = StyleKey {
+        parent: parent.map_or(0, |p| Arc::as_ptr(p) as usize),
+        pseudo,
+        basis: (sc.container_basis.0.map(f32::to_bits), sc.container_basis.1.map(f32::to_bits)),
+        // `order` is a rule's position in the set, so it names the rule.
+        rules: matched.iter().map(|r| r.order).collect(),
     };
-    let default_parent = ComputedStyle::default();
-    let parent_style = parent.unwrap_or(&default_parent);
+    if let Some(c) = cache.map.get(&key) {
+        cache.hits += 1;
+        return Some(c.style.clone());
+    }
+    cache.misses += 1;
+    let style = Arc::new(compute());
+    if !own.get() {
+        if cache.map.len() >= STYLE_CACHE_MAX {
+            cache.map.clear();
+        }
+        cache.map.insert(key, CachedStyle { _parent: parent.cloned(), style: style.clone() });
+    }
+    Some(style)
+}
+
+/// The cascade over already matched rules. Sets `own` when the result used the element's own
+/// attributes, so no other element may share it.
+#[allow(clippy::too_many_arguments)]
+fn cascade<E: SelectorElement>(
+    el: &E,
+    rules: &RuleSet,
+    matched: &[&IndexedRule],
+    inline: &[Declaration],
+    parent: Option<&ComputedStyle>,
+    sc: &StyleContext,
+    pseudo: Option<PseudoElement>,
+    own: &Cell<bool>,
+) -> ComputedStyle {
+    let default_parent;
+    let parent_style = match parent {
+        Some(p) => p,
+        None => {
+            default_parent = ComputedStyle::default();
+            &default_parent
+        }
+    };
 
     // Gather declarations with their full cascade key. Last-write-wins after sorting
     // gives origin, layer order, specificity, importance and source order in one pass.
     let mut entries: Vec<((u32, u32, u32, u32, u32, u32, u32), &Declaration)> = Vec::new();
-    for r in rules.matching(el, pseudo, sc) {
+    for r in matched {
         for d in r.declarations.iter() {
             entries.push((declaration_key(r.origin, d.important, r.layer, r.selector.specificity, r.order, false), d));
         }
@@ -475,6 +580,7 @@ pub fn compute_style<E: SelectorElement>(
             v = substitute_vars(&v, custom)?;
         }
         if v.contains("attr(") {
+            own.set(true);
             v = crate::custom::substitute_attr(&v, &attr_of)?;
         }
         if v.len() > 11 && v.to_ascii_lowercase().contains("light-dark(") {
@@ -571,6 +677,15 @@ pub fn compute_style<E: SelectorElement>(
     style
 }
 
+/// Styles are computed on several threads at once from these shared inputs.
+#[allow(dead_code)]
+fn assert_inputs_are_shareable() {
+    fn shared<T: Send + Sync>() {}
+    shared::<RuleSet>();
+    shared::<StyleContext>();
+    shared::<Arc<ComputedStyle>>();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,6 +759,49 @@ mod tests {
 
     fn compute(el: &El, rs: &RuleSet, parent: Option<&ComputedStyle>) -> ComputedStyle {
         compute_style(el, rs, &[], parent, &StyleContext::default(), None)
+    }
+
+    #[test]
+    fn shared_styles_equal_computed_ones() {
+        let rs = rules("div{color:red;--x:attr(id)} span{padding:2em} .a{margin:1px} #app::before{content:'x'} .q{width:attr(id px)}");
+        let sc = StyleContext::default();
+        let parent = Arc::new(ComputedStyle { font_size: 20.0, ..ComputedStyle::default() });
+        let other = Arc::new(ComputedStyle::default());
+        let t = std::rc::Rc::new(vec![
+            N { tag: "div", id: Some("app"), class: None, parent: None, hover: false },
+            N { tag: "span", id: None, class: Some("a"), parent: Some(0), hover: false },
+            N { tag: "span", id: None, class: Some("a b"), parent: Some(0), hover: false },
+            N { tag: "span", id: None, class: None, parent: Some(0), hover: false },
+            N { tag: "i", id: Some("7"), class: Some("q"), parent: Some(0), hover: false },
+            N { tag: "i", id: Some("9"), class: Some("q"), parent: Some(0), hover: false },
+        ]);
+        let el = |idx| El { tree: t.clone(), idx };
+        let mut cache = StyleCache::default();
+        let mut get = |idx, p: &Arc<ComputedStyle>, inline: &[Declaration], pseudo| {
+            let shared = compute_style_shared(&el(idx), &rs, inline, Some(p), &sc, pseudo, &mut cache);
+            let alone = compute_style(&el(idx), &rs, inline, Some(p), &sc, pseudo);
+            match &shared {
+                Some(s) => assert!(**s == alone),
+                None => assert!(alone.content.is_none()),
+            }
+            shared
+        };
+        let first = get(1, &parent, &[], None).unwrap();
+        // The unmatched class `b` changes nothing.
+        assert!(Arc::ptr_eq(&first, &get(2, &parent, &[], None).unwrap()));
+        // Other rules, another parent or a `style` attribute do.
+        assert!(!Arc::ptr_eq(&first, &get(3, &parent, &[], None).unwrap()));
+        assert_ne!(first.padding, get(1, &other, &[], None).unwrap().padding);
+        let inline = crate::parse_declarations("margin: 9px");
+        assert_ne!(first.margin, get(1, &parent, &inline, None).unwrap().margin);
+        assert!(Arc::ptr_eq(&first, &get(1, &parent, &[], None).unwrap()));
+        // Same rules and parent, but the value comes from the element's own attribute.
+        let (a, b) = (get(4, &parent, &[], None).unwrap(), get(5, &parent, &[], None).unwrap());
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(get(0, &parent, &[], Some(PseudoElement::Before)).is_some());
+        assert!(get(1, &parent, &[], Some(PseudoElement::Before)).is_none());
+        assert!(get(0, &parent, &[], Some(PseudoElement::After)).is_none());
+        assert_eq!(cache.hits, 2);
     }
 
     #[test]

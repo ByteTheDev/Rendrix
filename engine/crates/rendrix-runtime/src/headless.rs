@@ -97,7 +97,8 @@ fn render_session_rgba(session: &mut Session, renderer: &mut Renderer, size: (u3
     let rgba = renderer.render_to_rgba(engine.display_list(), &mut text, (w, h), scale);
     drop(text);
     drop(engine);
-    session.observe(renderer);
+    renderer.set_timing(session.measure_gpu);
+    session.observe(Some((renderer.frame_stats(), renderer.texture_bytes())));
     rgba
 }
 

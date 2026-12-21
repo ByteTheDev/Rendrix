@@ -27,7 +27,7 @@ pub(crate) struct NamedRange {
 
 pub(crate) struct ViewTransition {
     pub id: u32,
-    pub old: DisplayList,
+    pub old: std::sync::Arc<DisplayList>,
     pub named: Vec<NamedRange>,
     /// When the animation started; `None` while the update callback runs (old frame held).
     pub start: Option<f64>,

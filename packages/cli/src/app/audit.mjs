@@ -3,6 +3,7 @@
 import path from 'node:path';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { renderingErrors } from './rendering.mjs';
 
 const SKIP_DIRS = new Set(['node_modules', 'dist', '.git', '.rendrix', 'target']);
 
@@ -52,6 +53,7 @@ export function validateConfig(raw) {
       }
     }
   }
+  errors.push(...renderingErrors(raw.rendering));
   return { valid: errors.length === 0, errors, warnings };
 }
 
