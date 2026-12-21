@@ -135,3 +135,19 @@ test('render produces a PNG frame sequence', { skip: !findRuntime() && 'runtime 
     }
   } finally { await cleanup(dir); }
 });
+
+test('render handles a project directory with TSX and bare node_modules specifiers', { skip: !findRuntime() && 'runtime binary not built' }, async () => {
+  const dir = await project({
+    'index.html': '<html><body><div id="root"></div><script type="module" src="src/main.tsx"></script></body></html>',
+    'src/main.tsx': "import { label } from 'demo-pkg';\ndocument.getElementById('root')!.textContent = label;\nexport const node = <div>{label}</div>;\n",
+    'node_modules/demo-pkg/package.json': '{"name":"demo-pkg","type":"module","exports":{".":"./index.js"}}',
+    'node_modules/demo-pkg/index.js': "export const label = 'from-bare-pkg';\n",
+  });
+  try {
+    const out = path.join(dir, 'shot.png');
+    const r = await render(dir, { out, size: '320x200' });
+    assert.equal(r.kind, 'png');
+    const bytes = await readFile(out);
+    assert.ok(bytes[0] === 0x89 && bytes.subarray(1, 4).toString() === 'PNG', 'TSX + bare specifier project renders headlessly');
+  } finally { await cleanup(dir); }
+});

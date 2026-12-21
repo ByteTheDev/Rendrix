@@ -13,10 +13,14 @@ pub struct Headless {
     /// `Some` only under `--devtools`; every frame goes through [`Headless::frame`] so the
     /// overlay can pull a snapshot while it is open.
     pub devtools: Option<crate::devtools::Devtools>,
+    /// `Some` only under `--devtools-port`; zero cost otherwise.
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    pub devtools_server: Option<crate::devtools_protocol::DevtoolsServer>,
     renderer: Renderer,
     pub size: (u32, u32),
     pub scale: f32,
     pub adapter: String,
+    close_requested: bool,
 }
 
 pub struct Shot {
@@ -85,6 +89,32 @@ impl Shot {
     }
 }
 
+fn render_session_rgba(session: &mut Session, renderer: &mut Renderer, size: (u32, u32), scale: f32) -> Vec<u8> {
+    let (w, h) = ((size.0 as f32 * scale).round() as u32, (size.1 as f32 * scale).round() as u32);
+    let engine = session.engine.borrow();
+    for img in engine.take_image_uploads() {
+        renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
+    }
+    for frame in engine.take_video_uploads() {
+        renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
+    }
+    // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
+    for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
+        if up.rgba.is_empty() {
+            renderer.remove_canvas(up.node);
+            continue;
+        }
+        match up.dirty {
+            Some(r) if r[2] * r[3] * 2 < up.width * up.height => {
+                renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r)
+            }
+            _ => renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
+        }
+    }
+    let mut text = engine.text_borrow();
+    renderer.render_to_rgba(engine.display_list(), &mut text, (w, h), scale)
+}
+
 impl Headless {
     /// `size` is in logical pixels; the target is `size * scale` physical pixels.
     ///
@@ -122,7 +152,63 @@ impl Headless {
                 (adapter, renderer)
             }
         };
-        Ok(Headless { session, devtools: None, renderer, size, scale, adapter })
+        Ok(Headless {
+            session,
+            devtools: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+            devtools_server: None,
+            renderer,
+            size,
+            scale,
+            adapter,
+            close_requested: false,
+        })
+    }
+
+    /// Start the attachable CDP-subset devtools server on `127.0.0.1:<port>` (pass `0` for an
+    /// ephemeral port). Returns the bound port.
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    pub fn enable_devtools_server(&mut self, port: u16) -> Result<u16, String> {
+        let title = self.session.title().to_string();
+        let server = crate::devtools_protocol::DevtoolsServer::start(port, &self.session.bundle_name, &title)?;
+        let bound = server.port();
+        self.devtools_server = Some(server);
+        Ok(bound)
+    }
+
+    /// Process queued devtools-protocol messages against the live session.
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    pub fn poll_devtools(&mut self) -> crate::devtools_protocol::PollOutcome {
+        let Some(server) = self.devtools_server.as_mut() else {
+            return crate::devtools_protocol::PollOutcome::default();
+        };
+        let (size, scale) = (self.size, self.scale);
+        let renderer = &mut self.renderer;
+        let outcome = server.poll(&mut self.session, &mut |session| {
+            let rgba = render_session_rgba(session, renderer, size, scale);
+            let (w, h) = ((size.0 as f32 * scale).round() as u32, (size.1 as f32 * scale).round() as u32);
+            crate::devtools_protocol::encode_png(&rgba, w, h)
+        });
+        if outcome.close_requested {
+            self.close_requested = true;
+        }
+        outcome
+    }
+
+    /// Keep ticking frames and serving devtools commands until `Rendrix.close` or app quit.
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    pub fn serve_devtools(&mut self) {
+        while !self.close_requested {
+            let info = self.frame();
+            if info.quit || self.close_requested {
+                break;
+            }
+            if !info.continuous {
+                std::thread::sleep(Duration::from_millis(16));
+            } else {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
     }
 
     /// Install the developer-tools overlay and open it. A headless run has no keyboard, so the panel
@@ -138,6 +224,8 @@ impl Headless {
 
     /// One frame, ticking the overlay first so its DOM changes land in the frame being drawn.
     fn frame(&mut self) -> FrameInfo {
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+        self.poll_devtools();
         if let Some(d) = self.devtools.as_mut() {
             d.tick(&mut self.session);
         }
@@ -178,25 +266,7 @@ impl Headless {
     pub fn screenshot(&mut self) -> Shot {
         self.frame();
         let (w, h) = ((self.size.0 as f32 * self.scale).round() as u32, (self.size.1 as f32 * self.scale).round() as u32);
-        let engine = self.session.engine.borrow();
-        for img in engine.take_image_uploads() {
-            self.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
-        }
-        for frame in engine.take_video_uploads() {
-            self.renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
-        }
-        // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
-        for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
-            if up.rgba.is_empty() { self.renderer.remove_canvas(up.node); continue; }
-            match up.dirty {
-                Some(r) if r[2] * r[3] * 2 < up.width * up.height => {
-                    self.renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r)
-                }
-                _ => self.renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
-            }
-        }
-        let mut text = engine.text_borrow();
-        let rgba = self.renderer.render_to_rgba(engine.display_list(), &mut text, (w, h), self.scale);
+        let rgba = render_session_rgba(&mut self.session, &mut self.renderer, self.size, self.scale);
         Shot { width: w, height: h, rgba }
     }
 

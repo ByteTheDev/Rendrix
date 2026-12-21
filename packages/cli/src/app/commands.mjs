@@ -696,23 +696,33 @@ export async function render(input, opts = {}) {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'rendrix-render-'));
   try {
     const warnings = [];
-    let entry = 'index.html';
-    if (st.isDirectory()) {
-      await stageDir(src, tmp, warnings);
-      if (!existsSync(path.join(tmp, 'index.html'))) {
-        const htmls = (await readdir(tmp)).filter(f => /\.html?$/i.test(f)).sort();
-        if (!htmls.length) throw new BuildError(`render: no .html file in '${input}'`);
-        entry = htmls[0];
-      }
+    let bundle;
+    if (st.isDirectory() && existsSync(path.join(src, 'rendrix.json'))) {
+      // Funnel project directories directly through buildApp so node_modules bare specifiers,
+      // custom `entry`, and TS/JSX behave identically to `rendrix build`.
+      const built = await buildApp(src, { typecheck: false });
+      bundle = built.bundle;
+      for (const warnText of built.warnings) warn(warnText);
     } else {
-      if (!/\.html?$/i.test(src)) throw new BuildError(`render: '${input}' is not an HTML file (pass a .html page or a directory)`);
-      const dir = path.dirname(src);
-      await stagePage(dir, path.basename(src), tmp, warnings);
-      await copyFile(src, path.join(tmp, 'index.html'));
+      let entry = 'index.html';
+      if (st.isDirectory()) {
+        await stageDir(src, tmp, warnings);
+        if (!existsSync(path.join(tmp, 'index.html'))) {
+          const htmls = (await readdir(tmp)).filter(f => /\.html?$/i.test(f)).sort();
+          if (!htmls.length) throw new BuildError(`render: no .html file in '${input}'`);
+          entry = htmls[0];
+        }
+      } else {
+        if (!/\.html?$/i.test(src)) throw new BuildError(`render: '${input}' is not an HTML file (pass a .html page or a directory)`);
+        const dir = path.dirname(src);
+        await stagePage(dir, path.basename(src), tmp, warnings);
+        await copyFile(src, path.join(tmp, 'index.html'));
+      }
+      await writeFile(path.join(tmp, 'rendrix.json'), JSON.stringify({ name: 'render', window: { width: w, height: h }, entry }));
+      const built = await buildApp(tmp, { typecheck: false });
+      bundle = built.bundle;
+      for (const warnText of [...warnings, ...built.warnings]) warn(warnText);
     }
-    await writeFile(path.join(tmp, 'rendrix.json'), JSON.stringify({ name: 'render', window: { width: w, height: h }, entry }));
-    const { bundle, warnings: buildWarnings } = await buildApp(tmp, { typecheck: false });
-    for (const warnText of [...warnings, ...buildWarnings]) warn(warnText);
     const bundlePath = path.join(tmp, 'page.rdxapp');
     await writeBundle(bundle, bundlePath);
     const args = ['run', bundlePath, '--headless', '--size', `${w}x${h}`, '--scale', String(scale)];

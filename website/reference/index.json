@@ -75,6 +75,7 @@
       "sections": [
         "The bundle format: rendrix-app/1",
         "Standalone executables",
+        "Directory loading parity",
         "Hot reload"
       ],
       "file": "pipeline.md"
@@ -153,7 +154,8 @@
         "Screenshot",
         "Scripted run",
         "Inspector snapshot",
-        "Overlay inspector"
+        "Overlay inspector",
+        "Attachable devtools protocol"
       ],
       "file": "headless.md"
     },

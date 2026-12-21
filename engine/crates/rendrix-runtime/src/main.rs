@@ -1,7 +1,7 @@
 //! `rendrix-runtime`: run a Rendrix application.
 //!
 //! ```text
-//! rendrix-runtime [run] <dir | app.rdxapp> [--headless] [--screenshot out.png] [--script steps.json] [--size WxH] [--scale S]
+//! rendrix-runtime [run] <dir | app.rdxapp> [--headless] [--screenshot out.png] [--script steps.json] [--size WxH] [--scale S] [--devtools] [--devtools-port P]
 //! rendrix-runtime soak <dir | app.rdxapp> [--seconds N] [--frame-ms MS] [--size WxH]  (memory soak driver)
 //! rendrix-runtime pack <dir | app.rdxapp> --out app.exe [--runtime path/to/rendrix-runtime.exe]
 //! rendrix-runtime                         (runs the bundle attached to this executable)
@@ -25,7 +25,7 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  rendrix-runtime [run] <dir | app.rdxapp> [--headless] [--screenshot out.png] [--script steps.json] [--size WxH] [--scale S]\n  rendrix-runtime [run] <dir | app.rdxapp> --headless --pdf out.pdf [--size WxH]\n  rendrix-runtime [run] <dir | app.rdxapp> --headless --frame-dir dir [--frames N] [--frame-ms MS] [--size WxH]\n  rendrix-runtime soak <dir | app.rdxapp> [--seconds N] [--frame-ms MS] [--size WxH]\n  rendrix-runtime pack <dir | app.rdxapp> --out app[.exe] [--runtime path]\n  rendrix-runtime            (run the bundle attached to this executable)"
+        "usage:\n  rendrix-runtime [run] <dir | app.rdxapp> [--headless] [--screenshot out.png] [--script steps.json] [--size WxH] [--scale S] [--devtools] [--devtools-port P] [--inspect out.json]\n  rendrix-runtime [run] <dir | app.rdxapp> --headless --pdf out.pdf [--size WxH]\n  rendrix-runtime [run] <dir | app.rdxapp> --headless --frame-dir dir [--frames N] [--frame-ms MS] [--size WxH]\n  rendrix-runtime soak <dir | app.rdxapp> [--seconds N] [--frame-ms MS] [--size WxH]\n  rendrix-runtime pack <dir | app.rdxapp> --out app[.exe] [--runtime path]\n  rendrix-runtime            (run the bundle attached to this executable)"
     );
     std::process::exit(2);
 }
@@ -44,6 +44,7 @@ struct Args {
     script: Option<PathBuf>,
     inspect: Option<PathBuf>,
     devtools: bool,
+    devtools_port: Option<u16>,
     size: Option<(u32, u32)>,
     scale: f32,
     out: Option<PathBuf>,
@@ -53,7 +54,7 @@ struct Args {
 #[cfg(not(target_arch = "wasm32"))]
 fn parse() -> Args {
     let mut it = std::env::args().skip(1).peekable();
-    let mut a = Args { cmd: "run".into(), path: None, headless: false, screenshot: None, pdf: None, frame_dir: None, frames: 60, frame_ms: 50, seconds: 60, script: None, inspect: None, devtools: false, size: None, scale: 1.0, out: None, runtime: None };
+    let mut a = Args { cmd: "run".into(), path: None, headless: false, screenshot: None, pdf: None, frame_dir: None, frames: 60, frame_ms: 50, seconds: 60, script: None, inspect: None, devtools: false, devtools_port: None, size: None, scale: 1.0, out: None, runtime: None };
     if let Some(first) = it.peek() {
         if first == "run" || first == "pack" || first == "doctor" || first == "bench" || first == "soak" {
             a.cmd = it.next().unwrap();
@@ -71,6 +72,13 @@ fn parse() -> Args {
             "--script" => a.script = it.next().map(PathBuf::from),
             "--inspect" => a.inspect = it.next().map(PathBuf::from),
             "--devtools" => a.devtools = true,
+            "--devtools-port" => {
+                a.devtools_port = Some(it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()));
+            }
+            other if other.starts_with("--devtools-port=") => {
+                let v = other.trim_start_matches("--devtools-port=");
+                a.devtools_port = Some(v.parse().unwrap_or_else(|_| usage()));
+            }
             "--out" => a.out = it.next().map(PathBuf::from),
             "--runtime" => a.runtime = it.next().map(PathBuf::from),
             "--scale" => a.scale = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
@@ -179,6 +187,11 @@ fn real_main(args: Args) -> Result<(), String> {
             h.settle(Duration::from_millis(400));
             eprintln!("[devtools] overlay open");
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+        if let Some(port) = args.devtools_port {
+            let bound = h.enable_devtools_server(port)?;
+            eprintln!("[devtools] listening on http://127.0.0.1:{bound} (ws://127.0.0.1:{bound}/devtools/page/1)");
+        }
         if let Some(path) = &args.inspect {
             let snap = rendrix_runtime::inspector::snapshot(&h.session);
             std::fs::write(path, serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -205,7 +218,23 @@ fn real_main(args: Args) -> Result<(), String> {
             let paths = h.save_frames(dir, args.frames, args.frame_ms)?;
             println!("[frames] {} frames → {}", paths.len(), dir.display());
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+        if args.devtools_port.is_some()
+            && args.screenshot.is_none()
+            && args.pdf.is_none()
+            && args.frame_dir.is_none()
+            && args.script.is_none()
+        {
+            h.serve_devtools();
+        }
         return Ok(());
     }
-    window::run(bundle, args.devtools)
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+    {
+        window::run_with_devtools_port(bundle, args.devtools, args.devtools_port)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))]
+    {
+        window::run(bundle, args.devtools)
+    }
 }

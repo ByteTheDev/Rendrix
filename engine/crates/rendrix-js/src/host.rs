@@ -336,6 +336,8 @@ pub struct DomHost {
     pub timers: BTreeMap<u32, (f64, Option<f64>)>,
     pub raf_requested: bool,
     pub console: Vec<(String, String)>,
+    /// Monotonic count of console entries ever pushed (survives ring draining at 2000).
+    pub console_seq: u64,
     pub echo_console: bool,
     storage: Storage,
     /// The platform's real storage, when it is not a file (see [`StorageBackend`]).
@@ -415,6 +417,10 @@ pub struct WindowOpenRequest {
 enum WsCommand {
     Send(Vec<u8>, bool),
     Close(u16, String),
+}
+
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    sha1::Sha1::digest(data).into()
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -527,6 +533,7 @@ impl DomHost {
             timers: BTreeMap::new(),
             raf_requested: false,
             console: Vec::new(),
+            console_seq: 0,
             echo_console: true,
             storage,
             storage_backend: None,
@@ -2325,6 +2332,7 @@ impl Host for DomHost {
                     }
                 }
                 self.console.push((level, msg));
+                self.console_seq += 1;
                 if self.console.len() > 2000 {
                     self.console.drain(..500);
                 }

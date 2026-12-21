@@ -35,6 +35,16 @@ A `.rdxapp` file is one JSON object.
 file. macOS produces an `.app`, Linux a `.tar.gz`, Android an `.apk`, iOS an `.app` and `.ipa`. The bundle is
 not integrity-checked at run time, and packages are unsigned unless you sign them.
 
+## Directory loading parity
+
+When `rendrix-runtime` is given a project directory directly, plain JS-only directories (relative `.js`/`.mjs`
+imports and built-in modules only) load directly in Rust. If the directory contains TypeScript/JSX sources
+(`.d.ts` ignored), bare specifiers, unsupported schemes (`node:`/`http(s):`), CSS/JSON/extensionless/missing
+relative imports, CommonJS markers, or non-JS `<script src>` entries, `AppBundle::from_directory` delegates
+straight to `rendrix build` (via `RENDRIX_CLI`, the workspace `packages/cli/bin/rendrix.mjs`, or `rendrix` on
+`PATH`), or fails with an actionable error listing every reason if no `rendrix.json` or CLI is available.
+`rendrix render <dir>` also calls `buildApp` directly when `<dir>` contains `rendrix.json`.
+
 ## Hot reload
 
 `rendrix dev` rebuilds on change, diffs `bundle.modules` and writes `.rendrix/hot-update.json`. The running
