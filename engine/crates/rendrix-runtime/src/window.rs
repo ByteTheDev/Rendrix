@@ -150,31 +150,6 @@ fn run_event_loop_inner(
     }
 }
 
-fn flush_uploads(engine: &rendrix_core::Engine, renderer: &mut Renderer) {
-    for id in engine.take_retired_images() {
-        renderer.free_image(id);
-    }
-    for img in engine.take_image_uploads() {
-        renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
-    }
-    for frame in engine.take_video_uploads() {
-        renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
-    }
-    // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
-    for up in rendrix_js::canvas_ops::take_canvas_uploads(engine) {
-        if up.rgba.is_empty() {
-            renderer.remove_canvas(up.node);
-            continue;
-        }
-        match up.dirty {
-            Some(r) if r[2] * r[3] * 2 < up.width * up.height => {
-                renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r)
-            }
-            _ => renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
-        }
-    }
-}
-
 fn wake_at(deadline: f64, now: f64) -> Option<Instant> {
     let delay = Duration::try_from_secs_f64((deadline - now).max(0.0)).ok()?;
     Instant::now().checked_add(delay)
@@ -355,6 +330,21 @@ fn refresh_safe_area(state: &mut WindowState) {
     state.session.set_safe_area(t, r, b, l);
 }
 
+/// Move the window to a new device when the driver lost the current one (a driver update or
+/// reset, a removed GPU). Its surface stays; script is told what went with the old device.
+fn recover_gpu(state: &mut WindowState) -> Result<(), String> {
+    let lost = state.session.engine.borrow().gpu.as_ref().and_then(|g| g.health.lost());
+    let Some(reason) = lost else { return Ok(()) };
+    let ctx = GpuContext::new(state.surface.as_ref(), Some(state.instance.clone())).map_err(|e| format!("GPU device lost ({reason}) and not replaced: {e}"))?;
+    eprintln!("[rendrix] GPU device lost ({reason}); continuing on {}", ctx.adapter_name());
+    if let Some(surface) = &state.surface {
+        surface.configure(&ctx.device, &state.config);
+    }
+    state.renderer = Renderer::new(ctx.device.clone(), ctx.queue.clone(), state.config.format);
+    state.session.replace_gpu(ctx);
+    Ok(())
+}
+
 /// Match the surface and session to the window's current size.
 fn resize_window_state(state: &mut WindowState) {
     let size = surface_size(&state.window);
@@ -403,7 +393,7 @@ impl App {
             view_formats: vec![],
         };
         surface.configure(&ctx.device, &config);
-        let renderer = Renderer::new(ctx.device, ctx.queue, format);
+        let renderer = Renderer::new(ctx.device.clone(), ctx.queue.clone(), format);
         let scale = window.scale_factor();
         let (lw, lh) = (size.width as f64 / scale, size.height as f64 / scale);
         if script_id.is_none() {
@@ -417,7 +407,7 @@ impl App {
         // Android has no OS backend: the host refuses these APIs there.
         #[cfg(target_os = "android")]
         let desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>> = None;
-        let mut session = Session::new_native(&self.bundle, Box::new(SystemClipboard::new()), (lw as f32, lh as f32, scale as f32), desktop)?;
+        let mut session = Session::new_native(&self.bundle, Box::new(SystemClipboard::new()), (lw as f32, lh as f32, scale as f32), desktop, ctx)?;
         // Mobile opens the soft keyboard only once a text control has focus.
         window.set_ime_allowed(!MOBILE);
         // Attach the screen-reader bridge before first show; a missing proxy (tests) skips it.
@@ -525,6 +515,11 @@ impl App {
         if MOBILE {
             refresh_safe_area(state);
         }
+        if let Err(e) = recover_gpu(state) {
+            self.error = Some(e);
+            event_loop.exit();
+            return;
+        }
         // The overlay ticks before the frame so its DOM changes are laid out and painted in
         // this same frame. It only pulls a snapshot while the panel is open.
         let repaint = state.devtools.as_mut().is_some_and(|d| d.tick(&mut state.session));
@@ -545,6 +540,82 @@ impl App {
         }
         if let Some((w, h)) = info.resize {
             let _ = state.window.request_inner_size(LogicalSize::new(w as f64, h as f64));
+        }
+        for cmd in &info.window_commands {
+            use rendrix_js::WindowCommand as WC;
+            match cmd {
+                WC::SetMinSize(w, h) => state.window.set_min_inner_size(Some(LogicalSize::new(*w as f64, *h as f64))),
+                WC::SetMaxSize(w, h) => state.window.set_max_inner_size(Some(LogicalSize::new(*w as f64, *h as f64))),
+                WC::SetPosition(x, y) => state.window.set_outer_position(LogicalPosition::new(*x as f64, *y as f64)),
+                WC::SetAlwaysOnTop(on) => {
+                    state.window.set_window_level(if *on { winit::window::WindowLevel::AlwaysOnTop } else { winit::window::WindowLevel::Normal });
+                }
+                WC::SetDecorations(on) => state.window.set_decorations(*on),
+                WC::SetResizable(on) => state.window.set_resizable(*on),
+                WC::SetClickThrough(on) => { let _ = state.window.set_cursor_hittest(!*on); }
+                WC::SetTransparent(on) => state.window.set_transparent(*on),
+                WC::SetFullscreen(on) => {
+                    state.window.set_fullscreen(if *on { Some(winit::window::Fullscreen::Borderless(None)) } else { None });
+                }
+                WC::Minimize => state.window.set_minimized(true),
+                WC::Maximize => state.window.set_maximized(true),
+                WC::Unmaximize => state.window.set_maximized(false),
+                WC::Focus => state.window.focus_window(),
+                WC::Center => {
+                    if let Some(mon) = state.window.current_monitor() {
+                        let ms = mon.size();
+                        let ws = state.window.outer_size();
+                        let mp = mon.position();
+                        let x = mp.x + ((ms.width as i32 - ws.width as i32) / 2).max(0);
+                        let y = mp.y + ((ms.height as i32 - ws.height as i32) / 2).max(0);
+                        state.window.set_outer_position(PhysicalPosition::new(x, y));
+                    }
+                }
+                WC::Relaunch => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).args(std::env::args().skip(1)).spawn();
+                        event_loop.exit();
+                    }
+                }
+                WC::SetTaskbarProgress(_, _) | WC::SetBadge(_) | WC::SetTitle(_) | WC::Close | WC::Resize(_, _) | WC::Quit => {}
+            }
+        }
+        // Keep sys.monitors() and window.saveState() fresh with zero per-frame allocation when idle.
+        if info.repainted || !info.window_commands.is_empty() {
+            let monitors: Vec<serde_json::Value> = state
+                .window
+                .available_monitors()
+                .enumerate()
+                .map(|(idx, m)| {
+                    let sz = m.size();
+                    let pos = m.position();
+                    serde_json::json!({
+                        "name": m.name(),
+                        "width": sz.width,
+                        "height": sz.height,
+                        "scaleFactor": m.scale_factor(),
+                        "refreshRateMillihertz": m.refresh_rate_millihertz(),
+                        "x": pos.x,
+                        "y": pos.y,
+                        "primary": idx == 0,
+                    })
+                })
+                .collect();
+            let ws = state.window.inner_size();
+            let sf = state.window.scale_factor();
+            let pos = state.window.outer_position().ok();
+            let wstate = serde_json::json!({
+                "width": ws.width as f64 / sf,
+                "height": ws.height as f64 / sf,
+                "x": pos.map(|p| p.x as f64 / sf),
+                "y": pos.map(|p| p.y as f64 / sf),
+                "maximized": state.window.is_maximized(),
+                "minimized": state.window.is_minimized().unwrap_or(false),
+                "fullscreen": state.window.fullscreen().is_some(),
+            });
+            let mut host = state.session.js.host.borrow_mut();
+            host.sys_state.monitors_json = serde_json::Value::Array(monitors).to_string();
+            host.window_state_json = wstate.to_string();
         }
         if let Some(c) = info.cursor {
             state.window.set_cursor(cursor_icon(c));
@@ -588,10 +659,11 @@ impl App {
             let view = frame.texture.create_view(&Default::default());
             {
                 let engine = state.session.engine.borrow();
-                flush_uploads(&engine, &mut state.renderer);
+                rendrix_js::canvas_ops::flush_uploads(&engine, &mut state.renderer);
                 let mut text = engine.text_borrow();
                 state.renderer.render(engine.display_list(), &mut text, &view, (size.width, size.height), state.window.scale_factor() as f32);
             }
+            state.session.observe(&mut state.renderer);
             state.window.pre_present_notify();
             frame.present();
             self.frames += 1;
@@ -715,7 +787,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                         }
                         session.engine.borrow_mut().ensure_layout();
                         let engine = session.engine.borrow();
-                        flush_uploads(&engine, renderer);
+                        rendrix_js::canvas_ops::flush_uploads(&engine, renderer);
                         let mut text = engine.text_borrow();
                         let scale = window.scale_factor() as f32;
                         let rgba = renderer.render_to_rgba(engine.display_list(), &mut text, (size.width, size.height), scale);

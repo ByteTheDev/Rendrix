@@ -1,6 +1,6 @@
 # Rendrix Performance Audit
 
-Original audit: 2026-11-14; latest measurements recorded here: 2026-11-22 (cold start). Platform: Windows 11,
+Original audit: 2026-11-14; latest measurements recorded here: 2026-12-21 (graphics). Platform: Windows 11,
 NVIDIA GeForce RTX 3060, Vulkan, 125% DPI, headless and windowed. All numbers are measurements on this
 machine only; macOS/Linux have not been measured.
 
@@ -15,7 +15,10 @@ machine only; macOS/Linux have not been measured.
 
 ## Executive summary
 
-- **Latest (2026-12-18, non-LTO interleaved A/B):** per-frame whole-tree work outside layout was
+- **Graphics (2026-12-21, release build, interleaved A/B against 0.6.6):** Canvas 2D scenes take
+  3–240 times less time per frame, pages with cached layers 1.5–3.3 times less; DOM scenarios, startup and
+  process memory are unchanged. See "Graphics expansion" below.
+- **DOM (2026-12-18, non-LTO interleaved A/B):** per-frame whole-tree work outside layout was
   removed; every scenario is 40–66% faster and a one-item text edit is 1.08 ms, under the `< 3 ms`
   goal. See "Per-frame whole-tree work removed outside layout" below; the bullets that follow
   predate it.
@@ -518,6 +521,60 @@ Taffy's own solve (~3.0 ms, of which ~0.35 ms is text measurement). Neither move
 upstream Taffy cache change described in the 2026-12-10 section. Re-measure on a fat-LTO build on a
 quiet machine before quoting absolutes.
 
+## Graphics expansion, 0.6.7 against 0.6.6 (2026-12-21)
+
+**Conditions.** Windows 11, RTX 3060, Vulkan, headless at 1x, fat-LTO release builds of both versions. "0.6.6" is the
+release commit with only the benchmark command added. Three runs of each, interleaved; every number is
+the median of the three runs' medians (or p95, p99). Up to 200 frames per scenario after ten warm-up frames.
+Reproduce with `rendrix-runtime bench graphics`. A frame is the script that draws, the engine's frame, and
+submission **including the wait for the GPU to finish**.
+
+| Scenario | median ms | p95 ms | p99 ms | CPU ms | submit + GPU ms |
+|---|---:|---:|---:|---:|---:|
+| Canvas 2D, 10,000 shapes, 1280×720 | 92.5 → **25.0** | 97.3 → 26.4 | 97.7 → 28.5 | 88.5 → 23.8 | 3.90 → 0.83 |
+| Canvas 2D, 50,000 shapes, 1280×720 | 366 → **119** | 375 → 121 | 378 → 125 | 362 → 118 | 3.91 → 1.23 |
+| Canvas 2D, 60 large gradients, 1920×1080 | 22.0 → **2.92** | 23.8 → 3.49 | 25.3 → 3.69 | 13.8 → 0.75 | 8.13 → 2.15 |
+| Canvas 2D, one small change, 1920×1080 | 2.08 → **0.39** | 2.92 → 1.91 | 3.15 → 2.02 | 0.08 → 0.05 | 1.98 → 0.34 |
+| `putImageData` 512×512 | 277 → **1.17** | 282 → 2.73 | 286 → 2.89 | 275 → 0.77 | 2.17 → 0.40 |
+| Canvas 2D, 1,000 text labels | 16.9 → **3.84** | 18.6 → 4.88 | 19.9 → 5.10 | 13.0 → 2.96 | 3.86 → 0.52 |
+| 4 canvases, 1,000 shapes each | 49.3 → **10.4** | 53.0 → 11.8 | 53.8 → 12.5 | 45.5 → 9.63 | 3.58 → 0.58 |
+| DOM, Canvas 2D and 3D together | 17.0 → **3.75** | 18.3 → 4.78 | 19.5 → 5.10 | 12.1 → 2.88 | 4.82 → 0.72 |
+| 40 translucent cards, one changes | 3.24 → **1.33** | 4.09 → 2.31 | 4.37 → 2.48 | 0.56 → 0.47 | 2.66 → 0.86 |
+| 40 translucent cards, all fade | 5.42 → **3.58** | 6.50 → 4.32 | 7.18 → 4.80 | 2.50 → 2.50 | 2.77 → 0.93 |
+| 40 translucent cards, redrawn unchanged | 2.69 → **0.82** | 3.50 → 1.65 | 3.65 → 1.78 | 0.04 → 0.03 | 2.64 → 0.78 |
+| Create, draw and destroy a session | 301 → 302 | 325 → 330 | | | |
+
+New in 0.6.7, so without a baseline:
+
+| Scenario | median ms | p95 ms | p99 ms |
+|---|---:|---:|---:|
+| 3D scene alone, 600×340 | 0.55 | 2.05 | 2.19 |
+| WebGPU compute, 1M floats × 64 steps, copied in and out | 3.01 | 3.83 | 3.99 |
+| WebGPU, 100,000 instances, one draw | 0.60 | 2.02 | 2.18 |
+| Animated shader on 8 elements | 0.51 | 1.34 | 1.49 |
+
+Where it comes from and where it stops:
+
+- Shapes, gradients and images are shaded on the GPU and nothing is uploaded except spans and glyphs.
+  50,000 shapes still take 118 ms: over 95 % of that is JavaScript and computing coverage on the CPU, so this case
+  is **not** interactive. The same number of instances through WebGPU takes under a millisecond.
+- `putImageData` used to pass pixels as a list of numbers; it now passes the buffer.
+- Fading cards get cheaper on the GPU only. The 2.5 ms of style, layout and display list are as before.
+- Draw calls: one per canvas in the shape scenarios (four with four canvases). 40 cards are 41 draws in 42 passes:
+  each cached layer is still composited in a pass of its own.
+- Renderer textures: 32 MB of atlases in every scenario, 47 MB with 40 cards (layers and the cache).
+- GPU time by itself comes from timestamp queries through DevTools and is not part of this table.
+
+**No DOM regression.** `bench 1000`, three interleaved runs, medians in ms (0.6.6 → 0.6.7): idle 0.42 → 0.29, class
+toggle 1.21 → 1.24, text edit 2.00 → 1.94, hover 0.40 → 0.41, scroll 0.93 → 0.91, add and remove ten items
+1.85 → 1.66, resize 5.59 → 5.65, toggle from script 1.27 → 1.22. First frame, eight alternating pairs:
+124.9 → 123.9; startup: 423.9 → 431.5, with ranges that overlap (421–437 and 417–441). Peak working set of `examples/app-counter`
+headless: 215 → 216 MB.
+
+**Found while measuring.** One solid fill and one radial gradient in the same draw hung the GPU on this driver, because
+the coverage loop had no constant bound. The loop is now a bounded binary search and a test draws that
+combination. An earlier run suggested that 3D had become slower (5.1 → 10.9 ms); that build had the same loop, and with the fix the scene takes 0.7 ms.
+
 ## What has not been measured
 
 - macOS/Linux performance (untested platform).
@@ -525,7 +582,10 @@ quiet machine before quoting absolutes.
   454.3 ms, 2026-12-10) but the per-phase rows in `StartupBreakdown` were not captured in that window.
 - Large-interface scaling beyond 9009 nodes.
 - Text shaping cost isolated (paragraph hit/miss Criterion benches exist; no published machine medians here).
-- GPU memory / atlas pressure (`Renderer::atlas_evictions()` is public, but the harness does not report it).
+- Atlas pressure (`Renderer::atlas_evictions()` is public, but the harness does not report it). Texture memory
+  is reported by `bench graphics`.
+- Damage tracking in a real window: tests check its pixels and its counters, no benchmark times it.
+- The graphics work on any GPU other than the RTX 3060.
 - Multi-frame animation cost over time.
 - Per-scenario allocation bytes on the reference setup (harness records them; no published medians here).
 

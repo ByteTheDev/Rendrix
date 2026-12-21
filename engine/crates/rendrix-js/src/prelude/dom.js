@@ -1206,121 +1206,223 @@ function scheduleImageEvents(img) {
   }, 0);
 }
 
+// Set by gpu-boot.js where `navigator.gpu` exists.
+let gpuLoader = null;
+// Make what a canvas shows readable: apply queued draws, or fetch what WebGPU drew.
+function settleCanvas(src) {
+  canvasFlush();
+  if ((src._canvas || src)._ctxGPU) mut('gpu_canvas_snapshot', src[ID]);
+}
+
+// ----- Canvas 2D command stream -----------------------------------------------------------------
+// Drawing appends numbers to one buffer, and strings to a side table, that native code replays in
+// order (`canvas_batch`; opcodes in canvas_ops.rs). It is handed over at the end of every task
+// and before anything that reads or resizes a canvas.
+const cmdWords = new Float64Array(32768), cmdBytes = new Uint8Array(cmdWords.buffer);
+let cmdLen = 0, cmdCanvas = -1, cmdStrings = [];
+function canvasFlush() {
+  if (!cmdLen) return;
+  const n = cmdLen, s = cmdStrings;
+  cmdLen = 0; cmdCanvas = -1; cmdStrings = [];
+  N('canvas_batch', cmdBytes.subarray(0, n * 8), s);
+}
+// Start a command with `n` arguments. Arguments are coerced before this is called: a `valueOf`
+// that draws would otherwise land in the middle of the command.
+function canvasCmd(ctx, op, n) {
+  if (cmdLen + n + 3 > cmdWords.length) canvasFlush();
+  if (cmdCanvas !== ctx._id) { cmdWords[cmdLen++] = 0; cmdWords[cmdLen++] = cmdCanvas = ctx._id; }
+  cmdWords[cmdLen++] = op;
+}
+function pathCmd(path, op, n) {
+  if (cmdLen + n + 3 > cmdWords.length) canvasFlush();
+  cmdWords[cmdLen++] = op + 100; cmdWords[cmdLen++] = path._pid;
+}
+function put2(a, b) { cmdWords[cmdLen] = a; cmdWords[cmdLen + 1] = b; cmdLen += 2; }
+function put4(a, b, c, d) { cmdWords[cmdLen] = a; cmdWords[cmdLen + 1] = b; cmdWords[cmdLen + 2] = c; cmdWords[cmdLen + 3] = d; cmdLen += 4; }
+const putString = s => { cmdWords[cmdLen++] = cmdStrings.push(s) - 1; };
+// Memo of a pure native lookup, bounded so generated values cannot grow it forever.
+function memo(op) {
+  const seen = new Map();
+  return key => {
+    let v = seen.get(key);
+    if (v === undefined) {
+      if (seen.size >= 512) seen.clear();
+      seen.set(key, v = N(op, key));
+    }
+    return v;
+  };
+}
+const canvasColor = memo('canvas_color'), canvasFontOk = memo('canvas_font_ok'), compositeName = memo('canvas_composite_name');
+
 class CanvasGradient {
-  constructor(kind, p) { this._kind = kind; Object.assign(this, p); this._stops = []; }
+  constructor(shape) { this._shape = shape; this._stops = []; this._json = null; this._bad = false; }
   addColorStop(offset, color) {
     offset = +offset;
     if (!Number.isFinite(offset) || offset < 0 || offset > 1) throw new DOMException('The provided float value is non-finite', 'SyntaxError');
-    this._stops.push([offset, String(color)]);
+    color = String(color);
+    if (!canvasColor(color)) this._bad = true;
+    this._stops.push([offset, color]); this._json = null;
   }
+  _text() { return this._json || (this._json = JSON.stringify({ ...this._shape, stops: this._stops })); }
+}
+// Path construction, identical on contexts (the current path) and Path2D.
+function pathMethods(proto, cmd) {
+  const negative = what => { throw new DOMException(what + ' must be non-negative', 'IndexSizeError'); };
+  const methods = {
+    moveTo(x, y) { x = +x; y = +y; cmd(this, 5, 2); put2(x, y); },
+    lineTo(x, y) { x = +x; y = +y; cmd(this, 6, 2); put2(x, y); },
+    rect(x, y, w, h) { x = +x; y = +y; w = +w; h = +h; cmd(this, 7, 4); put4(x, y, w, h); },
+    arc(x, y, r, a0, a1, ccw) {
+      x = +x; y = +y; r = +r; a0 = +a0; a1 = +a1;
+      if (r < 0) negative('arc radius');
+      cmd(this, 8, 6); put4(x, y, r, a0); put2(a1, ccw ? 1 : 0);
+    },
+    ellipse(x, y, rx, ry, rot, a0, a1, ccw) {
+      x = +x; y = +y; rx = +rx; ry = +ry; rot = +rot; a0 = +a0; a1 = +a1;
+      if (rx < 0 || ry < 0) negative('ellipse radii');
+      cmd(this, 9, 8); put4(x, y, rx, ry); put4(rot, a0, a1, ccw ? 1 : 0);
+    },
+    quadraticCurveTo(cx, cy, x, y) { cx = +cx; cy = +cy; x = +x; y = +y; cmd(this, 10, 4); put4(cx, cy, x, y); },
+    bezierCurveTo(ax, ay, bx, by, x, y) { ax = +ax; ay = +ay; bx = +bx; by = +by; x = +x; y = +y; cmd(this, 11, 6); put4(ax, ay, bx, by); put2(x, y); },
+    closePath() { cmd(this, 4, 0); },
+    roundRect(x, y, w, h, radii = 0) {
+      x = +x; y = +y; w = +w; h = +h;
+      const list = (Array.isArray(radii) ? radii : [radii]).map(r => typeof r === 'object' && r ? [+(r.x || 0), +(r.y || 0)] : [+r, +r]);
+      if (list.length < 1 || list.length > 4) throw new RangeError('roundRect: between one and four radii are required');
+      if (list.some(r => r[0] < 0 || r[1] < 0)) throw new RangeError('roundRect: radii must be non-negative');
+      if (![x, y, w, h, ...list.flat()].every(Number.isFinite)) return;
+      const [a, b = a, c = a, d = b] = list;
+      const W = Math.abs(w), H = Math.abs(h), over = (n, d) => (d > 0 ? n / d : Infinity);
+      const k = Math.min(1, over(W, a[0] + b[0]), over(W, d[0] + c[0]), over(H, a[1] + d[1]), over(H, b[1] + c[1]));
+      // Negative sizes mirror the shape around its origin.
+      const px = v => x + (w < 0 ? -v : v), py = v => y + (h < 0 ? -v : v), K = 0.5522847498307936;
+      const corner = (r, cx, cy, sx, sy, first) => {
+        const rx = r[0] * k, ry = r[1] * k;
+        const p = [px(cx + sx * rx), py(cy)], q = [px(cx), py(cy + sy * ry)];
+        const p1 = [px(cx + sx * rx * (1 - K)), py(cy)], q1 = [px(cx), py(cy + sy * ry * (1 - K))];
+        const [s, s1, e1, e] = first ? [q, q1, p1, p] : [p, p1, q1, q];
+        this.lineTo(s[0], s[1]);
+        if (rx && ry) this.bezierCurveTo(s1[0], s1[1], e1[0], e1[1], e[0], e[1]);
+        else this.lineTo(px(cx), py(cy));
+      };
+      this.moveTo(px(a[0] * k), py(0));
+      corner(b, W, 0, -1, 1, false);
+      corner(c, W, H, -1, -1, true);
+      corner(d, 0, H, 1, -1, false);
+      corner(a, 0, 0, 1, 1, true);
+      this.closePath();
+      this.moveTo(x, y);
+    },
+  };
+  for (const name of Object.keys(methods)) Object.defineProperty(proto, name, { value: methods[name], writable: true, configurable: true });
 }
 const pathFinalizer = typeof FinalizationRegistry === 'function'
-  ? new FinalizationRegistry(pid => { try { N('canvas_path_drop', pid); } catch (_) {} })
+  ? new FinalizationRegistry(pid => pathCmd({ _pid: pid }, 3, 0))
   : { register() {} };
 class Path2D {
   constructor(path) {
     if (path === undefined) this._pid = N('canvas_path_create');
-    else if (path instanceof Path2D) this._pid = mut('canvas_path_clone', path._pid);
+    else if (path instanceof Path2D) { canvasFlush(); this._pid = mut('canvas_path_clone', path._pid); }
     else throw new DOMException('Path2D string parsing is not supported', 'NotSupportedError');
     pathFinalizer.register(this, this._pid);
   }
-  moveTo(x, y) { N('canvas_path_move_to', this._pid, +x, +y); }
-  lineTo(x, y) { N('canvas_path_line_to', this._pid, +x, +y); }
-  rect(x, y, w, h) { N('canvas_path_rect', this._pid, +x, +y, +w, +h); }
-  arc(x, y, r, a0, a1, ccw) { mut('canvas_path_arc', this._pid, +x, +y, +r, +a0, +a1, !!ccw); }
-  ellipse(x, y, rx, ry, rot, a0, a1, ccw) { mut('canvas_path_ellipse', this._pid, +x, +y, +rx, +ry, +rot, +a0, +a1, !!ccw); }
-  closePath() { N('canvas_path_close', this._pid); }
 }
+pathMethods(Path2D.prototype, pathCmd);
+const CAPS = ['butt', 'round', 'square'], JOINS = ['miter', 'round', 'bevel'];
+const evenOdd = (path, rule) => (path instanceof Path2D ? rule : path) === 'evenodd' ? 1 : 0;
 class CanvasRenderingContext2D {
-  constructor(canvas) {
+  constructor(canvas, options) {
     Object.defineProperty(this, '_id', { value: canvas[ID] });
     this._resetCache();
-    N('canvas_ensure', this._id);
+    N('canvas_ensure', this._id, !!(options && options.willReadFrequently));
   }
   _resetCache() {
     this._fill = '#000000'; this._stroke = '#000000';
+    this._lineWidth = 1; this._lineCap = 'butt'; this._lineJoin = 'miter'; this._alpha = 1;
     this._font = '10px sans-serif'; this._align = 'start'; this._baseline = 'alphabetic';
     this._shadowColor = 'rgba(0, 0, 0, 0)'; this._shadowBlur = 0; this._shadowX = 0; this._shadowY = 0;
     this._composite = 'source-over';
     this._stack = [];
   }
   get canvas() { return wrap(this._id); }
+  _num(op, v) { canvasCmd(this, op, 1); cmdWords[cmdLen++] = v; }
+  _str(op, v) { canvasCmd(this, op, 1); putString(v); }
   // ----- state -----
   save() {
-    N('canvas_save', this._id);
+    canvasCmd(this, 1, 0);
     this._stack.push([this._fill, this._stroke, this._lineWidth, this._lineCap, this._lineJoin, this._alpha, this._composite,
       this._font, this._align, this._baseline, this._shadowColor, this._shadowBlur, this._shadowX, this._shadowY]);
   }
   restore() {
-    N('canvas_restore', this._id);
+    canvasCmd(this, 2, 0);
     const s = this._stack.pop();
     if (s) [this._fill, this._stroke, this._lineWidth, this._lineCap, this._lineJoin, this._alpha, this._composite,
       this._font, this._align, this._baseline, this._shadowColor, this._shadowBlur, this._shadowX, this._shadowY] = s;
   }
   // ----- transform (canvas matrix convention: x' = a*x + c*y + e) -----
-  translate(x, y) { N('canvas_transform', this._id, 1, 0, 0, 1, +x, +y); }
-  scale(x, y) { N('canvas_transform', this._id, +x, 0, 0, +(y === undefined ? x : y), 0, 0); }
-  rotate(a) { const c = Math.cos(a), s = Math.sin(a); N('canvas_transform', this._id, c, s, -s, c, 0, 0); }
-  transform(a, b, c, d, e, f) { N('canvas_transform', this._id, +a, +b, +c, +d, +e, +f); }
+  _matrix(op, a, b, c, d, e, f) { canvasCmd(this, op, 6); put4(a, b, c, d); put2(e, f); }
+  translate(x, y) { this._matrix(12, 1, 0, 0, 1, +x, +y); }
+  scale(x, y) { this._matrix(12, +x, 0, 0, +(y === undefined ? x : y), 0, 0); }
+  rotate(a) { const c = Math.cos(a), s = Math.sin(a); this._matrix(12, c, s, -s, c, 0, 0); }
+  transform(a, b, c, d, e, f) { this._matrix(12, +a, +b, +c, +d, +e, +f); }
   setTransform(a, b, c, d, e, f) {
-    if (a === undefined) N('canvas_set_transform', this._id, 1, 0, 0, 1, 0, 0);
-    else N('canvas_set_transform', this._id, +a, +b, +c, +d, +e, +f);
+    if (a === undefined) this._matrix(13, 1, 0, 0, 1, 0, 0);
+    else if (typeof a === 'object' && a) this._matrix(13, +a.a, +a.b, +a.c, +a.d, +a.e, +a.f);
+    else this._matrix(13, +a, +b, +c, +d, +e, +f);
   }
-  resetTransform() { N('canvas_set_transform', this._id, 1, 0, 0, 1, 0, 0); }
+  resetTransform() { this._matrix(13, 1, 0, 0, 1, 0, 0); }
   // ----- styles (invalid values are ignored, per spec) -----
-  _paintJSON(v) {
-    if (v instanceof CanvasGradient) {
-      if (!v._stops.length) return JSON.stringify({ color: '#000000' });
-      if (v._kind === 'radial') return JSON.stringify({ grad: { type: 'radial', x0: v._x0, y0: v._y0, r0: v._r0, x1: v._x1, y1: v._y1, r1: v._r1, stops: v._stops } });
-      if (v._kind === 'conic') return JSON.stringify({ grad: { type: 'conic', x: v._x, y: v._y, start: v._start, stops: v._stops } });
-      return JSON.stringify({ grad: { type: 'linear', x0: v._x0, y0: v._y0, x1: v._x1, y1: v._y1, stops: v._stops } });
+  _paint(v, op) {
+    if (v instanceof CanvasGradient && v._stops.length) {
+      if (v._bad) return false;
+      this._str(op + 2, v._text());
+      return true;
     }
-    return JSON.stringify({ color: String(v) });
+    const c = canvasColor(v instanceof CanvasGradient ? '#000000' : String(v));
+    if (!c) return false;
+    canvasCmd(this, op, 4); put4(c[0], c[1], c[2], c[3]);
+    return true;
   }
   get fillStyle() { return this._fill; }
-  set fillStyle(v) { try { N('canvas_set_fill', this._id, this._paintJSON(v)); this._fill = v; } catch (_) {} }
+  set fillStyle(v) { if (this._paint(v, 14)) this._fill = v; }
   get strokeStyle() { return this._stroke; }
-  set strokeStyle(v) { try { N('canvas_set_stroke', this._id, this._paintJSON(v)); this._stroke = v; } catch (_) {} }
-  get lineWidth() { return this._lineWidth === undefined ? 1 : this._lineWidth; }
-  set lineWidth(v) { v = +v; if (Number.isFinite(v) && v > 0) { N('canvas_set_line_width', this._id, v); this._lineWidth = v; } }
-  get lineCap() { return this._lineCap || 'butt'; }
-  set lineCap(v) { if (['butt', 'round', 'square'].includes(v)) { N('canvas_set_line_cap', this._id, v); this._lineCap = v; } }
-  get lineJoin() { return this._lineJoin || 'miter'; }
-  set lineJoin(v) { if (['miter', 'round', 'bevel'].includes(v)) { N('canvas_set_line_join', this._id, v); this._lineJoin = v; } }
-  get globalAlpha() { return this._alpha === undefined ? 1 : this._alpha; }
-  set globalAlpha(v) { v = +v; if (Number.isFinite(v) && v >= 0 && v <= 1) { N('canvas_set_alpha', this._id, v); this._alpha = v; } }
+  set strokeStyle(v) { if (this._paint(v, 15)) this._stroke = v; }
+  get lineWidth() { return this._lineWidth; }
+  set lineWidth(v) { v = +v; if (Number.isFinite(v) && v > 0) { this._num(18, v); this._lineWidth = v; } }
+  get lineCap() { return this._lineCap; }
+  set lineCap(v) { const i = CAPS.indexOf(v); if (i >= 0) { this._num(19, i); this._lineCap = v; } }
+  get lineJoin() { return this._lineJoin; }
+  set lineJoin(v) { const i = JOINS.indexOf(v); if (i >= 0) { this._num(20, i); this._lineJoin = v; } }
+  get globalAlpha() { return this._alpha; }
+  set globalAlpha(v) { v = +v; if (Number.isFinite(v) && v >= 0 && v <= 1) { this._num(21, v); this._alpha = v; } }
   // Shadows: box-blur approximation; drawImage casts no shadow (documented). Invalid values ignored.
   get shadowColor() { return this._shadowColor; }
-  set shadowColor(v) { try { N('canvas_set_shadow_color', this._id, String(v)); this._shadowColor = String(v); } catch (_) {} }
+  set shadowColor(v) { v = String(v); const c = canvasColor(v); if (c) { canvasCmd(this, 23, 4); put4(c[0], c[1], c[2], c[3]); this._shadowColor = v; } }
   get shadowBlur() { return this._shadowBlur; }
-  set shadowBlur(v) { v = +v; if (Number.isFinite(v) && v >= 0) { N('canvas_set_shadow_blur', this._id, v); this._shadowBlur = v; } }
+  set shadowBlur(v) { v = +v; if (Number.isFinite(v) && v >= 0) { this._num(24, v); this._shadowBlur = v; } }
   get shadowOffsetX() { return this._shadowX; }
-  set shadowOffsetX(v) { v = +v; if (Number.isFinite(v)) { N('canvas_set_shadow_offset', this._id, v, this._shadowY); this._shadowX = v; } }
+  set shadowOffsetX(v) { v = +v; if (Number.isFinite(v)) { canvasCmd(this, 25, 2); put2(v, this._shadowY); this._shadowX = v; } }
   get shadowOffsetY() { return this._shadowY; }
-  set shadowOffsetY(v) { v = +v; if (Number.isFinite(v)) { N('canvas_set_shadow_offset', this._id, this._shadowX, v); this._shadowY = v; } }
-  // Porter-Duff and separable blend modes are honoured by the CPU rasterizer.
+  set shadowOffsetY(v) { v = +v; if (Number.isFinite(v)) { canvasCmd(this, 25, 2); put2(this._shadowX, v); this._shadowY = v; } }
   // Non-separable modes (hue/saturation/color/luminosity) fall back to source-over.
-  get globalCompositeOperation() { return N('canvas_get_composite', this._id); }
-  set globalCompositeOperation(v) {
-    const mode = String(v);
-    try { N('canvas_set_composite', this._id, mode); this._composite = mode; } catch (_) {}
-  }
+  get globalCompositeOperation() { return this._composite; }
+  set globalCompositeOperation(v) { v = compositeName(String(v)); this._str(22, v); this._composite = v; }
   // ----- text (shaped through the shared TextSystem; invalid values are ignored) -----
   get font() { return this._font; }
-  set font(v) { v = String(v); try { mut('canvas_set_font', this._id, v); this._font = v; } catch (_) {} }
+  set font(v) { v = String(v); if (canvasFontOk(v)) { this._str(26, v); this._font = v; } }
   get textAlign() { return this._align; }
-  set textAlign(v) { if (['start', 'end', 'left', 'right', 'center'].includes(v)) { N('canvas_set_text_align', this._id, v); this._align = v; } }
+  set textAlign(v) { if (['start', 'end', 'left', 'right', 'center'].includes(v)) { this._str(27, v); this._align = v; } }
   get textBaseline() { return this._baseline; }
-  set textBaseline(v) { if (['alphabetic', 'top', 'hanging', 'middle', 'ideographic', 'bottom'].includes(v)) { N('canvas_set_text_baseline', this._id, v); this._baseline = v; } }
-  fillText(text, x, y, maxWidth) {
-    if (maxWidth === undefined) N('canvas_fill_text', this._id, String(text), +x, +y);
-    else N('canvas_fill_text', this._id, String(text), +x, +y, +maxWidth);
+  set textBaseline(v) { if (['alphabetic', 'top', 'hanging', 'middle', 'ideographic', 'bottom'].includes(v)) { this._str(28, v); this._baseline = v; } }
+  _text(text, x, y, maxWidth, stroke) {
+    text = String(text); x = +x; y = +y; maxWidth = maxWidth === undefined ? NaN : +maxWidth;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    canvasCmd(this, 35, 5); putString(text); put4(x, y, maxWidth, stroke);
   }
-  strokeText(text, x, y, maxWidth) {
-    if (maxWidth === undefined) N('canvas_stroke_text', this._id, String(text), +x, +y);
-    else N('canvas_stroke_text', this._id, String(text), +x, +y, +maxWidth);
-  }
+  fillText(text, x, y, maxWidth) { this._text(text, x, y, maxWidth, 0); }
+  strokeText(text, x, y, maxWidth) { this._text(text, x, y, maxWidth, 1); }
   measureText(text) {
+    canvasFlush();
     const m = JSON.parse(N('canvas_measure_text', this._id, String(text)));
     return {
       width: m.w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: m.w,
@@ -1330,73 +1432,80 @@ class CanvasRenderingContext2D {
     };
   }
   // ----- paths (each of fill/stroke/clip takes an optional Path2D + fillRule) -----
-  _pathArgs(path, rule) {
-    if (path instanceof Path2D) return [path._pid, typeof rule === 'string' ? rule : ''];
-    if (typeof path === 'string') return [0, path];
-    return [0, ''];
-  }
-  beginPath() { N('canvas_begin', this._id); }
-  moveTo(x, y) { N('canvas_move_to', this._id, +x, +y); }
-  lineTo(x, y) { N('canvas_line_to', this._id, +x, +y); }
-  rect(x, y, w, h) { N('canvas_rect', this._id, +x, +y, +w, +h); }
-  arc(x, y, r, a0, a1, ccw) { mut('canvas_arc', this._id, +x, +y, +r, +a0, +a1, !!ccw); }
-  ellipse(x, y, rx, ry, rot, a0, a1, ccw) { mut('canvas_ellipse', this._id, +x, +y, +rx, +ry, +rot, +a0, +a1, !!ccw); }
-  closePath() { N('canvas_close', this._id); }
-  fill(path, rule) { const [pid, r] = this._pathArgs(path, rule); mut('canvas_fill', this._id, pid, r); }
-  stroke(path) { mut('canvas_stroke', this._id, path instanceof Path2D ? path._pid : 0); }
-  clip(path, rule) { const [pid, r] = this._pathArgs(path, rule); mut('canvas_clip', this._id, pid, r); }
-  fillRect(x, y, w, h) { N('canvas_fill_rect', this._id, +x, +y, +w, +h); }
-  strokeRect(x, y, w, h) { N('canvas_stroke_rect', this._id, +x, +y, +w, +h); }
-  clearRect(x, y, w, h) { N('canvas_clear_rect', this._id, +x, +y, +w, +h); }
-  createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient('linear', { _x0: +x0, _y0: +y0, _x1: +x1, _y1: +y1 }); }
+  beginPath() { canvasCmd(this, 3, 0); }
+  fill(path, rule) { canvasCmd(this, 29, 2); put2(path instanceof Path2D ? path._pid : 0, evenOdd(path, rule)); }
+  stroke(path) { this._num(30, path instanceof Path2D ? path._pid : 0); }
+  clip(path, rule) { canvasCmd(this, 31, 2); put2(path instanceof Path2D ? path._pid : 0, evenOdd(path, rule)); }
+  fillRect(x, y, w, h) { x = +x; y = +y; w = +w; h = +h; canvasCmd(this, 32, 4); put4(x, y, w, h); }
+  strokeRect(x, y, w, h) { x = +x; y = +y; w = +w; h = +h; canvasCmd(this, 33, 4); put4(x, y, w, h); }
+  clearRect(x, y, w, h) { x = +x; y = +y; w = +w; h = +h; canvasCmd(this, 34, 4); put4(x, y, w, h); }
+  createLinearGradient(x0, y0, x1, y1) { return new CanvasGradient({ type: 'linear', x0: +x0, y0: +y0, x1: +x1, y1: +y1 }); }
   createRadialGradient(x0, y0, r0, x1, y1, r1) {
     [x0, y0, r0, x1, y1, r1] = [+x0, +y0, +r0, +x1, +y1, +r1];
     if (r0 < 0 || r1 < 0) throw new DOMException('The radius is negative', 'IndexSizeError');
     if (![x0, y0, r0, x1, y1, r1].every(Number.isFinite)) throw new DOMException('The provided float value is non-finite', 'SyntaxError');
-    return new CanvasGradient('radial', { _x0: x0, _y0: y0, _r0: r0, _x1: x1, _y1: y1, _r1: r1 });
+    return new CanvasGradient({ type: 'radial', x0, y0, r0, x1, y1, r1 });
   }
   createConicGradient(startAngle, x, y) {
-    [startAngle, x, y] = [+startAngle, +x, +y];
-    if (![startAngle, x, y].every(Number.isFinite)) throw new DOMException('The provided float value is non-finite', 'SyntaxError');
-    return new CanvasGradient('conic', { _start: startAngle, _x: x, _y: y });
+    const [start, cx, cy] = [+startAngle, +x, +y];
+    if (![start, cx, cy].every(Number.isFinite)) throw new DOMException('The provided float value is non-finite', 'SyntaxError');
+    return new CanvasGradient({ type: 'conic', x: cx, y: cy, start });
   }
   createPattern() { throw new DOMException('Patterns are not supported', 'NotSupportedError'); }
   // ----- images -----
   drawImage(src, ...a) {
-    let sj, sx, sy, sw, sh, dx, dy, dw, dh;
-    if (src instanceof HTMLCanvasElement || src instanceof ImageBitmap) {
-      sj = JSON.stringify({ canvas: src[ID] }); sw = src.width; sh = src.height;
-    } else if (src instanceof HTMLImageElement) {
-      const info = N('image_info', src.getAttribute('src') || '');
+    let url = null, sx, sy, sw, sh, dx, dy, dw, dh;
+    if (src instanceof HTMLCanvasElement || src instanceof ImageBitmap) { sw = src.width; sh = src.height; if ((src._canvas || src)._ctxGPU) settleCanvas(src); }
+    else if (src instanceof HTMLImageElement) {
+      url = src.getAttribute('src') || '';
+      const info = N('image_info', url);
       if (!info) return; // not loaded yet: paints nothing
-      sj = JSON.stringify({ img: src.getAttribute('src') }); sw = info[0]; sh = info[1];
+      sw = info[0]; sh = info[1];
     } else throw new TypeError("drawImage: argument is not an image or canvas");
     if (a.length === 2) [dx, dy] = a, [dw, dh] = [sw, sh], [sx, sy] = [0, 0];
     else if (a.length === 4) [dx, dy, dw, dh] = a, [sx, sy] = [0, 0];
     else if (a.length === 8) [sx, sy, sw, sh, dx, dy, dw, dh] = a;
     else throw new TypeError(`drawImage: ${a.length + 1} arguments`);
-    if (sw <= 0 || sh <= 0 || dw === 0 || dh === 0) return;
-    mut('canvas_draw_image', this._id, sj, +sx, +sy, +sw, +sh, +dx, +dy, +dw, +dh);
+    [sx, sy, sw, sh, dx, dy, dw, dh] = [+sx, +sy, +sw, +sh, +dx, +dy, +dw, +dh];
+    if (sw <= 0 || sh <= 0 || dw === 0 || dh === 0 || !Number.isFinite(sx + sy + sw + sh + dx + dy + dw + dh)) return;
+    if (url === null) { canvasCmd(this, 36, 9); cmdWords[cmdLen++] = src[ID]; }
+    else { canvasCmd(this, 37, 9); putString(url); }
+    put4(sx, sy, sw, sh); put4(dx, dy, dw, dh);
   }
-  // ----- pixels (get/put round-trip raw bytes; large rects base64-encode the whole area —
-  // prefer small rects, see the perf caveat in the A3 report) -----
+  // ----- pixels -----
   getImageData(sx, sy, sw, sh) {
-    sw = Math.floor(sw); sh = Math.floor(sh);
-    if (sw === 0 || sh === 0) throw new DOMException('getImageData dimensions must be non-zero', 'IndexSizeError');
-    const b64 = N('canvas_get_data', this._id, Math.floor(sx), Math.floor(sy), sw, sh);
-    return new ImageData(new Uint8ClampedArray(b64ToBytes(b64).buffer), sw, sh);
+    [sx, sy, sw, sh] = [Math.floor(sx), Math.floor(sy), Math.floor(sw), Math.floor(sh)];
+    if (!sw || !sh) throw new DOMException('getImageData dimensions must be non-zero', 'IndexSizeError');
+    if (sw < 0) { sx += sw; sw = -sw; }
+    if (sh < 0) { sy += sh; sh = -sh; }
+    canvasFlush();
+    return new ImageData(new Uint8ClampedArray(mut('canvas_get_data', this._id, sx, sy, sw, sh)), sw, sh);
   }
-  putImageData(data, dx, dy) {
+  putImageData(data, dx, dy, x, y, w, h) {
     if (!(data instanceof ImageData)) throw new TypeError('putImageData: argument is not ImageData');
-    N('canvas_put_data', this._id, bytesToB64(data.data), data.width, data.height, Math.floor(dx), Math.floor(dy));
+    let d = data.data, W = data.width, H = data.height;
+    dx = Math.floor(dx); dy = Math.floor(dy);
+    if (x !== undefined) {
+      // Only the dirty rectangle is written.
+      let x0 = Math.floor(x), y0 = Math.floor(y), x1 = x0 + Math.floor(w), y1 = y0 + Math.floor(h);
+      [x0, x1] = [Math.max(0, Math.min(x0, x1)), Math.min(W, Math.max(x0, x1))];
+      [y0, y1] = [Math.max(0, Math.min(y0, y1)), Math.min(H, Math.max(y0, y1))];
+      if (!(x1 > x0 && y1 > y0)) return;
+      const cut = new Uint8Array((x1 - x0) * (y1 - y0) * 4);
+      for (let r = y0; r < y1; r++) cut.set(d.subarray((r * W + x0) * 4, (r * W + x1) * 4), (r - y0) * (x1 - x0) * 4);
+      d = cut; W = x1 - x0; H = y1 - y0; dx += x0; dy += y0;
+    }
+    canvasFlush();
+    mut('canvas_put_data', this._id, new Uint8Array(d.buffer, d.byteOffset, d.byteLength), W, H, dx, dy);
   }
   createImageData(a, b) {
-    if (a instanceof ImageData) return new ImageData(new Uint8ClampedArray(a.data), a.width, a.height);
-    const w = Math.floor(a), h = Math.floor(b);
+    if (a instanceof ImageData) return new ImageData(a.width, a.height);
+    const w = Math.abs(Math.floor(a)), h = Math.abs(Math.floor(b));
     if (w === 0 || h === 0) throw new DOMException('createImageData dimensions must be non-zero', 'IndexSizeError');
     return new ImageData(w, h);
   }
 }
+pathMethods(CanvasRenderingContext2D.prototype, canvasCmd);
 class ImageData {
   constructor(a, b, c) {
     if (typeof a === 'number') {
@@ -1414,10 +1523,12 @@ global.Path2D = Path2D;
 global.ImageData = ImageData;
 
 class HTMLCanvasElement extends HTMLElement {
-  getContext(kind) {
+  getContext(kind, options) {
     kind = String(kind === undefined ? '' : kind);
+    canvasFlush();
+    if (this._ctxGPU && kind !== 'webgpu') return null;
     if (kind === '2d') {
-      if (!this._ctx2d) this._ctx2d = new CanvasRenderingContext2D(this);
+      if (!this._ctx2d) this._ctx2d = new CanvasRenderingContext2D(this, options);
       else N('canvas_ensure', this[ID]);
       return this._ctx2d;
     }
@@ -1432,25 +1543,41 @@ class HTMLCanvasElement extends HTMLElement {
       else N('canvas_ensure', this[ID]);
       return this._ctxGL2;
     }
-    // 'webgpu'/'bitmaprenderer': not implemented — null for feature detection.
+    if (kind === 'webgpu' && gpuLoader) {
+      if (this._ctx2d || this._ctxGL || this._ctxGL2) return null;
+      return this._ctxGPU || (this._ctxGPU = new (gpuLoader().classes.GPUCanvasContext)(this));
+    }
+    // 'bitmaprenderer': not implemented — null for feature detection.
     return null;
   }
   toDataURL(type) {
     if (type !== undefined && String(type) !== 'image/png') { /* only image/png; still returns PNG */ }
     if (this.width === 0 || this.height === 0) return 'data:,';
+    settleCanvas(this);
     return N('canvas_data_url', this[ID]);
   }
   toBlob(callback, type) {
     if (typeof callback !== 'function') throw new TypeError('Failed to execute \'toBlob\' on \'HTMLCanvasElement\': parameter 1 is not of type \'Function\'.');
     if (this.width === 0 || this.height === 0) { callback(null); return; }
+    settleCanvas(this);
     const url = N('canvas_data_url', this[ID]);
     if (url === 'data:,') { callback(null); return; }
     const bytes = b64ToBytes(url.slice(url.indexOf(',') + 1));
     // PNG is the only encoding the raster backend exposes; other requested types fall back to it.
     callback(new Blob([bytes], { type: 'image/png' }));
   }
-  get width() { return parseInt(this.getAttribute('width') || '300', 10); } set width(v) { this.setAttribute('width', String(v)); N('canvas_resize', this[ID]); if (this._ctx2d) this._ctx2d._resetCache(); }
-  get height() { return parseInt(this.getAttribute('height') || '150', 10); } set height(v) { this.setAttribute('height', String(v)); N('canvas_resize', this[ID]); if (this._ctx2d) this._ctx2d._resetCache(); }
+  get width() { return parseInt(this.getAttribute('width') || '300', 10); } set width(v) { this.setAttribute('width', String(v)); }
+  get height() { return parseInt(this.getAttribute('height') || '150', 10); } set height(v) { this.setAttribute('height', String(v)); }
+  // Assigning a dimension, even its current value, clears the bitmap and resets the context.
+  _sized(n) {
+    n = String(n).toLowerCase();
+    if (n !== 'width' && n !== 'height') return;
+    if (this._ctx2d || this._ctxGL || this._ctxGL2) N('canvas_resize', this[ID]);
+    if (this._ctx2d) this._ctx2d._resetCache();
+    if (this._ctxGPU) this._ctxGPU._resized();
+  }
+  setAttribute(n, v) { canvasFlush(); super.setAttribute(n, v); this._sized(n); }
+  removeAttribute(n) { canvasFlush(); super.removeAttribute(n); this._sized(n); }
 }
 // OffscreenCanvas is backed by a detached native canvas sharing the Canvas 2D rasterizer.
 // It never enters the display list, so it can be drawn into and read back but not painted
@@ -1467,14 +1594,15 @@ class OffscreenCanvas {
     this._ctx = null;
   }
   get width() { return this._el.width; }
-  set width(v) { this._el.width = v; if (this._ctx) this._ctx._resetCache(); }
+  set width(v) { this._el.width = v; }
   get height() { return this._el.height; }
-  set height(v) { this._el.height = v; if (this._ctx) this._ctx._resetCache(); }
-  getContext(kind) {
+  set height(v) { this._el.height = v; }
+  getContext(kind, options) {
     if (kind === '2d') {
-      if (!this._ctx) this._ctx = this._el.getContext('2d');
+      if (!this._ctx) this._ctx = this._el.getContext('2d', options);
       return this._ctx;
     }
+    if (kind === 'webgpu') return this._el.getContext('webgpu');
     return null;
   }
   convertToBlob(opts) {

@@ -1,0 +1,7 @@
+[
+  { "type": "wait", "ms": 400 },
+  { "type": "expect", "js": "document.getElementById('status').textContent.length > 3 && !/error|no GPU/i.test(document.getElementById('status').textContent)", "equals": "true" },
+  { "type": "expect", "js": "rendrix.gfx.stats().canvases.map(c => c.backend).join()", "equals": "webgpu,webgpu,webgpu" },
+  { "type": "expect", "js": "rendrix.gfx.stats().webgpu.dispatches > 1 && rendrix.gfx.stats().webgpu.errors === 0", "equals": "true" },
+  { "type": "screenshot", "path": "webgpu.png" }
+]

@@ -53,8 +53,19 @@ fn to_val(v: &Value<'_>) -> Val {
             Some(a) => Val::List((0..a.len()).map(|i| a.get::<Value>(i).map(|x| to_val(&x)).unwrap_or(Val::Undefined)).collect()),
             None => Val::Undefined,
         },
-        _ => Val::Undefined,
+        _ => bytes_of(v).map_or(Val::Undefined, Val::Bytes),
     }
+}
+
+/// Contents of an `ArrayBuffer` or `Uint8Array`; detached ones read as empty.
+fn bytes_of(v: &Value<'_>) -> Option<Vec<u8>> {
+    let o = v.as_object()?;
+    let raw = match o.as_typed_array::<u8>() {
+        Some(a) => a.as_raw(),
+        None => o.as_array_buffer()?.as_raw(),
+    };
+    // SAFETY: the pointer covers the live view, and no script runs while it is copied.
+    Some(raw.map_or(Vec::new(), |p| unsafe { p.as_ref() }.to_vec()))
 }
 
 fn from_val<'js>(ctx: &Ctx<'js>, v: &Val) -> QResult<Value<'js>> {
@@ -71,6 +82,7 @@ fn from_val<'js>(ctx: &Ctx<'js>, v: &Val) -> QResult<Value<'js>> {
             }
             arr.into_value()
         }
+        Val::Bytes(b) => rquickjs::ArrayBuffer::new_copy(ctx.clone(), b)?.into_value(),
     })
 }
 
@@ -236,6 +248,42 @@ impl JsEngine for QuickJsEngine {
 
     fn memory_usage(&self) -> usize {
         self.rt.memory_usage().memory_used_size as usize
+    }
+
+    fn memory_stats_json(&self) -> String {
+        let m = self.rt.memory_usage();
+        serde_json::json!({
+            "mallocSize": m.malloc_size,
+            "mallocLimit": m.malloc_limit,
+            "memoryUsedSize": m.memory_used_size,
+            "mallocCount": m.malloc_count,
+            "memoryUsedCount": m.memory_used_count,
+            "atomCount": m.atom_count,
+            "atomSize": m.atom_size,
+            "strCount": m.str_count,
+            "strSize": m.str_size,
+            "objCount": m.obj_count,
+            "objSize": m.obj_size,
+            "propCount": m.prop_count,
+            "propSize": m.prop_size,
+            "shapeCount": m.shape_count,
+            "shapeSize": m.shape_size,
+            "jsFuncCount": m.js_func_count,
+            "jsFuncSize": m.js_func_size,
+            "cFuncCount": m.c_func_count,
+            "arrayCount": m.array_count,
+            "binaryObjectCount": m.binary_object_count,
+            "binaryObjectSize": m.binary_object_size,
+        })
+        .to_string()
+    }
+
+    fn set_memory_limit(&mut self, bytes: usize) {
+        self.rt.set_memory_limit(bytes);
+    }
+
+    fn set_gc_threshold(&mut self, bytes: usize) {
+        self.rt.set_gc_threshold(bytes);
     }
 
     fn collect_garbage(&mut self) {

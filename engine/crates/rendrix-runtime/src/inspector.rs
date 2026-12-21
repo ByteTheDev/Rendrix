@@ -20,6 +20,45 @@ pub const MAX_NODES: usize = 500;
 /// Maximum console entries (most recent) included.
 pub const MAX_CONSOLE: usize = 20;
 
+/// The graphics side of a session: adapter, resources, memory, canvas backends, shader errors and,
+/// while `Session::measure_gpu` is set, the last frame's draws, passes, layers and timings.
+pub fn graphics(session: &Session) -> Value {
+    let e = session.engine.borrow();
+    // The web target has neither WebGPU nor shaders, so only the frame counters apply there.
+    #[cfg(target_arch = "wasm32")]
+    let mut v = json!({ "adapter": null });
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut v = {
+        let mut v = rendrix_js::webgpu::stats_json(&session.js.host.borrow().gpu.borrow(), &e);
+        v["adapter"] = e.gpu.as_ref().map_or(Value::Null, |ctx| {
+            let mut a = rendrix_js::webgpu::adapter_info(ctx);
+            for k in ["limits", "defaults"] {
+                a.as_object_mut().unwrap().remove(k);
+            }
+            a
+        });
+        v
+    };
+    v["device_errors"] = json!(e.gpu.as_ref().map(|ctx| ctx.health.errors()).unwrap_or_default());
+    v["frame"] = session.rendered.map_or(Value::Null, |(f, textures)| {
+        json!({
+            "draws": f.draws,
+            "instances": f.instances,
+            "passes": f.passes,
+            "layers": f.layers,
+            "layers_reused": f.layers_reused,
+            "layer_cache_bytes": f.layer_cache_bytes,
+            "meshes_3d": f.meshes_3d,
+            "damaged_pixels": f.damaged_pixels,
+            "pixels": f.pixels,
+            "cpu_micros": f.cpu_micros,
+            "gpu_micros": f.gpu_micros,
+            "texture_bytes": textures,
+        })
+    });
+    v
+}
+
 pub fn snapshot(session: &Session) -> Value {
     let e = session.engine.borrow();
     let stats = &e.stats;
@@ -84,10 +123,13 @@ pub fn snapshot(session: &Session) -> Value {
         "js": {
             "engine": session.js.engine_name(),
             "memory_bytes": session.js.memory_usage(),
+            "memory_details": serde_json::from_str::<Value>(&session.js.memory_stats_json()).unwrap_or(Value::Null),
             "wants_frame": tick.wants_frame,
             "next_timer_ms": tick.next_timer_ms,
             "pending_io": tick.pending_io,
         },
+        "resources": session.js.host.borrow().resource_stats_json(),
+        "permissions": session.js.host.borrow().permissions.to_json(),
         "console": console,
         "recent_errors": errors,
     })

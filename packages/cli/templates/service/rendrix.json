@@ -1,0 +1,5 @@
+{
+  "name": "__NAME__",
+  "window": { "title": "__NAME__ — Network Service", "width": 840, "height": 540 },
+  "permissions": { "network": true, "network_server": true }
+}

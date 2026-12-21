@@ -28,7 +28,7 @@ const okProbe = (overrides = {}) => ({
   arch: 'x64',
   env: { DISPLAY: ':0' },
   nodeVersion: 'v22.0.0',
-  cliVersion: '0.6.6',
+  cliVersion: '0.6.7',
   typescriptVersion: '5.9.3',
   runtime: '/fake/rendrix-runtime',
   androidSdk: null,
@@ -36,11 +36,11 @@ const okProbe = (overrides = {}) => ({
     status: 0,
     stderr: '',
     stdout: [
-      'Runtime: rendrix-runtime 0.6.6',
+      'Runtime: rendrix-runtime 0.6.7',
       'Platform: linux-x86_64',
       'JavaScript engine: QuickJS (ES modules, async/await, promises)',
       'Enabled backends: Backends(VULKAN | GL)',
-      'Native WebGPU API: unavailable (canvas.getContext(\'webgpu\') returns null; native rendering uses wgpu)',
+      'Native WebGPU API: available (navigator.gpu over Vulkan)',
       'GPU adapter: Test GPU (Vulkan)',
       'Graphics backend: Vulkan',
       'GPU device type: DiscreteGpu',
@@ -177,12 +177,12 @@ test('collectDoctorReport succeeds with healthy probe and surfaces all diagnosti
     const report = await collectDoctorReport(dir, { probe: okProbe() });
     assert.equal(report.ok, true);
     assert.equal(report.summary.failed, 0);
-    assert.equal(report.cli.version, '0.6.6');
-    assert.equal(report.runtime.version, '0.6.6');
+    assert.equal(report.cli.version, '0.6.7');
+    assert.equal(report.runtime.version, '0.6.7');
     assert.equal(report.runtime.compatible, true);
     assert.equal(report.gpu.backend, 'Vulkan');
     assert.equal(report.gpu.deviceType, 'DiscreteGpu');
-    assert.equal(report.gpu.nativeWebGpu, false);
+    assert.equal(report.gpu.nativeWebGpu, true);
 
     const ids = new Set(report.checks.map(c => c.id));
     for (const expected of ['node', 'typescript', 'runtime', 'version-compat', 'gpu-adapter', 'gpu-backend', 'native-webgpu', 'platform', 'display', 'platform-capabilities', 'rust', 'project-config']) {

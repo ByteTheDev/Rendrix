@@ -15,12 +15,20 @@ pub enum Val {
     Num(f64),
     Str(String),
     List(Vec<Val>),
+    /// An `ArrayBuffer` or `Uint8Array` (copied); script always receives an `ArrayBuffer`.
+    Bytes(Vec<u8>),
 }
 
 impl Val {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Val::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Val::Bytes(b) => Some(b),
             _ => None,
         }
     }
@@ -36,7 +44,7 @@ impl Val {
             Val::Bool(b) => *b,
             Val::Num(n) => *n != 0.0,
             Val::Str(s) => !s.is_empty(),
-            Val::List(_) => true,
+            Val::List(_) | Val::Bytes(_) => true,
             Val::Undefined | Val::Null => false,
         }
     }
@@ -101,6 +109,11 @@ pub trait JsEngine {
     /// Drain the microtask (promise job) queue.
     fn run_jobs(&mut self) -> Result<(), JsError>;
     fn memory_usage(&self) -> usize;
+    fn memory_stats_json(&self) -> String {
+        format!("{{\"memoryUsedSize\":{}}}", self.memory_usage())
+    }
+    fn set_memory_limit(&mut self, _bytes: usize) {}
+    fn set_gc_threshold(&mut self, _bytes: usize) {}
     fn collect_garbage(&mut self);
     /// Unhandled promise rejections observed since the last call (message text).
     fn take_rejections(&mut self) -> Vec<String> {

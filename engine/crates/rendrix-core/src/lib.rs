@@ -122,6 +122,13 @@ pub struct VideoFrameUpload {
 pub struct Engine {
     pub doc: Document,
     pub canvases: rendrix_gfx::canvas::CanvasStore,
+    /// The device this engine's output is drawn with, once the platform has one. Accelerated
+    /// canvases and the WebGPU API share it.
+    pub gpu: Option<rendrix_gfx::GpuContext>,
+    /// Application shaders by the element they are applied to.
+    effects: HashMap<NodeId, Arc<rendrix_gfx::effects::Effect>>,
+    /// The last paint showed an animated effect, so another frame is due.
+    effect_running: std::cell::Cell<bool>,
     pub canvas_scenes: HashMap<NodeId, rendrix_gfx::canvas_scene::CanvasScene>,
     retired_images: RefCell<Vec<rendrix_gfx::ImageId>>,
     pub(crate) text: RefCell<TextSystem>,
@@ -244,6 +251,9 @@ impl Engine {
         Engine {
             doc,
             canvases: Default::default(),
+            gpu: None,
+            effects: HashMap::new(),
+            effect_running: Default::default(),
             canvas_scenes: HashMap::new(),
             retired_images: RefCell::default(),
             text: RefCell::new(TextSystem::new()),
@@ -458,7 +468,33 @@ impl Engine {
         }
     }
 
+    /// Draw `node` through `effect`, or plainly again.
+    pub fn set_effect(&mut self, node: NodeId, effect: Option<Arc<rendrix_gfx::effects::Effect>>) {
+        match effect {
+            Some(e) => self.effects.insert(node, e),
+            None => self.effects.remove(&node),
+        };
+        self.doc.dirty.paint = true;
+    }
+
+    pub fn effect(&self, node: NodeId) -> Option<&Arc<rendrix_gfx::effects::Effect>> {
+        self.effects.get(&node)
+    }
+
+    /// Forget every effect: the device they were made with is gone.
+    pub fn clear_effects(&mut self) {
+        self.effects.clear();
+        self.doc.dirty.paint = true;
+    }
+
+    /// Queue every decoded picture again, for a renderer that has none of them.
+    pub fn restage_images(&mut self) {
+        self.images.get_mut().restage();
+        self.doc.dirty.paint = true;
+    }
+
     fn release_node_resources(&mut self, node: NodeId) {
+        self.effects.remove(&node);
         self.remove_scene(node);
         if let Some(id) = self.images.get_mut().remove_svg(node) {
             self.retired_images.get_mut().push(id);
@@ -601,7 +637,7 @@ impl Engine {
     /// Does the document need a new frame? Cheap check used by the frame scheduler.
     pub fn needs_update(&self) -> bool {
         let d = &self.doc.dirty;
-        d.all_style || d.layout || d.paint || !d.style_roots.is_empty() || !d.state_roots.is_empty() || self.doc.sheets_dirty || self.rules_dirty || self.viewport_changed || self.force_repaint || !self.anim.is_empty()
+        d.all_style || d.layout || d.paint || !d.style_roots.is_empty() || !d.state_roots.is_empty() || self.doc.sheets_dirty || self.rules_dirty || self.viewport_changed || self.force_repaint || !self.anim.is_empty() || self.effect_running.get()
     }
 
     /// Bring styles, layout and paint up to date. When layout changes the size of a query
@@ -692,7 +728,7 @@ impl Engine {
         let transitioning = self.tick_view_transition(now);
         let scrolling = self.tick_scroll(now) || snapping || transitioning;
         let (ended, ended_layout) = self.tick_motion(now);
-        let animating = !self.anim.is_empty() || scrolling;
+        let animating = !self.anim.is_empty() || scrolling || self.effect_running.get();
 
         // Caret blink toggles need a repaint without any DOM change.
         let caret_state = self.focused_text_control().is_some() && self.caret_visible();
@@ -978,6 +1014,7 @@ impl Engine {
     }
 
     fn paint(&mut self) {
+        self.effect_running.set(false);
         let Some(tree) = self.layout_tree.take() else {
             let scenes = self.display.scenes.take();
             self.display = DisplayList::new(self.viewport.0, self.viewport.1, Color::WHITE);

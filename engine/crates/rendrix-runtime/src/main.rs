@@ -111,10 +111,10 @@ fn doctor() -> Result<(), String> {
     println!("Platform: {}-{}", std::env::consts::OS, std::env::consts::ARCH);
     println!("JavaScript engine: QuickJS (ES modules, async/await, promises)");
     println!("Enabled backends: {backends:?}");
-    println!("Native WebGPU API: unavailable (canvas.getContext('webgpu') returns null; native rendering uses wgpu)");
     match rendrix_gfx::GpuContext::headless() {
         Ok(ctx) => {
             let info = ctx.adapter.get_info();
+            println!("Native WebGPU API: available (navigator.gpu over {:?})", info.backend);
             println!("GPU adapter: {}", ctx.adapter_name());
             println!("Graphics backend: {:?}", info.backend);
             println!("GPU device type: {:?}", info.device_type);
@@ -129,6 +129,7 @@ fn doctor() -> Result<(), String> {
             }
         }
         Err(e) => {
+            println!("Native WebGPU API: unavailable (no GPU adapter)");
             println!("GPU adapter: no suitable adapter found ({e})");
             return Err("no GPU adapter".into());
         }
@@ -142,6 +143,10 @@ fn real_main(args: Args) -> Result<(), String> {
         return doctor();
     }
     if args.cmd == "bench" {
+        // `bench graphics`; RENDRIX_BENCH picks scenarios by part of their name
+        if args.path.as_ref().is_some_and(|p| p.to_str() == Some("graphics")) {
+            return rendrix_runtime::bench_graphics::run(std::env::var("RENDRIX_BENCH").ok().as_deref());
+        }
         let items = args.path.as_ref().and_then(|p| p.to_str()).and_then(|s| s.parse().ok()).unwrap_or(1000);
         return rendrix_runtime::bench::run(items, 30);
     }

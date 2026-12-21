@@ -916,13 +916,31 @@ export async function collectDoctorReport(dir, opts = {}) {
     );
   }
 
-  // Native WebGPU availability (canvas.getContext('webgpu') returns null on native)
-  add(
-    'native-webgpu', 'gpu', 'Native WebGPU API',
-    'info',
-    rtInfo?.nativeWebGpu || 'unavailable (canvas.getContext(\'webgpu\') returns null; native rendering uses wgpu)',
-    'Use Canvas 2D, RendrixScene (<canvas data-3d>) for native 3D, or the web target for browser WebGPU.'
-  );
+  // Native WebGPU availability (navigator.gpu over wgpu, shipped in 0.6.7+)
+  const rtNativeWebGpu = rtInfo?.nativeWebGpu || '';
+  const hasNativeWebGpu = /^available\b/i.test(rtNativeWebGpu);
+  if (rtInfo) {
+    gpuInfo.nativeWebGpu = hasNativeWebGpu;
+    if (hasNativeWebGpu) {
+      add('native-webgpu', 'gpu', 'Native WebGPU API', 'ok', rtNativeWebGpu);
+    } else if (rtNativeWebGpu) {
+      add('native-webgpu', 'gpu', 'Native WebGPU API', 'warn', rtNativeWebGpu, gpuRemediation(platform));
+    } else {
+      add(
+        'native-webgpu', 'gpu', 'Native WebGPU API',
+        'warn',
+        'not reported by runtime (native navigator.gpu requires rendrix-runtime 0.6.7+)',
+        `Rebuild the runtime (\`${BUILD_RUNTIME_CMD}\`) to enable native WebGPU diagnostics.`
+      );
+    }
+  } else {
+    add(
+      'native-webgpu', 'gpu', 'Native WebGPU API',
+      'info',
+      'skipped (runtime not built)',
+      `Build the runtime with \`${BUILD_RUNTIME_CMD}\` to check native WebGPU availability.`
+    );
+  }
 
   // Platform capabilities
   const plat = detectPlatformCapabilities(platform, arch, env);

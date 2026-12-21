@@ -33,15 +33,19 @@
 //! coverage test); `globalCompositeOperation` stays `source-over`, patterns, filters, hit
 //! regions, `OffscreenCanvas` and `toBlob` are **not** implemented (see report).
 
+use crate::canvas_gpu::{self as gpu, CanvasGpu, GlyphSlot, Ink, Mix, Recorder, Tex};
+use crate::canvas_region::{after, axis_rect, first, Polys, Region};
 use rendrix_css::Color;
-use std::collections::{HashMap, HashSet};
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Maximum canvas edge in pixels. Larger attribute values are clamped; the clamp is observable
 /// through `width`/`height` (attributes keep their value, the bitmap clamps).
 pub const MAX_CANVAS_DIM: u32 = 4096;
-/// Miter limit, matching the Canvas2D default.
-const MITER_LIMIT: f32 = 10.0;
+/// Synchronous reads after which an accelerated canvas moves to the CPU: a script that keeps
+/// calling `getImageData` pays for a GPU round trip each time.
+const READBACKS_BEFORE_CPU: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineCap {
@@ -98,13 +102,15 @@ pub enum Paint {
 }
 
 impl Paint {
-    fn alpha(&self) -> f32 {
-        match self {
-            Paint::Solid(c) => c.a,
-            Paint::Linear(g) => g.stops.iter().map(|(_, c)| c.a).fold(1.0f32, f32::min),
-            Paint::Radial(g) => g.stops.iter().map(|(_, c)| c.a).fold(1.0f32, f32::min),
-            Paint::Conic(g) => g.stops.iter().map(|(_, c)| c.a).fold(1.0f32, f32::min),
-        }
+    /// Highest alpha this paint reaches; zero means it can be skipped.
+    pub(crate) fn alpha(&self) -> f32 {
+        let stops = match self {
+            Paint::Solid(c) => return c.a,
+            Paint::Linear(g) => &g.stops,
+            Paint::Radial(g) => &g.stops,
+            Paint::Conic(g) => &g.stops,
+        };
+        stops.iter().map(|(_, c)| c.a).fold(0.0, f32::max)
     }
 }
 
@@ -126,7 +132,66 @@ enum PathCmd {
         a0: f32,
         sweep: f32,
     },
+    Quadratic([f32; 2], [f32; 2]),
+    Cubic([f32; 2], [f32; 2], [f32; 2]),
     Close,
+}
+
+/// A path under construction: a context's current path or a `Path2D`.
+#[derive(Clone, Debug, Default)]
+pub struct Path(Vec<PathCmd>);
+
+impl Path {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn close(&mut self) {
+        self.0.push(PathCmd::Close);
+    }
+
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        self.0.push(PathCmd::Move([x, y]));
+    }
+
+    pub fn line_to(&mut self, x: f32, y: f32) {
+        self.0.push(PathCmd::Line([x, y]));
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.0.push(PathCmd::Rect([x, y, w, h]));
+    }
+
+    pub fn quadratic_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.0.push(PathCmd::Quadratic([cx, cy], [x, y]));
+    }
+
+    pub fn cubic_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        self.0.push(PathCmd::Cubic([ax, ay], [bx, by], [x, y]));
+    }
+
+    /// Negative radius is an error (the JS layer maps it to `IndexSizeError`).
+    pub fn arc(&mut self, x: f32, y: f32, r: f32, a0: f32, a1: f32, ccw: bool) -> Result<(), String> {
+        if !r.is_finite() || r < 0.0 {
+            return Err("IndexSizeError: arc radius must be non-negative".to_string());
+        }
+        if r > 0.0 {
+            self.0.push(PathCmd::Circle { c: [x, y], r, a0, sweep: sweep_of(a0, a1, ccw) });
+        }
+        Ok(())
+    }
+
+    /// Spec-shaped parameter list (center, radii, rotation, angles, direction).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, rot: f32, a0: f32, a1: f32, ccw: bool) -> Result<(), String> {
+        if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
+            return Err("IndexSizeError: ellipse radii must be non-negative".to_string());
+        }
+        if rx > 0.0 && ry > 0.0 {
+            self.0.push(PathCmd::Ellipse { c: [x, y], r: [rx, ry], rot, a0, sweep: sweep_of(a0, a1, ccw) });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -145,7 +210,7 @@ struct Saved {
     join: LineJoin,
     alpha: f32,
     composite: CompositeOp,
-    clips: Vec<ClipEntry>,
+    clip: Option<Rc<Region>>,
     shadow_color: Color,
     shadow_blur: f32,
     shadow_dx: f32,
@@ -153,14 +218,6 @@ struct Saved {
     font: CanvasFont,
     align: CanvasTextAlign,
     baseline: CanvasTextBaseline,
-}
-
-/// One `clip()` call: device-space polygons plus the winding rule in force at clip time. A
-/// point is visible only when it is inside **every** entry (intersection semantics).
-#[derive(Clone, Debug)]
-struct ClipEntry {
-    polys: Vec<(Vec<[f32; 2]>, bool)>,
-    evenodd: bool,
 }
 
 /// Parsed CSS font shorthand for canvas text (`10px sans-serif` default). Only the fields
@@ -339,8 +396,9 @@ impl CanvasTextBaseline {
 }
 
 /// One rasterized glyph for [`Canvas2D::draw_glyphs`]: device-space top-left plus
-/// premultiplied RGBA (white for masks, true color for emoji).
-#[derive(Clone, Debug)]
+/// premultiplied RGBA (white for masks, true color for emoji). Accelerated canvases draw from
+/// `slot` and need `rgba` only when [`Canvas2D::needs_glyph_pixels`] says so.
+#[derive(Clone, Debug, Default)]
 pub struct PlacedGlyph {
     pub dx: i32,
     pub dy: i32,
@@ -348,11 +406,12 @@ pub struct PlacedGlyph {
     pub h: u32,
     pub rgba: Vec<u8>,
     pub is_color: bool,
+    pub slot: Option<GlyphSlot>,
 }
 
-/// CPU-side 2D context of one `<canvas>`. All coordinates in user space until `fill`/`stroke`
-/// time, when the CTM is applied. Straight-alpha RGBA, row-major.
-#[derive(Clone, Debug)]
+/// 2D context of one `<canvas>`. All coordinates in user space until `fill`/`stroke` time, when
+/// the CTM is applied. Pixels live in `pixels` (straight-alpha RGBA, row-major) or, for an
+/// accelerated canvas, in the recorder's texture; never in both.
 pub struct Canvas2D {
     width: u32,
     height: u32,
@@ -366,8 +425,9 @@ pub struct Canvas2D {
     join: LineJoin,
     alpha: f32,
     composite: CompositeOp,
-    path: Vec<PathCmd>,
-    clips: Vec<ClipEntry>,
+    path: Path,
+    /// Everything visible after all `clip()` calls so far.
+    clip: Option<Rc<Region>>,
     shadow_color: Color,
     shadow_blur: f32,
     shadow_dx: f32,
@@ -376,6 +436,14 @@ pub struct Canvas2D {
     align: CanvasTextAlign,
     baseline: CanvasTextBaseline,
     dirty: Option<[u32; 4]>,
+    gpu: Option<Box<Recorder>>,
+    /// The store's GPU state, for canvases that become large enough on resize.
+    share: Option<Share>,
+    cpu_only: bool,
+    /// Texture-cache key of these pixels while another canvas may still draw from them.
+    snapshot: Option<u64>,
+    /// Canvases with unflushed draws that sample this one's texture.
+    readers: Vec<u32>,
 }
 
 impl Canvas2D {
@@ -394,8 +462,8 @@ impl Canvas2D {
             join: LineJoin::Miter,
             alpha: 1.0,
             composite: CompositeOp::SourceOver,
-            path: Vec::new(),
-            clips: Vec::new(),
+            path: Path::default(),
+            clip: None,
             shadow_color: Color::TRANSPARENT,
             shadow_blur: 0.0,
             shadow_dx: 0.0,
@@ -404,6 +472,11 @@ impl Canvas2D {
             align: CanvasTextAlign::Start,
             baseline: CanvasTextBaseline::Alphabetic,
             dirty: None,
+            gpu: None,
+            share: None,
+            cpu_only: false,
+            snapshot: None,
+            readers: Vec::new(),
         }
     }
 
@@ -411,21 +484,33 @@ impl Canvas2D {
         (self.width, self.height)
     }
 
-    pub fn pixels(&self) -> &[u8] {
-        &self.pixels
-    }
-
     /// Resize clears the bitmap and resets all context state (matches the spec for setting
     /// `canvas.width`/`height`).
     pub fn resize(&mut self, width: u32, height: u32) {
-        *self = Canvas2D::new(width, height);
+        let mut next = Canvas2D::new(width, height);
+        self.drop_snapshot();
+        (next.share, next.cpu_only) = (self.share.take(), self.cpu_only);
+        next.enter_gpu(true);
+        if self.width > 0 && self.height > 0 {
+            next.mark_full();
+        }
+        *self = next;
     }
 
-    fn mark(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        if w == 0 || h == 0 {
+    fn drop_snapshot(&mut self) {
+        if let (Some(key), Some(share)) = (self.snapshot.take(), &self.share) {
+            share.borrow_mut().drop_image(key);
+        }
+    }
+
+    /// Note changed pixels (`x0, y0, x1, y1`; clamped to the canvas).
+    fn mark(&mut self, b: [i32; 4]) {
+        let b = clamp_box(b, self.limit());
+        if b[0] >= b[2] || b[1] >= b[3] {
             return;
         }
-        let r = [x, y, w, h];
+        self.drop_snapshot();
+        let r @ [x, y, w, h] = [b[0], b[1], b[2] - b[0], b[3] - b[1]].map(|v| v as u32);
         self.dirty = Some(match self.dirty {
             None => r,
             Some(d) => {
@@ -462,7 +547,7 @@ impl Canvas2D {
             join: self.join,
             alpha: self.alpha,
             composite: self.composite,
-            clips: self.clips.clone(),
+            clip: self.clip.clone(),
             shadow_color: self.shadow_color,
             shadow_blur: self.shadow_blur,
             shadow_dx: self.shadow_dx,
@@ -483,7 +568,7 @@ impl Canvas2D {
             self.join = s.join;
             self.alpha = s.alpha;
             self.composite = s.composite;
-            self.clips = s.clips;
+            self.clip = s.clip;
             self.shadow_color = s.shadow_color;
             self.shadow_blur = s.shadow_blur;
             self.shadow_dx = s.shadow_dx;
@@ -632,166 +717,105 @@ impl Canvas2D {
         ((self.shadow_blur / 2.0).ceil().max(0.0) as u32).min(256) as i32
     }
 
-    /// How far past a shape's bbox coverage must be collected so the blurred, offset
-    /// shadow is complete (blur spread + offset shift + a 1px margin).
-    fn shadow_grow(&self) -> (i32, i32) {
-        let r = self.shadow_radius();
-        (
-            r + self.shadow_dx.round() as i32,
-            r + self.shadow_dy.round() as i32,
-        )
-    }
-
-    /// Coverage rect for a shadow of the device-space bbox `[x0,y0,x1,y1)`, grown to hold
-    /// the whole blurred + offset shadow and clamped to the bitmap.
-    fn shadow_rect(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<(i32, i32, u32, u32)> {
-        let (gx, gy) = (self.shadow_grow().0.abs() + 1, self.shadow_grow().1.abs() + 1);
-        let (ex0, ey0, ex1, ey1) = (
-            (x0 - gx).max(0),
-            (y0 - gy).max(0),
-            (x1 + gx).min(self.width as i32),
-            (y1 + gy).min(self.height as i32),
-        );
-        if ex0 < ex1 && ey0 < ey1 {
-            Some((ex0, ey0, (ex1 - ex0) as u32, (ey1 - ey0) as u32))
-        } else {
-            None
-        }
-    }
-
-    fn clipped_out(&self, p: [f32; 2]) -> bool {
-        self.clips.iter().any(|e| {
-            let inside = if e.evenodd {
-                inside_evenodd(&e.polys, p)
-            } else {
-                inside_nonzero(&e.polys, p)
-            };
-            !inside
-        })
+    /// Shadow colour and whole-pixel offset.
+    fn shadow_ink(&self) -> ([f32; 4], [i32; 2]) {
+        let c = self.shadow_color;
+        ([c.r, c.g, c.b, c.a], [self.shadow_dx.round() as i32, self.shadow_dy.round() as i32])
     }
 
     // ---- paths ---------------------------------------------------------------------------
+
+    /// The current path, for building it.
+    pub fn path_mut(&mut self) -> &mut Path {
+        &mut self.path
+    }
 
     pub fn begin_path(&mut self) {
         self.path.clear();
     }
 
     pub fn move_to(&mut self, x: f32, y: f32) {
-        self.path.push(PathCmd::Move([x, y]));
+        self.path.move_to(x, y);
     }
 
     pub fn line_to(&mut self, x: f32, y: f32) {
-        self.path.push(PathCmd::Line([x, y]));
+        self.path.line_to(x, y);
     }
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        self.path.push(PathCmd::Rect([x, y, w, h]));
+        self.path.rect(x, y, w, h);
     }
 
-    /// Negative radius is an error (the JS layer maps it to `IndexSizeError`).
-    pub fn arc(
-        &mut self,
-        x: f32,
-        y: f32,
-        r: f32,
-        a0: f32,
-        a1: f32,
-        ccw: bool,
-    ) -> Result<(), String> {
-        push_arc_cmd(&mut self.path, x, y, r, a0, a1, ccw)
+    pub fn arc(&mut self, x: f32, y: f32, r: f32, a0: f32, a1: f32, ccw: bool) -> Result<(), String> {
+        self.path.arc(x, y, r, a0, a1, ccw)
     }
 
-    /// Spec-shaped parameter list (center, radii, rotation, angles, direction).
     #[allow(clippy::too_many_arguments)]
-    pub fn ellipse(
-        &mut self,
-        x: f32,
-        y: f32,
-        rx: f32,
-        ry: f32,
-        rot: f32,
-        a0: f32,
-        a1: f32,
-        ccw: bool,
-    ) -> Result<(), String> {
-        push_ellipse_cmd(&mut self.path, x, y, rx, ry, rot, a0, a1, ccw)
+    pub fn ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, rot: f32, a0: f32, a1: f32, ccw: bool) -> Result<(), String> {
+        self.path.ellipse(x, y, rx, ry, rot, a0, a1, ccw)
     }
 
     pub fn close_path(&mut self) {
-        self.path.push(PathCmd::Close);
+        self.path.close();
     }
 
     // ---- paint ---------------------------------------------------------------------------
 
     pub fn fill(&mut self) {
-        if self.width == 0 || self.height == 0 {
-            return;
-        }
-        let path = self.path.clone();
-        self.fill_impl(&path, false);
+        self.fill_rule(false);
+    }
+
+    /// Fill the current path with the nonzero or even-odd rule.
+    pub fn fill_rule(&mut self, evenodd: bool) {
+        let path = std::mem::take(&mut self.path);
+        self.fill_impl(&path.0, evenodd);
+        self.path = path;
     }
 
     /// `fill(path)` / `fill(path, fillRule)`: unknown `Path2D` ids are an error.
     pub fn fill_with(&mut self, paths: &PathStore, id: u64, evenodd: bool) -> Result<(), String> {
         match paths.paths.get(&id) {
             Some(p) => {
-                if self.width != 0 && self.height != 0 {
-                    self.fill_impl(p, evenodd);
-                }
+                self.fill_impl(&p.0, evenodd);
                 Ok(())
             }
             None => Err("InvalidStateError: unknown Path2D".to_string()),
         }
     }
 
-    fn fill_impl(&mut self, cmds: &[PathCmd], evenodd: bool) {
-        let subs = flatten(cmds);
-        let inv = invert_affine(self.xf);
-        let paint = self.fill.clone();
-        let alpha = self.alpha;
-        self.fill_subpaths(&subs, &paint, alpha, inv, false, evenodd);
-    }
-
     pub fn stroke(&mut self) {
-        if self.width == 0 || self.height == 0 {
-            return;
-        }
-        let path = self.path.clone();
-        self.stroke_impl(&path);
+        let path = std::mem::take(&mut self.path);
+        self.stroke_impl(&path.0);
+        self.path = path;
     }
 
     /// `stroke(path)`: unknown `Path2D` ids are an error.
     pub fn stroke_with(&mut self, paths: &PathStore, id: u64) -> Result<(), String> {
         match paths.paths.get(&id) {
             Some(p) => {
-                if self.width != 0 && self.height != 0 {
-                    self.stroke_impl(p);
-                }
+                self.stroke_impl(&p.0);
                 Ok(())
             }
             None => Err("InvalidStateError: unknown Path2D".to_string()),
         }
     }
 
-    fn stroke_impl(&mut self, cmds: &[PathCmd]) {
-        let subs = flatten(cmds);
-        let inv = invert_affine(self.xf);
-        let paint = self.stroke.clone();
-        let (w, cap, join, alpha) = (self.line_width, self.cap, self.join, self.alpha);
-        self.stroke_subpaths(&subs, &paint, w, cap, join, alpha, inv);
-    }
-
     /// Intersect the current path with the clip stack (empty paths clip everything away).
     pub fn clip(&mut self) {
-        let path = self.path.clone();
-        self.clip_impl(&path, false);
+        self.clip_rule(false);
+    }
+
+    pub fn clip_rule(&mut self, evenodd: bool) {
+        let path = std::mem::take(&mut self.path);
+        self.clip_impl(&path.0, evenodd);
+        self.path = path;
     }
 
     /// `clip(path)` / `clip(path, fillRule)`: unknown `Path2D` ids are an error.
     pub fn clip_with(&mut self, paths: &PathStore, id: u64, evenodd: bool) -> Result<(), String> {
         match paths.paths.get(&id) {
             Some(p) => {
-                self.clip_impl(p, evenodd);
+                self.clip_impl(&p.0, evenodd);
                 Ok(())
             }
             None => Err("InvalidStateError: unknown Path2D".to_string()),
@@ -799,144 +823,135 @@ impl Canvas2D {
     }
 
     fn clip_impl(&mut self, cmds: &[PathCmd], evenodd: bool) {
-        let subs = flatten(cmds);
-        let polys: Vec<(Vec<[f32; 2]>, bool)> = subs
-            .iter()
-            .map(|s| {
-                (
-                    s.pts.iter().map(|p| apply_affine(self.xf, *p)).collect::<Vec<[f32; 2]>>(),
-                    s.closed,
-                )
-            })
-            .filter(|(p, _)| p.len() >= 2)
-            .collect();
-        self.clips.push(ClipEntry { polys, evenodd });
+        let mut r = Region::fill(&self.polys(cmds), evenodd, self.limit());
+        if let Some(c) = &self.clip {
+            r = r.intersect(c);
+        }
+        self.clip = Some(Rc::new(r));
     }
 
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        if self.width == 0 || self.height == 0 {
-            return;
-        }
-        let subs = vec![Subpath {
-            pts: vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
-            closed: true,
-        }];
-        let inv = invert_affine(self.xf);
-        let paint = self.fill.clone();
-        let alpha = self.alpha;
-        self.fill_subpaths(&subs, &paint, alpha, inv, false, false);
-    }
-
-    pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        if self.width == 0 || self.height == 0 {
-            return;
-        }
-        let subs = vec![Subpath {
-            pts: vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
-            closed: true,
-        }];
-        let inv = invert_affine(self.xf);
-        let paint = self.stroke.clone();
-        let (w, cap, join, alpha) = (self.line_width, self.cap, self.join, self.alpha);
-        self.stroke_subpaths(&subs, &paint, w, cap, join, alpha, inv);
+        self.fill_corners([x, y, w, h], false);
     }
 
     /// `clearRect` is CTM-transformed (unlike `putImageData`); cleared pixels become transparent.
     pub fn clear_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        if self.width == 0 || self.height == 0 {
-            return;
-        }
-        let subs = vec![Subpath {
-            pts: vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
-            closed: true,
-        }];
-        let inv = invert_affine(self.xf);
-        self.fill_subpaths(&subs, &Paint::Solid(Color::TRANSPARENT), 1.0, inv, true, false);
+        self.fill_corners([x, y, w, h], true);
     }
 
-    /// `drawImage` subset: blit `src` (straight-alpha, `sw`×`sh`) from the `sw`×`sh` rect at
-    /// `(sx,sy)` into the user-space rect `(dx,dy,dw,dh)`, inverse-mapped through the CTM so
-    /// translate/scale/rotate all apply. Nearest-neighbour; `globalAlpha` applies.
-    /// Spec-shaped parameter list (source URL/bitmap + source rect + dest rect).
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_image(
-        &mut self,
-        src: &[u8],
-        sw: u32,
-        sh: u32,
-        sx: f32,
-        sy: f32,
-        sw_: f32,
-        sh_: f32,
-        dx: f32,
-        dy: f32,
-        dw: f32,
-        dh: f32,
-    ) -> Result<(), String> {
-        if sw_ == 0.0 || sh_ == 0.0 || dw == 0.0 || dh == 0.0 {
-            return Ok(());
+    fn fill_corners(&mut self, r: [f32; 4], clear: bool) {
+        let Some(inv) = self.inverse() else { return };
+        let paint = if clear { Paint::Solid(Color::TRANSPARENT) } else { self.fill.clone() };
+        if !clear && paint.alpha() * self.alpha <= 0.0 {
+            return;
         }
-        if self.width == 0 || self.height == 0 {
-            return Ok(());
+        let q = self.corners(r);
+        // A rotated or skewed rectangle is one quad for the GPU; no spans needed.
+        if self.gpu.is_some() && !self.shadow_active() && axis_rect(&q).is_none() && q.iter().flatten().all(|v| v.is_finite()) {
+            let alpha = if clear { 1.0 } else { self.alpha };
+            let quad = [q[0], sub(q[1], q[0]), sub(q[3], q[0])];
+            let (mix, g) = self.recorder(clear);
+            g.fill_quad(gpu::FILL, quad, [0.0; 2], &Ink { paint: &paint, alpha, inv, shadow: None }, &mix);
+            return self.mark(self.limit());
         }
-        let Some(inv) = invert_affine(self.xf) else {
-            return Ok(());
-        };
-        let corners = [[dx, dy], [dx + dw, dy], [dx + dw, dy + dh], [dx, dy + dh]]
-            .map(|p| apply_affine(self.xf, p));
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for p in corners {
-            x0 = x0.min(p[0]);
-            y0 = y0.min(p[1]);
-            x1 = x1.max(p[0]);
-            y1 = y1.max(p[1]);
+        let shape = Region::fill(&vec![(q.to_vec(), true)], false, self.limit());
+        self.paint_region(&shape, &paint, inv, clear);
+    }
+
+    pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let Some(inv) = self.inverse() else { return };
+        let paint = self.stroke.clone();
+        if paint.alpha() * self.alpha <= 0.0 {
+            return;
         }
-        let (ix0, iy0, ix1, iy1) = (
-            (x0.floor() as i32).max(0).min(self.width as i32),
-            (y0.floor() as i32).max(0).min(self.height as i32),
-            (x1.ceil() as i32).max(0).min(self.width as i32),
-            (y1.ceil() as i32).max(0).min(self.height as i32),
-        );
-        if ix0 >= ix1 || iy0 >= iy1 {
-            return Ok(());
+        let q = self.corners([x, y, w, h]);
+        if let Some(b) = axis_rect(&q).filter(|b| self.join == LineJoin::Miter && !self.shadow_active() && b[0] < b[2] && b[1] < b[3]) {
+            // Four disjoint pixel rectangles around the hole.
+            for r in ring_rects(b, self.half_width(), self.limit()) {
+                self.paint_region(&Region::rect(r), &paint, inv, false);
+            }
+            return;
         }
-        let alpha = self.alpha;
-        for y in iy0..iy1 {
-            for x in ix0..ix1 {
-                let p = [x as f32 + 0.5, y as f32 + 0.5];
-                if self.clipped_out(p) {
+        let shape = Region::stroke(&vec![(q.to_vec(), true)], self.half_width(), self.cap, self.join, self.limit());
+        self.paint_region(&shape, &paint, inv, false);
+    }
+
+    /// `drawImage` subset: blit `src` (straight-alpha, `sw`×`sh`) from the rect `from`
+    /// (x, y, w, h in source pixels) into the user-space rect `to`, inverse-mapped through the
+    /// CTM so translate/scale/rotate all apply. Nearest-neighbour; `globalAlpha` applies.
+    /// `key` names the image for the GPU texture cache.
+    pub fn draw_image(&mut self, src: &[u8], (sw, sh): (u32, u32), key: Option<u64>, from: [f32; 4], to: [f32; 4]) {
+        if from[2] == 0.0 || from[3] == 0.0 || to[2] == 0.0 || to[3] == 0.0 || src.len() < sw as usize * sh as usize * 4 {
+            return;
+        }
+        let Some(inv) = self.inverse() else { return };
+        if let Some(shared) = self.gpu() {
+            let tex = {
+                let mut g = shared.borrow_mut();
+                match key {
+                    Some(k) => g.image(k, sw, sh, src),
+                    None => g.upload(sw, sh, src),
+                }
+            };
+            if let Some(tex) = tex {
+                self.draw_tex(&tex, false, from, to);
+            }
+            return;
+        }
+        let Some(b) = self.pixel_box(&self.corners(to)) else { return };
+        let clip = self.clip.clone();
+        for y in b[1]..b[3] {
+            for x in b[0]..b[2] {
+                if clip.as_ref().is_some_and(|c| !c.contains(x, y)) {
                     continue;
                 }
                 let u = apply_affine(inv, [x as f32 + 0.5, y as f32 + 0.5]);
-                let fx = sx + (u[0] - dx) / dw * sw_;
-                let fy = sy + (u[1] - dy) / dh * sh_;
-                if fx < 0.0 || fy < 0.0 || fx >= sw as f32 || fy >= sh as f32 {
+                let (tx, ty) = ((u[0] - to[0]) / to[2], (u[1] - to[1]) / to[3]);
+                let (fx, fy) = (from[0] + tx * from[2], from[1] + ty * from[3]);
+                if !(0.0..1.0).contains(&tx) || !(0.0..1.0).contains(&ty) || fx < 0.0 || fy < 0.0 || fx >= sw as f32 || fy >= sh as f32 {
                     continue;
                 }
-                let si = ((fy as u32) * sw + (fx as u32)) as usize * 4;
-                if si + 3 >= src.len() {
-                    continue;
-                }
-                let (sr, sg, sb, sa) = (
-                    src[si] as f32 / 255.0,
-                    src[si + 1] as f32 / 255.0,
-                    src[si + 2] as f32 / 255.0,
-                    src[si + 3] as f32 / 255.0 * alpha,
-                );
-                if sa <= 0.0 {
+                let s = &src[((fy as u32) * sw + (fx as u32)) as usize * 4..][..4];
+                let a = s[3] as f32 / 255.0 * self.alpha;
+                if a <= 0.0 {
                     continue;
                 }
                 let di = (y as u32 * self.width + x as u32) as usize * 4;
-                blend(&mut self.pixels[di..di + 4], self.composite, sr, sg, sb, sa);
+                blend(&mut self.pixels[di..di + 4], self.composite, s[0] as f32 / 255.0, s[1] as f32 / 255.0, s[2] as f32 / 255.0, a);
             }
         }
-        self.mark(
-            ix0 as u32,
-            iy0 as u32,
-            (ix1 - ix0) as u32,
-            (iy1 - iy0) as u32,
-        );
-        Ok(())
+        self.mark(b);
+    }
+
+    /// GPU half of `drawImage`; `premul` for canvas textures.
+    fn draw_tex(&mut self, tex: &Tex, premul: bool, mut from: [f32; 4], to: [f32; 4]) {
+        if self.inverse().is_none() || from[2] == 0.0 || from[3] == 0.0 || to[2] == 0.0 || to[3] == 0.0 {
+            return;
+        }
+        let q = self.corners(to);
+        let Some(b) = self.pixel_box(&q) else { return };
+        let (u, v) = (sub(q[1], q[0]), sub(q[3], q[0]));
+        let mut quad = [q[0], u, v];
+        if u[1] == 0.0 && v[0] == 0.0 {
+            // Axis-aligned: snap the quad to the pixels it covers and shift the source to match, so
+            // coverage never depends on how the hardware rounds an edge.
+            for (k, len) in [(0, u[0]), (1, v[1])] {
+                let (lo, hi) = (q[0][k].min(q[0][k] + len), q[0][k].max(q[0][k] + len));
+                let (a, z) = (first(lo) as f32, first(hi) as f32);
+                if a >= z {
+                    return;
+                }
+                let per = from[k + 2] / len;
+                from[k] += (a - q[0][k]) * per;
+                from[k + 2] = (z - a) * per;
+                quad[0][k] = a;
+                quad[1 + k][k] = z - a;
+            }
+        }
+        let tint = [1.0, 1.0, 1.0, self.alpha];
+        let (mix, g) = self.recorder(false);
+        g.image(tex, premul, from, quad, tint, &mix);
+        self.mark(b);
     }
 
     /// Blit pre-rasterized glyphs (shaped by the caller through `TextSystem`). `dx`/`dy`
@@ -944,441 +959,471 @@ impl Canvas2D {
     /// for emoji). Mask glyphs are tinted with `paint` (sampled per pixel, so gradients
     /// apply); color glyphs keep their own colors. Clip, shadow and `globalAlpha` apply.
     pub fn draw_glyphs(&mut self, glyphs: &[PlacedGlyph], paint: &Paint, alpha: f32) {
-        if self.width == 0 || self.height == 0 || glyphs.is_empty() {
+        if glyphs.is_empty() || paint.alpha() * alpha <= 0.0 {
             return;
         }
-        if paint.alpha() * alpha <= 0.0 {
-            return;
+        let Some(inv) = self.inverse() else { return };
+        let limit = self.limit();
+        let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        for g in glyphs {
+            b = [b[0].min(g.dx), b[1].min(g.dy), b[2].max(g.dx + g.w as i32), b[3].max(g.dy + g.h as i32)];
         }
-        let inv = invert_affine(self.xf);
-        if self.shadow_active() {
-            let (mut x0, mut y0, mut x1, mut y1) =
-                (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-            for g in glyphs {
-                x0 = x0.min(g.dx);
-                y0 = y0.min(g.dy);
-                x1 = x1.max(g.dx + g.w as i32);
-                y1 = y1.max(g.dy + g.h as i32);
-            }
-            if x0 < x1 && y0 < y1 {
-                let Some((ex0, ey0, w, h)) = self.shadow_rect(x0, y0, x1, y1) else {
-                    return;
-                };
-                let mut cov = vec![0.0f32; (w * h) as usize];
-                for g in glyphs {
-                    for row in 0..g.h {
-                        for col in 0..g.w {
-                            let a = g.rgba[(row * g.w + col) as usize * 4 + 3] as f32 / 255.0;
-                            if a > 0.0 {
-                                let (px, py) = (g.dx + col as i32, g.dy + row as i32);
-                                if px < ex0 || py < ey0 {
-                                    continue;
-                                }
-                                let (ix, iy) = ((px - ex0) as u32, (py - ey0) as u32);
-                                if ix < w && iy < h {
-                                    cov[(iy * w + ix) as usize] =
-                                        cov[(iy * w + ix) as usize].max(a);
-                                }
+        let r = self.shadow_radius();
+        if self.shadow_active() && self.needs_glyph_pixels() {
+            let within = clamp_box(grow(b, r + 1), limit);
+            if within[0] < within[2] && within[1] < within[3] {
+                let w = within[2] - within[0];
+                let mut cov = vec![0.0f32; (w * (within[3] - within[1])) as usize];
+                for g in glyphs.iter().filter(|g| !g.rgba.is_empty()) {
+                    for row in 0..g.h as i32 {
+                        for col in 0..g.w as i32 {
+                            let (x, y) = (g.dx + col, g.dy + row);
+                            if x < within[0] || y < within[1] || x >= within[2] || y >= within[3] {
+                                continue;
                             }
+                            let a = g.rgba[(row * g.w as i32 + col) as usize * 4 + 3] as f32 / 255.0;
+                            let c = &mut cov[((y - within[1]) * w + x - within[0]) as usize];
+                            *c = c.max(a);
                         }
                     }
                 }
-                let shadow_paint = paint.clone();
-                self.paint_shadow(&cov, ex0, ey0, w, h, &shadow_paint, alpha, inv);
+                self.paint_shadow(&cov, within, paint, alpha, inv);
             }
         }
-        let (mut mx0, mut my0, mut mx1, mut my1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        if self.gpu.is_some() {
+            let hard = (self.shadow_active() && r == 0).then(|| self.shadow_ink());
+            let (mix, rec) = self.recorder(false);
+            for shadow in hard.map(Some).into_iter().chain([None]) {
+                let ink = Ink { paint, alpha, inv, shadow };
+                for g in glyphs {
+                    if let Some(slot) = &g.slot {
+                        rec.glyph(slot, g.dx, g.dy, &ink, &mix);
+                    }
+                }
+            }
+            return self.mark(limit);
+        }
         for g in glyphs {
-            for row in 0..g.h {
-                for col in 0..g.w {
-                    let si = (row * g.w + col) as usize * 4;
-                    let ga = g.rgba[si + 3] as f32 / 255.0 * alpha;
-                    if ga <= 0.0 {
+            for row in 0..g.h as i32 {
+                for col in 0..g.w as i32 {
+                    let si = (row * g.w as i32 + col) as usize * 4;
+                    let a = g.rgba[si + 3] as f32 / 255.0;
+                    let (x, y) = (g.dx + col, g.dy + row);
+                    if a * alpha <= 0.0 || x < 0 || y < 0 || x >= limit[2] || y >= limit[3] || self.clip.as_ref().is_some_and(|c| !c.contains(x, y)) {
                         continue;
                     }
-                    let (sx, sy) = (g.dx + col as i32, g.dy + row as i32);
-                    if sx < 0 || sy < 0 || sx >= self.width as i32 || sy >= self.height as i32 {
-                        continue;
-                    }
-                    let p = [sx as f32 + 0.5, sy as f32 + 0.5];
-                    if self.clipped_out(p) {
-                        continue;
-                    }
-                    let di = (sy as u32 * self.width + sx as u32) as usize * 4;
-                    if g.is_color {
-                        let a = g.rgba[si + 3] as f32 / 255.0;
-                        let (r, gg, b) = if a > 0.0 {
-                            (
-                                g.rgba[si] as f32 / 255.0 / a,
-                                g.rgba[si + 1] as f32 / 255.0 / a,
-                                g.rgba[si + 2] as f32 / 255.0 / a,
-                            )
-                        } else {
-                            (0.0, 0.0, 0.0)
-                        };
-                        blend(&mut self.pixels[di..di + 4], self.composite, r, gg, b, ga);
+                    let c = if g.is_color {
+                        let straight = |k: usize| g.rgba[si + k] as f32 / 255.0 / a;
+                        [straight(0), straight(1), straight(2), 1.0]
                     } else {
-                        let c = self.sample(paint, inv, sx as f32 + 0.5, sy as f32 + 0.5);
-                        blend(&mut self.pixels[di..di + 4], self.composite, c[0], c[1], c[2], c[3] * ga);
-                    }
-                    mx0 = mx0.min(sx as u32);
-                    my0 = my0.min(sy as u32);
-                    mx1 = mx1.max(sx as u32 + 1);
-                    my1 = my1.max(sy as u32 + 1);
+                        sample(paint, inv, x as f32 + 0.5, y as f32 + 0.5)
+                    };
+                    let di = (y as u32 * self.width + x as u32) as usize * 4;
+                    blend(&mut self.pixels[di..di + 4], self.composite, c[0], c[1], c[2], c[3] * a * alpha);
                 }
             }
         }
-        if mx1 > mx0 && my1 > my0 {
-            self.mark(mx0, my0, mx1 - mx0, my1 - my0);
-        }
+        self.mark(b);
     }
 
     /// Composite a blurred, offset, shadow-colored copy of a coverage mask (`cov` over the
-    /// device-space rect at `(ox, oy)`). Coverage is geometric (0..1); the shape's own
-    /// alpha comes from sampling `paint`. The shadow is clipped like any other drawing.
-    fn paint_shadow(
-        &mut self,
-        cov: &[f32],
-        ox: i32,
-        oy: i32,
-        w: u32,
-        h: u32,
-        paint: &Paint,
-        alpha: f32,
-        inv: Option<[f32; 6]>,
-    ) {
-        if w == 0 || h == 0 || self.shadow_color.a <= 0.0 {
-            return;
+    /// device-space box `within`). Coverage is geometric (0..1); the shape's own alpha comes
+    /// from sampling `paint`. The shadow is clipped like any other drawing.
+    fn paint_shadow(&mut self, cov: &[f32], within: [i32; 4], paint: &Paint, alpha: f32, inv: [f32; 6]) {
+        let (w, h) = ((within[2] - within[0]) as u32, (within[3] - within[1]) as u32);
+        let blurred = box_blur(cov, w, h, self.shadow_radius() as u32);
+        let (s, d) = self.shadow_ink();
+        let b = [within[0] + d[0], within[1] + d[1], within[2] + d[0], within[3] + d[1]];
+        let at = |col: u32, row: u32| {
+            let c = blurred[(row * w + col) as usize];
+            if c <= 0.0 { 0.0 } else { c * sample(paint, inv, within[0] as f32 + col as f32 + 0.5, within[1] as f32 + row as f32 + 0.5)[3] }
+        };
+        if self.gpu.is_some() {
+            let mut px = vec![255u8; (w * h * 4) as usize];
+            for (i, p) in px.chunks_exact_mut(4).enumerate() {
+                p[3] = (at(i as u32 % w, i as u32 / w) * 255.0).round() as u8;
+            }
+            let (mix, g) = self.recorder(false);
+            let tex = g.shared().borrow_mut().upload(w, h, &px);
+            if let Some(tex) = tex {
+                let quad = [[b[0] as f32, b[1] as f32], [w as f32, 0.0], [0.0, h as f32]];
+                g.image(&tex, false, [0.0, 0.0, w as f32, h as f32], quad, [s[0], s[1], s[2], s[3] * alpha], &mix);
+            }
+            return self.mark(b);
         }
-        let r = ((self.shadow_blur / 2.0).ceil().max(0.0) as u32).min(256);
-        let blurred = box_blur(cov, w, h, r);
-        let (sr, sg, sb, sa) = (
-            self.shadow_color.r,
-            self.shadow_color.g,
-            self.shadow_color.b,
-            self.shadow_color.a,
-        );
-        let (dxr, dyr) = (self.shadow_dx.round() as i32, self.shadow_dy.round() as i32);
-        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
         for row in 0..h {
             for col in 0..w {
-                let c = blurred[(row * w + col) as usize];
-                if c <= 0.0 {
+                let (x, y) = (b[0] + col as i32, b[1] + row as i32);
+                if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || self.clip.as_ref().is_some_and(|c| !c.contains(x, y)) {
                     continue;
                 }
-                let (sx, sy) = (ox + col as i32 + dxr, oy + row as i32 + dyr);
-                if sx < 0 || sy < 0 || sx >= self.width as i32 || sy >= self.height as i32 {
-                    continue;
+                let a = at(col, row) * s[3] * alpha;
+                if a > 0.0 {
+                    let di = (y as u32 * self.width + x as u32) as usize * 4;
+                    blend(&mut self.pixels[di..di + 4], self.composite, s[0], s[1], s[2], a);
                 }
-                let p = [sx as f32 + 0.5, sy as f32 + 0.5];
-                if self.clipped_out(p) {
-                    continue;
-                }
-                let s = self.sample(
-                    paint,
-                    inv,
-                    ox as f32 + col as f32 + 0.5,
-                    oy as f32 + row as f32 + 0.5,
-                );
-                let a = c * sa * alpha * s[3];
-                if a <= 0.0 {
-                    continue;
-                }
-                let di = (sy as u32 * self.width + sx as u32) as usize * 4;
-                blend(&mut self.pixels[di..di + 4], self.composite, sr, sg, sb, a);
-                x0 = x0.min(sx as u32);
-                y0 = y0.min(sy as u32);
-                x1 = x1.max(sx as u32 + 1);
-                y1 = y1.max(sy as u32 + 1);
             }
         }
-        if x1 > x0 && y1 > y0 {
-            self.mark(x0, y0, x1 - x0, y1 - y0);
-        }
+        self.mark(b);
     }
 
-    /// Read a straight-alpha rect; out-of-canvas pixels are transparent (per spec).
-    pub fn get_data(&self, x: i32, y: i32, w: u32, h: u32) -> Vec<u8> {
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        for row in 0..h {
-            for col in 0..w {
-                let (sx, sy) = (x + col as i32, y + row as i32);
-                if sx < 0 || sy < 0 || sx >= self.width as i32 || sy >= self.height as i32 {
-                    continue;
-                }
-                let si = (sy as u32 * self.width + sx as u32) as usize * 4;
-                let di = (row * w + col) as usize * 4;
-                out[di..di + 4].copy_from_slice(&self.pixels[si..si + 4]);
-            }
+    /// Read a straight-alpha rect; out-of-canvas pixels are transparent (per spec). On the GPU
+    /// this waits for the canvas's pending work.
+    pub fn get_data(&mut self, x: i32, y: i32, w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0u8; w as usize * h as usize * 4];
+        let b = clamp_box([x, y, x.saturating_add_unsigned(w), y.saturating_add_unsigned(h)], self.limit());
+        if b[0] >= b[2] || b[1] >= b[3] {
+            return out;
         }
+        let n = (b[2] - b[0]) as usize * 4;
+        let read = self.gpu.as_mut().map(|g| g.read([b[0] as u32, b[1] as u32], [(b[2] - b[0]) as u32, (b[3] - b[1]) as u32]));
+        for row in b[1]..b[3] {
+            let di = ((row - y) as usize * w as usize + (b[0] - x) as usize) * 4;
+            let src = match &read {
+                Some(p) => &p[(row - b[1]) as usize * n..][..n],
+                None => &self.pixels[(row as usize * self.width as usize + b[0] as usize) * 4..][..n],
+            };
+            out[di..di + n].copy_from_slice(src);
+        }
+        self.settle_backend();
         out
     }
 
     /// Raw copy (ignores CTM and `globalAlpha`, per spec).
     pub fn put_data(&mut self, data: &[u8], w: u32, h: u32, dx: i32, dy: i32) {
-        for row in 0..h {
-            for col in 0..w {
-                let (sx, sy) = (dx + col as i32, dy + row as i32);
-                if sx < 0 || sy < 0 || sx >= self.width as i32 || sy >= self.height as i32 {
-                    continue;
-                }
-                let si = (row * w + col) as usize * 4;
-                let di = (sy as u32 * self.width + sx as u32) as usize * 4;
-                if si + 3 < data.len() {
-                    self.pixels[di..di + 4].copy_from_slice(&data[si..si + 4]);
-                }
+        let b = clamp_box([dx, dy, dx.saturating_add_unsigned(w), dy.saturating_add_unsigned(h)], self.limit());
+        if b[0] >= b[2] || b[1] >= b[3] || data.len() < w as usize * h as usize * 4 {
+            return;
+        }
+        let from = [(b[0] - dx) as u32, (b[1] - dy) as u32];
+        if let Some(g) = &mut self.gpu {
+            g.put(data, w, from, [b[0] as u32, b[1] as u32], [(b[2] - b[0]) as u32, (b[3] - b[1]) as u32]);
+        } else {
+            let n = (b[2] - b[0]) as usize * 4;
+            for row in 0..(b[3] - b[1]) as usize {
+                let si = ((from[1] as usize + row) * w as usize + from[0] as usize) * 4;
+                let di = ((b[1] as usize + row) * self.width as usize + b[0] as usize) * 4;
+                self.pixels[di..di + n].copy_from_slice(&data[si..si + n]);
             }
         }
-        self.mark(
-            dx.max(0) as u32,
-            dy.max(0) as u32,
-            w.min(self.width),
-            h.min(self.height),
-        );
+        self.mark(b);
     }
 
     /// PNG bytes for `toDataURL` (`None` when the bitmap is empty).
-    pub fn to_png_bytes(&self) -> Option<Vec<u8>> {
+    pub fn to_png_bytes(&mut self) -> Option<Vec<u8>> {
         use image::ImageEncoder;
         if self.width == 0 || self.height == 0 {
             return None;
         }
+        let (w, h) = self.size();
         let mut buf = Vec::new();
         let enc = image::codecs::png::PngEncoder::new(&mut buf);
-        enc.write_image(
-            &self.pixels,
-            self.width,
-            self.height,
-            image::ExtendedColorType::Rgba8,
-        )
-        .ok()?;
+        enc.write_image(&self.read_pixels(), w, h, image::ExtendedColorType::Rgba8).ok()?;
+        self.settle_backend();
         Some(buf)
+    }
+
+    /// Every pixel, straight alpha.
+    pub fn read_pixels(&mut self) -> std::borrow::Cow<'_, [u8]> {
+        match &mut self.gpu {
+            Some(g) => g.read([0, 0], [self.width, self.height]).into(),
+            None => self.pixels.as_slice().into(),
+        }
+    }
+
+    // ---- backend ---------------------------------------------------------------------------
+
+    /// `"gpu"` or `"cpu"`.
+    pub fn backend(&self) -> &'static str {
+        if self.gpu.is_some() { "gpu" } else { "cpu" }
+    }
+
+    /// Shared GPU state of an accelerated canvas, for placing glyphs in its atlas.
+    pub fn gpu(&self) -> Option<Rc<RefCell<CanvasGpu>>> {
+        self.gpu.as_ref().map(|g| g.shared())
+    }
+
+    /// Texture holding an accelerated canvas, up to date with everything drawn so far once the
+    /// store's encoder is submitted.
+    pub fn flushed_texture(&mut self) -> Option<wgpu::Texture> {
+        let g = self.gpu.as_mut()?;
+        g.flush();
+        Some(g.texture().clone())
+    }
+
+    /// True when glyph coverage is needed on the CPU (blurred text shadows).
+    pub fn needs_glyph_pixels(&self) -> bool {
+        self.gpu.is_none() || (self.shadow_active() && self.shadow_radius() > 0)
+    }
+
+    /// `willReadFrequently`: stay on the CPU for good.
+    pub fn prefer_cpu(&mut self) {
+        self.cpu_only = true;
+        self.leave_gpu();
+    }
+
+    /// A canvas that keeps being read back is cheaper on the CPU.
+    fn settle_backend(&mut self) {
+        if self.gpu.as_ref().is_some_and(|g| g.readbacks >= READBACKS_BEFORE_CPU) {
+            self.prefer_cpu();
+        }
+    }
+
+    fn leave_gpu(&mut self) {
+        if self.gpu.is_some() {
+            self.pixels = self.read_pixels().into_owned();
+            self.gpu = None;
+            self.mark_full();
+        }
+    }
+
+    /// Move to the GPU when the store has one and the canvas is large enough to gain from it.
+    fn enter_gpu(&mut self, blank: bool) {
+        let Some(share) = self.share.as_ref().filter(|_| !self.cpu_only && self.gpu.is_none()) else { return };
+        if self.width == 0 || self.height == 0 || self.width * self.height < share.borrow().min_area {
+            return;
+        }
+        let mut g = Box::new(Recorder::new(share.clone(), self.width, self.height));
+        if !blank {
+            g.put(&self.pixels, self.width, [0, 0], [0, 0], [self.width, self.height]);
+        }
+        self.pixels = Vec::new();
+        self.gpu = Some(g);
+        if !blank {
+            self.mark_full();
+        }
+    }
+
+    fn recorder(&mut self, clear: bool) -> (Mix<'_>, &mut Recorder) {
+        (Mix { op: self.composite, clear, clip: self.clip.as_ref() }, self.gpu.as_mut().expect("accelerated canvas"))
     }
 
     // ---- internals -------------------------------------------------------------------------
 
-    fn sample(&self, paint: &Paint, inv: Option<[f32; 6]>, dx: f32, dy: f32) -> [f32; 4] {
-        match paint {
-            Paint::Solid(c) => [c.r, c.g, c.b, c.a],
-            Paint::Linear(g) => {
-                // Sample in user space so the gradient follows the CTM like the geometry does.
-                let (ux, uy) = match inv {
-                    Some(m) => {
-                        let p = apply_affine(m, [dx, dy]);
-                        (p[0], p[1])
-                    }
-                    None => (dx, dy),
-                };
-                let (vx, vy) = (g.x1 - g.x0, g.y1 - g.y0);
-                let len2 = (vx * vx + vy * vy).max(1e-12);
-                let t = (((ux - g.x0) * vx + (uy - g.y0) * vy) / len2).clamp(0.0, 1.0);
-                gradient_at(&g.stops, t)
-            }
-            Paint::Radial(g) => {
-                let (ux, uy) = match inv {
-                    Some(m) => {
-                        let p = apply_affine(m, [dx, dy]);
-                        (p[0], p[1])
-                    }
-                    None => (dx, dy),
-                };
-                gradient_at(&g.stops, radial_t(g, ux, uy))
-            }
-            Paint::Conic(g) => {
-                let (ux, uy) = match inv {
-                    Some(m) => {
-                        let p = apply_affine(m, [dx, dy]);
-                        (p[0], p[1])
-                    }
-                    None => (dx, dy),
-                };
-                conic_at(&g.stops, ux - g.x, uy - g.y, g.start)
-            }
-        }
+    /// Device-to-user matrix; `None` when nothing can be painted.
+    fn inverse(&self) -> Option<[f32; 6]> {
+        invert_affine(self.xf).filter(|_| self.width > 0 && self.height > 0)
     }
 
-    fn fill_subpaths(
-        &mut self,
-        subs: &[Subpath],
-        paint: &Paint,
-        alpha: f32,
-        inv: Option<[f32; 6]>,
-        clear: bool,
-        evenodd: bool,
-    ) {
-        if inv.is_none() {
-            return;
-        }
-        if !clear && paint.alpha() * alpha <= 0.0 {
-            return;
-        }
-        // Device-space polygons.
-        let polys: Vec<(Vec<[f32; 2]>, bool)> = subs
-            .iter()
-            .map(|s| {
-                (
-                    s.pts
-                        .iter()
-                        .map(|p| apply_affine(self.xf, *p))
-                        .collect::<Vec<[f32; 2]>>(),
-                    s.closed,
-                )
-            })
-            .filter(|(p, _)| p.len() >= 2)
-            .collect();
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for (p, _) in &polys {
-            for q in p {
-                x0 = x0.min(q[0]);
-                y0 = y0.min(q[1]);
-                x1 = x1.max(q[0]);
-                y1 = y1.max(q[1]);
-            }
-        }
-        if x0 > x1 || y0 > y1 {
-            return;
-        }
-        let (ix0, iy0, ix1, iy1) = (
-            (x0.floor() as i32).max(0).min(self.width as i32),
-            (y0.floor() as i32).max(0).min(self.height as i32),
-            (x1.ceil() as i32).max(0).min(self.width as i32),
-            (y1.ceil() as i32).max(0).min(self.height as i32),
-        );
-        if ix0 >= ix1 || iy0 >= iy1 {
-            return;
-        }
-        // Open subpaths are implicitly closed for fill (per spec).
-        let inside = |p: [f32; 2]| {
-            if evenodd {
-                inside_evenodd(&polys, p)
-            } else {
-                inside_nonzero(&polys, p)
-            }
-        };
-        if !clear && self.shadow_active() {
-            if let Some((ex0, ey0, w, h)) = self.shadow_rect(ix0, iy0, ix1, iy1) {
-                let mut cov = vec![0.0f32; (w * h) as usize];
-                for y in ey0..ey0 + h as i32 {
-                    for x in ex0..ex0 + w as i32 {
-                        if inside([x as f32 + 0.5, y as f32 + 0.5]) {
-                            cov[((y - ey0) as u32 * w + (x - ex0) as u32) as usize] = 1.0;
-                        }
-                    }
-                }
-                let shadow_paint = paint.clone();
-                self.paint_shadow(&cov, ex0, ey0, w, h, &shadow_paint, alpha, inv);
-            }
-        }
-        for y in iy0..iy1 {
-            for x in ix0..ix1 {
-                let p = [x as f32 + 0.5, y as f32 + 0.5];
-                if !inside(p) {
-                    continue;
-                }
-                if !clear && self.clipped_out(p) {
-                    continue;
-                }
-                let di = (y as u32 * self.width + x as u32) as usize * 4;
-                if clear {
-                    if self.clipped_out(p) {
-                        continue;
-                    }
-                    self.pixels[di..di + 4].copy_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    let c = self.sample(paint, inv, x as f32 + 0.5, y as f32 + 0.5);
-                    blend(&mut self.pixels[di..di + 4], self.composite, c[0], c[1], c[2], c[3] * alpha);
-                }
-            }
-        }
-        self.mark(
-            ix0 as u32,
-            iy0 as u32,
-            (ix1 - ix0) as u32,
-            (iy1 - iy0) as u32,
-        );
+    fn limit(&self) -> [i32; 4] {
+        [0, 0, self.width as i32, self.height as i32]
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stroke_subpaths(
-        &mut self,
-        subs: &[Subpath],
-        paint: &Paint,
-        width: f32,
-        cap: LineCap,
-        join: LineJoin,
-        alpha: f32,
-        inv: Option<[f32; 6]>,
-    ) {
-        if inv.is_none() || paint.alpha() * alpha <= 0.0 {
-            return;
-        }
+    /// Device-space corners of a user-space `x, y, w, h` rectangle.
+    fn corners(&self, [x, y, w, h]: [f32; 4]) -> [[f32; 2]; 4] {
+        [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|p| apply_affine(self.xf, p))
+    }
+
+    /// Pixel box around `p`, inside the canvas.
+    fn pixel_box(&self, p: &[[f32; 2]]) -> Option<[i32; 4]> {
+        let lo = |k: usize| p.iter().map(|q| q[k]).fold(f32::MAX, f32::min).floor() as i32;
+        let hi = |k: usize| p.iter().map(|q| q[k]).fold(f32::MIN, f32::max).ceil() as i32;
+        let b = clamp_box([lo(0), lo(1), hi(0), hi(1)], self.limit());
+        (b[0] < b[2] && b[1] < b[3]).then_some(b)
+    }
+
+    fn polys(&self, cmds: &[PathCmd]) -> Polys {
+        flatten(cmds).into_iter().map(|s| (s.pts.iter().map(|p| apply_affine(self.xf, *p)).collect(), s.closed)).collect()
+    }
+
+    /// Half the stroke width in device pixels.
+    fn half_width(&self) -> f32 {
         let det = (self.xf[0] * self.xf[3] - self.xf[1] * self.xf[2]).abs();
-        let w = (width * det.sqrt()).max(0.5);
-        let half = w / 2.0;
-        let polys: Vec<(Vec<[f32; 2]>, bool)> = subs
-            .iter()
-            .map(|s| {
-                (
-                    s.pts.iter().map(|p| apply_affine(self.xf, *p)).collect(),
-                    s.closed,
-                )
-            })
-            .collect();
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for (p, _) in &polys {
-            for q in p {
-                x0 = x0.min(q[0] - half - 1.0);
-                y0 = y0.min(q[1] - half - 1.0);
-                x1 = x1.max(q[0] + half + 1.0);
-                y1 = y1.max(q[1] + half + 1.0);
+        (self.line_width * det.sqrt()).max(0.5) / 2.0
+    }
+
+    fn fill_impl(&mut self, cmds: &[PathCmd], evenodd: bool) {
+        let Some(inv) = self.inverse() else { return };
+        let paint = self.fill.clone();
+        if paint.alpha() * self.alpha <= 0.0 {
+            return;
+        }
+        if !self.shadow_active() {
+            if let Some([c, u, v]) = whole_ellipse(cmds, self.xf) {
+                return self.paint_ellipse(c, u, v, 0.0, &paint, inv);
             }
         }
-        if x0 > x1 || y0 > y1 {
+        let shape = Region::fill(&self.polys(cmds), evenodd, self.limit());
+        self.paint_region(&shape, &paint, inv, false);
+    }
+
+    fn stroke_impl(&mut self, cmds: &[PathCmd]) {
+        let Some(inv) = self.inverse() else { return };
+        let paint = self.stroke.clone();
+        if paint.alpha() * self.alpha <= 0.0 {
             return;
         }
-        let (ix0, iy0, ix1, iy1) = (
-            (x0.floor() as i32).max(0).min(self.width as i32),
-            (y0.floor() as i32).max(0).min(self.height as i32),
-            (x1.ceil() as i32).max(0).min(self.width as i32),
-            (y1.ceil() as i32).max(0).min(self.height as i32),
-        );
-        if ix0 >= ix1 || iy0 >= iy1 {
+        let half = self.half_width();
+        let quads = self.gpu.is_some() && !self.shadow_active();
+        if !self.shadow_active() {
+            if let Some([c, u, v]) = whole_ellipse(cmds, self.xf) {
+                // Under a similarity a stroked circle is a ring.
+                let (r, r2) = (u[0].hypot(u[1]), v[0].hypot(v[1]));
+                if (r - r2).abs() <= r * 1e-4 && (u[0] * v[0] + u[1] * v[1]).abs() <= r * r * 1e-4 && r > 0.0 {
+                    let k = (r + half) / r;
+                    let inner = ((r - half) / (r + half)).max(0.0);
+                    return self.paint_ellipse(c, u.map(|x| x * k), v.map(|x| x * k), inner * inner, &paint, inv);
+                }
+            }
+        }
+        let polys = self.polys(cmds);
+        if let ([(p, false)], true) = (polys.as_slice(), quads) {
+            if let Ok([a, b]) = <[[f32; 2]; 2]>::try_from(p.as_slice()) {
+                let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+                if len > 1e-3 && len.is_finite() {
+                    // One segment: a capsule quad.
+                    let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+                    let reach = if self.cap == LineCap::Square { half } else { 0.0 };
+                    let (n, back) = ([-d[1] * half, d[0] * half], reach + half);
+                    let o = [a[0] - d[0] * back - n[0], a[1] - d[1] * back - n[1]];
+                    let full = len + 2.0 * back;
+                    let quad = [o, [d[0] * full, d[1] * full], [n[0] * 2.0, n[1] * 2.0]];
+                    let alpha = self.alpha;
+                    let (mix, g) = self.recorder(false);
+                    g.fill_quad(gpu::CAPSULE, quad, [len + 2.0 * reach, half], &Ink { paint: &paint, alpha, inv, shadow: None }, &mix);
+                    return self.mark(self.limit());
+                }
+            }
+        }
+        let shape = Region::stroke(&polys, half, self.cap, self.join, self.limit());
+        self.paint_region(&shape, &paint, inv, false);
+    }
+
+    /// Ellipse with centre `c` and half axes `u`, `v`; `inner` is the squared relative radius of
+    /// the hole.
+    fn paint_ellipse(&mut self, c: [f32; 2], u: [f32; 2], v: [f32; 2], inner: f32, paint: &Paint, inv: [f32; 6]) {
+        if self.gpu.is_none() {
+            let shape = Region::ellipse(c, u, v, inner, self.limit());
+            return self.paint_region(&shape, paint, inv, false);
+        }
+        let quad = [[c[0] - u[0] - v[0], c[1] - u[1] - v[1]], [u[0] * 2.0, u[1] * 2.0], [v[0] * 2.0, v[1] * 2.0]];
+        let alpha = self.alpha;
+        let (mix, g) = self.recorder(false);
+        g.fill_quad(gpu::ELLIPSE, quad, [inner, 0.0], &Ink { paint, alpha, inv, shadow: None }, &mix);
+        self.mark(self.limit());
+    }
+
+    /// Paint a pixel region (and its shadow) with the current clip, alpha and composite mode.
+    fn paint_region(&mut self, shape: &Region, paint: &Paint, inv: [f32; 6], clear: bool) {
+        if shape.is_empty() {
             return;
         }
-        if self.shadow_active() {
-            if let Some((ex0, ey0, w, h)) = self.shadow_rect(ix0, iy0, ix1, iy1) {
-                let mut cov = vec![0.0f32; (w * h) as usize];
-                for y in ey0..ey0 + h as i32 {
-                    for x in ex0..ex0 + w as i32 {
-                        if stroke_hit(&polys, [x as f32 + 0.5, y as f32 + 0.5], half, cap, join) {
-                            cov[((y - ey0) as u32 * w + (x - ex0) as u32) as usize] = 1.0;
-                        }
+        let alpha = if clear { 1.0 } else { self.alpha };
+        let b = shape.bounds;
+        if !clear && self.shadow_active() {
+            let r = self.shadow_radius();
+            let within = clamp_box(grow(b, r + 1), self.limit());
+            if self.gpu.is_some() {
+                let ink = Ink { paint, alpha, inv, shadow: Some(self.shadow_ink()) };
+                let (mix, g) = self.recorder(false);
+                if r == 0 {
+                    g.fill_region(shape, &ink, &mix);
+                } else {
+                    g.shadow_region(shape, r, within, &ink, &mix);
+                }
+            } else {
+                let w = (within[2] - within[0]) as usize;
+                let mut cov = vec![0.0f32; w * (within[3] - within[1]) as usize];
+                for y in b[1]..b[3] {
+                    let row = (y - within[1]) as usize * w;
+                    for s in shape.row(y) {
+                        cov[row + (s[0] - within[0]) as usize..row + (s[1] - within[0]) as usize].fill(1.0);
                     }
                 }
-                let shadow_paint = paint.clone();
-                self.paint_shadow(&cov, ex0, ey0, w, h, &shadow_paint, alpha, inv);
+                self.paint_shadow(&cov, within, paint, alpha, inv);
             }
         }
-        for y in iy0..iy1 {
-            for x in ix0..ix1 {
-                let p = [x as f32 + 0.5, y as f32 + 0.5];
-                if self.clipped_out(p) {
+        if self.gpu.is_some() {
+            let (mix, g) = self.recorder(clear);
+            g.fill_region(shape, &Ink { paint, alpha, inv, shadow: None }, &mix);
+            return self.mark(self.limit());
+        }
+        let clipped = self.clip.as_ref().map(|c| shape.intersect(c));
+        let shape = clipped.as_ref().unwrap_or(shape);
+        let flat = match paint {
+            _ if clear => Some([0; 4]),
+            Paint::Solid(c) if c.a * alpha >= 1.0 && matches!(self.composite, CompositeOp::SourceOver | CompositeOp::Copy) => {
+                Some([c.r, c.g, c.b, 1.0].map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8))
+            }
+            _ => None,
+        };
+        for y in shape.bounds[1]..shape.bounds[3] {
+            for s in shape.row(y) {
+                let at = |x: i32| (y as u32 * self.width + x as u32) as usize * 4;
+                let line = &mut self.pixels[at(s[0])..at(s[1])];
+                if let Some(px) = flat {
+                    line.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&px));
                     continue;
                 }
-                if !stroke_hit(&polys, p, half, cap, join) {
-                    continue;
+                for (i, p) in line.chunks_exact_mut(4).enumerate() {
+                    let c = sample(paint, inv, (s[0] + i as i32) as f32 + 0.5, y as f32 + 0.5);
+                    blend(p, self.composite, c[0], c[1], c[2], c[3] * alpha);
                 }
-                let di = (y as u32 * self.width + x as u32) as usize * 4;
-                let c = self.sample(paint, inv, x as f32 + 0.5, y as f32 + 0.5);
-                blend(&mut self.pixels[di..di + 4], self.composite, c[0], c[1], c[2], c[3] * alpha);
             }
         }
-        self.mark(
-            ix0 as u32,
-            iy0 as u32,
-            (ix1 - ix0) as u32,
-            (iy1 - iy0) as u32,
-        );
+        self.mark(shape.bounds);
+    }
+}
+
+fn sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+fn grow(b: [i32; 4], by: i32) -> [i32; 4] {
+    [b[0] - by, b[1] - by, b[2] + by, b[3] + by]
+}
+
+fn clamp_box(b: [i32; 4], limit: [i32; 4]) -> [i32; 4] {
+    [b[0].max(limit[0]), b[1].max(limit[1]), b[2].min(limit[2]), b[3].min(limit[3])]
+}
+
+/// Device-space centre and half axes when the path is exactly one full circle or ellipse.
+fn whole_ellipse(cmds: &[PathCmd], xf: [f32; 6]) -> Option<[[f32; 2]; 3]> {
+    let (one, rest) = cmds.split_first()?;
+    if !rest.iter().all(|c| matches!(c, PathCmd::Close)) {
+        return None;
+    }
+    let (c, r, rot, sweep) = match *one {
+        PathCmd::Circle { c, r, sweep, .. } => (c, [r, r], 0.0f32, sweep),
+        PathCmd::Ellipse { c, r, rot, sweep, .. } => (c, r, rot, sweep),
+        _ => return None,
+    };
+    let (s, k) = rot.sin_cos();
+    let axis = |x: f32, y: f32| [xf[0] * x + xf[2] * y, xf[1] * x + xf[3] * y];
+    let out = [apply_affine(xf, c), axis(r[0] * k, r[0] * s), axis(-r[1] * s, r[1] * k)];
+    (sweep.abs() >= std::f32::consts::TAU - 1e-4 && out.iter().flatten().all(|v| v.is_finite())).then_some(out)
+}
+
+/// The pixels of a mitered rectangle outline as disjoint boxes: top, bottom, left, right.
+fn ring_rects(b: [f32; 4], half: f32, limit: [i32; 4]) -> [[i32; 4]; 4] {
+    let o = clamp_box([first(b[0] - half), first(b[1] - half), after(b[2] + half), after(b[3] + half)], limit);
+    let hole = clamp_box([after(b[0] + half), after(b[1] + half), first(b[2] - half), first(b[3] - half)], limit);
+    if hole[0] >= hole[2] || hole[1] >= hole[3] {
+        return [o, [0; 4], [0; 4], [0; 4]];
+    }
+    [[o[0], o[1], o[2], hole[1]], [o[0], hole[3], o[2], o[3]], [o[0], hole[1], hole[0], hole[3]], [hole[2], hole[1], o[2], hole[3]]]
+}
+
+/// Paint colour (straight alpha) at a device-space point. Gradients are evaluated in user space,
+/// so they follow the CTM like the geometry does.
+fn sample(paint: &Paint, inv: [f32; 6], x: f32, y: f32) -> [f32; 4] {
+    let user = || apply_affine(inv, [x, y]);
+    match paint {
+        Paint::Solid(c) => [c.r, c.g, c.b, c.a],
+        Paint::Linear(g) => {
+            let u = user();
+            let (vx, vy) = (g.x1 - g.x0, g.y1 - g.y0);
+            let len2 = (vx * vx + vy * vy).max(1e-12);
+            gradient_at(&g.stops, (((u[0] - g.x0) * vx + (u[1] - g.y0) * vy) / len2).clamp(0.0, 1.0))
+        }
+        Paint::Radial(g) => {
+            let u = user();
+            gradient_at(&g.stops, radial_t(g, u[0], u[1]))
+        }
+        Paint::Conic(g) => {
+            let u = user();
+            conic_at(&g.stops, u[0] - g.x, u[1] - g.y, g.start)
+        }
     }
 }
 
@@ -1478,6 +1523,16 @@ fn flatten(cmds: &[PathCmd]) -> Vec<Subpath> {
                     sweep.abs() >= std::f32::consts::TAU - 1e-4,
                 );
             }
+            PathCmd::Quadratic(c, p) => {
+                // The same curve as a cubic.
+                let a = curve_start(&mut cur, *c);
+                let mid = |q: [f32; 2]| [q[0] + (c[0] - q[0]) * 2.0 / 3.0, q[1] + (c[1] - q[1]) * 2.0 / 3.0];
+                push_cubic(&mut cur, a, mid(a), mid(*p), *p);
+            }
+            PathCmd::Cubic(b, c, p) => {
+                let a = curve_start(&mut cur, *b);
+                push_cubic(&mut cur, a, *b, *c, *p);
+            }
             PathCmd::Close => {
                 if let Some(s) = &mut cur {
                     s.closed = true;
@@ -1488,6 +1543,25 @@ fn flatten(cmds: &[PathCmd]) -> Vec<Subpath> {
     }
     flush(&mut cur, &mut out);
     out
+}
+
+/// Current point, or the first control point when the subpath is empty (per spec).
+fn curve_start(cur: &mut Option<Subpath>, control: [f32; 2]) -> [f32; 2] {
+    let s = cur.get_or_insert_with(|| Subpath { pts: vec![control], closed: false });
+    *s.pts.last().unwrap_or(&control)
+}
+
+fn push_cubic(cur: &mut Option<Subpath>, a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) {
+    let Some(s) = cur else { return };
+    let len = |p: [f32; 2], q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+    // About one segment per four units of control polygon.
+    let n = ((len(a, b) + len(b, c) + len(c, d)) / 4.0).ceil().clamp(8.0, 256.0) as usize;
+    s.pts.extend((1..=n).map(|i| {
+        let t = i as f32 / n as f32;
+        let u = 1.0 - t;
+        let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+        [0, 1].map(|k| w[0] * a[k] + w[1] * b[k] + w[2] * c[k] + w[3] * d[k])
+    }));
 }
 
 fn push_arc(cur: &mut Option<Subpath>, out: &mut Vec<Subpath>, mut pts: Vec<[f32; 2]>, full: bool) {
@@ -1555,192 +1629,6 @@ fn invert_affine(m: [f32; 6]) -> Option<[f32; 6]> {
         (m[2] * m[5] - m[3] * m[4]) / det,
         (m[1] * m[4] - m[0] * m[5]) / det,
     ])
-}
-
-/// Nonzero-winding point-in-path over device-space polygons (open ones implicitly closed).
-fn inside_nonzero(polys: &[(Vec<[f32; 2]>, bool)], p: [f32; 2]) -> bool {
-    let mut winding = 0i32;
-    for (pts, _) in polys {
-        if pts.len() < 2 {
-            continue;
-        }
-        let n = pts.len();
-        for i in 0..n {
-            let a = pts[i];
-            let b = pts[(i + 1) % n];
-            if (a[1] <= p[1]) != (b[1] <= p[1]) {
-                let xi = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
-                if xi > p[0] {
-                    winding += if b[1] > a[1] { 1 } else { -1 };
-                }
-            }
-        }
-    }
-    winding != 0
-}
-
-/// Even-odd point-in-path over device-space polygons (open ones implicitly closed).
-fn inside_evenodd(polys: &[(Vec<[f32; 2]>, bool)], p: [f32; 2]) -> bool {
-    let mut crossings = 0u32;
-    for (pts, _) in polys {
-        if pts.len() < 2 {
-            continue;
-        }
-        let n = pts.len();
-        for i in 0..n {
-            let a = pts[i];
-            let b = pts[(i + 1) % n];
-            if (a[1] <= p[1]) != (b[1] <= p[1]) {
-                let xi = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
-                if xi > p[0] {
-                    crossings += 1;
-                }
-            }
-        }
-    }
-    crossings % 2 == 1
-}
-
-/// Distance from `p` to segment `ab` (clamped). Returns `(dist, t)` with `t` unclamped unless
-/// `clamp` is set.
-fn seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2], clamp: bool) -> (f32, f32) {
-    let (abx, aby) = (b[0] - a[0], b[1] - a[1]);
-    let len2 = (abx * abx + aby * aby).max(1e-12);
-    let mut t = ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2;
-    if clamp {
-        t = t.clamp(0.0, 1.0);
-    }
-    let q = [a[0] + abx * t, a[1] + aby * t];
-    (((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt(), t)
-}
-
-fn point_in_triangle(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
-    let s = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| {
-        (q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1])
-    };
-    let (d1, d2, d3) = (s(p, a, b), s(p, b, c), s(p, c, a));
-    !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-}
-
-fn stroke_hit(
-    polys: &[(Vec<[f32; 2]>, bool)],
-    p: [f32; 2],
-    half: f32,
-    cap: LineCap,
-    join: LineJoin,
-) -> bool {
-    for (pts, closed) in polys {
-        if pts.len() < 2 {
-            // A lone moveTo strokes nothing; a zero-length subpath with round cap paints a dot.
-            if pts.len() == 1 && cap == LineCap::Round {
-                let d = ((p[0] - pts[0][0]).powi(2) + (p[1] - pts[0][1]).powi(2)).sqrt();
-                if d <= half {
-                    return true;
-                }
-            }
-            continue;
-        }
-        let n = pts.len();
-        let segs = if *closed { n } else { n - 1 };
-        for i in 0..segs {
-            let (a, b) = (pts[i % n], pts[(i + 1) % n]);
-            // Extend open ends for square caps.
-            let (mut a, mut b) = (a, b);
-            if !closed && cap == LineCap::Square {
-                let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2))
-                    .sqrt()
-                    .max(1e-9);
-                let (dx, dy) = ((b[0] - a[0]) / len * half, (b[1] - a[1]) / len * half);
-                if i == 0 {
-                    a = [a[0] - dx, a[1] - dy];
-                }
-                if i == segs - 1 {
-                    b = [b[0] + dx, b[1] + dy];
-                }
-            }
-            let (d, _) = seg_dist(p, a, b, true);
-            if d <= half {
-                return true;
-            }
-            // Round caps: discs on open ends.
-            if !closed && cap == LineCap::Round && (i == 0 || i == segs - 1) {
-                let e = if i == 0 { pts[0] } else { *pts.last().unwrap() };
-                let d = ((p[0] - e[0]).powi(2) + (p[1] - e[1]).powi(2)).sqrt();
-                if d <= half {
-                    return true;
-                }
-            }
-        }
-        // Joins at interior vertices (and every vertex when closed).
-        let verts: Vec<usize> = if *closed {
-            (0..n).collect()
-        } else {
-            (1..n - 1).collect()
-        };
-        for &i in &verts {
-            let (prev, v, next) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
-            if join == LineJoin::Round {
-                let d = ((p[0] - v[0]).powi(2) + (p[1] - v[1]).powi(2)).sqrt();
-                if d <= half {
-                    return true;
-                }
-                continue;
-            }
-            // Miter / bevel: offset points of both incident edges.
-            let off = |a: [f32; 2], b: [f32; 2]| {
-                let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2))
-                    .sqrt()
-                    .max(1e-9);
-                [-(b[1] - a[1]) / len * half, (b[0] - a[0]) / len * half]
-            };
-            let (o1, o2) = (off(prev, v), off(v, next));
-            // Outside of the bend is the side the two offsets agree on; pick the pair with the
-            // larger separation (works for both turn directions).
-            let (p1a, p1b) = ([v[0] + o1[0], v[1] + o1[1]], [v[0] - o1[0], v[1] - o1[1]]);
-            let (p2a, p2b) = ([v[0] + o2[0], v[1] + o2[1]], [v[0] - o2[0], v[1] - o2[1]]);
-            let use_a = (p1a[0] - p2a[0]).powi(2) + (p1a[1] - p2a[1]).powi(2)
-                > (p1b[0] - p2b[0]).powi(2) + (p1b[1] - p2b[1]).powi(2);
-            let (q1, q2) = if use_a { (p1a, p2a) } else { (p1b, p2b) };
-            if join == LineJoin::Miter {
-                // Intersection of the two offset lines.
-                let d = (v[0] - prev[0]) * (next[1] - v[1]) - (v[1] - prev[1]) * (next[0] - v[0]);
-                if d.abs() > 1e-9 {
-                    let t = ((q2[0] - q1[0]) * (q1[1] - prev[1] + o1[1])
-                        - (q2[1] - q1[1]) * (q1[0] - prev[0] + o1[0]))
-                        / d;
-                    let _ = t;
-                    // Solve properly: offset line 1: prev+o1 + s*(v-prev); offset line 2: v+o2 + t*(next-v).
-                    let (e1x, e1y) = (v[0] - prev[0], v[1] - prev[1]);
-                    let (e2x, e2y) = (next[0] - v[0], next[1] - v[1]);
-                    let denom = e1x * e2y - e1y * e2x;
-                    if denom.abs() > 1e-9 {
-                        let (rx, ry) = (
-                            v[0] + o2[0] - (prev[0] + o1[0]),
-                            v[1] + o2[1] - (prev[1] + o1[1]),
-                        );
-                        let s = (rx * e2y - ry * e2x) / denom;
-                        let m = [prev[0] + o1[0] + e1x * s, prev[1] + o1[1] + e1y * s];
-                        let miter_len =
-                            ((m[0] - v[0]).powi(2) + (m[1] - v[1]).powi(2)).sqrt() / half.max(1e-9);
-                        if miter_len <= MITER_LIMIT && point_in_triangle(p, v, q1, m) {
-                            return true;
-                        }
-                        if miter_len <= MITER_LIMIT && point_in_triangle(p, v, m, q2) {
-                            return true;
-                        }
-                        if miter_len <= MITER_LIMIT {
-                            continue;
-                        }
-                    }
-                }
-            }
-            // Bevel (and miter-limit fallback).
-            if point_in_triangle(p, v, q1, q2) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Two-circle radial interpolation: solve for `t` with `|P - (C0 + t*D)| = r0 + t*dr`.
@@ -1961,16 +1849,17 @@ fn blend_fn(cb: f32, cs: f32, op: CompositeOp) -> f32 {
     match op {
         CompositeOp::Multiply => cb * cs,
         CompositeOp::Screen => cb + cs - cb * cs,
-        CompositeOp::Overlay | CompositeOp::HardLight => {
+        CompositeOp::Overlay => blend_fn(cs, cb, CompositeOp::HardLight),
+        CompositeOp::HardLight => {
             if cs <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
         }
         CompositeOp::Darken => cb.min(cs),
         CompositeOp::Lighten => cb.max(cs),
         CompositeOp::ColorDodge => {
-            if cs >= 1.0 { 1.0 } else if cs <= 0.0 { 0.0 } else { (cb / (1.0 - cs)).min(1.0) }
+            if cb <= 0.0 { 0.0 } else if cs >= 1.0 { 1.0 } else { (cb / (1.0 - cs)).min(1.0) }
         }
         CompositeOp::ColorBurn => {
-            if cs <= 0.0 { 0.0 } else if cs >= 1.0 { 1.0 } else { 1.0 - ((1.0 - cb) / cs).min(1.0) }
+            if cb >= 1.0 { 1.0 } else if cs <= 0.0 { 0.0 } else { 1.0 - ((1.0 - cb) / cs).min(1.0) }
         }
         CompositeOp::SoftLight => {
             let d = if cb <= 0.25 { ((16.0 * cb - 12.0) * cb + 4.0) * cb } else { cb.sqrt() };
@@ -2001,16 +1890,16 @@ fn blend(dst: &mut [u8], op: CompositeOp, r: f32, g: f32, b: f32, a: f32) {
             a + da * m1,
         ),
         CompositeOp::Copy => ([r * a, g * a, b * a], a),
-        CompositeOp::SourceIn => ([r * da, g * da, b * da], a * da),
-        CompositeOp::SourceOut => ([r * mda, g * mda, b * mda], a * mda),
+        CompositeOp::SourceIn => ([r * a * da, g * a * da, b * a * da], a * da),
+        CompositeOp::SourceOut => ([r * a * mda, g * a * mda, b * a * mda], a * mda),
         CompositeOp::SourceAtop => (
-            [r * da + dr * da * m1, g * da + dg * da * m1, b * da + db * da * m1],
+            [r * a * da + dr * da * m1, g * a * da + dg * da * m1, b * a * da + db * da * m1],
             da,
         ),
-        CompositeOp::DestinationIn => ([dr * a, dg * a, db * a], da * a),
-        CompositeOp::DestinationOut => ([dr * m1, dg * m1, db * m1], da * m1),
+        CompositeOp::DestinationIn => ([dr * da * a, dg * da * a, db * da * a], da * a),
+        CompositeOp::DestinationOut => ([dr * da * m1, dg * da * m1, db * da * m1], da * m1),
         CompositeOp::DestinationAtop => (
-            [dr * a + r * a * mda, dg * a + g * a * mda, db * a + b * a * mda],
+            [dr * da * a + r * a * mda, dg * da * a + g * a * mda, db * da * a + b * a * mda],
             a,
         ),
         CompositeOp::Xor => (
@@ -2172,7 +2061,7 @@ pub fn base64_encode(data: &[u8]) -> String {
 #[derive(Default)]
 pub struct PathStore {
     next: u64,
-    paths: HashMap<u64, Vec<PathCmd>>,
+    paths: HashMap<u64, Path>,
 }
 
 impl PathStore {
@@ -2180,7 +2069,7 @@ impl PathStore {
     pub fn path_create(&mut self) -> u64 {
         self.next += 1;
         let id = self.next;
-        self.paths.insert(id, Vec::new());
+        self.paths.insert(id, Path::default());
         id
     }
 
@@ -2198,133 +2087,13 @@ impl PathStore {
         self.paths.remove(&id);
     }
 
-    /// Path builders for the JS `Path2D` methods. Each returns `false` for unknown ids (the
-    /// caller reports `InvalidStateError`).
-    pub fn path_move_to(&mut self, id: u64, x: f32, y: f32) -> bool {
-        self.paths
-            .get_mut(&id)
-            .map(|c| c.push(PathCmd::Move([x, y])))
-            .is_some()
-    }
-
-    pub fn path_line_to(&mut self, id: u64, x: f32, y: f32) -> bool {
-        self.paths
-            .get_mut(&id)
-            .map(|c| c.push(PathCmd::Line([x, y])))
-            .is_some()
-    }
-
-    pub fn path_rect(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) -> bool {
-        self.paths
-            .get_mut(&id)
-            .map(|c| c.push(PathCmd::Rect([x, y, w, h])))
-            .is_some()
-    }
-
-    pub fn path_close(&mut self, id: u64) -> bool {
-        self.paths
-            .get_mut(&id)
-            .map(|c| c.push(PathCmd::Close))
-            .is_some()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn path_arc(
-        &mut self,
-        id: u64,
-        x: f32,
-        y: f32,
-        r: f32,
-        a0: f32,
-        a1: f32,
-        ccw: bool,
-    ) -> Result<bool, String> {
-        match self
-            .paths
-            .get_mut(&id)
-            .map(|c| push_arc_cmd(c, x, y, r, a0, a1, ccw))
-        {
-            None => Ok(false),
-            Some(r) => r.map(|()| true),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn path_ellipse(
-        &mut self,
-        id: u64,
-        x: f32,
-        y: f32,
-        rx: f32,
-        ry: f32,
-        rot: f32,
-        a0: f32,
-        a1: f32,
-        ccw: bool,
-    ) -> Result<bool, String> {
-        match self
-            .paths
-            .get_mut(&id)
-            .map(|c| push_ellipse_cmd(c, x, y, rx, ry, rot, a0, a1, ccw))
-        {
-            None => Ok(false),
-            Some(r) => r.map(|()| true),
-        }
+    /// Build a path object. `false` for unknown ids.
+    pub fn edit(&mut self, id: u64, f: impl FnOnce(&mut Path)) -> bool {
+        self.paths.get_mut(&id).map(f).is_some()
     }
 }
 
-/// Append an arc to a raw command list (shared by `Canvas2D::arc` and path objects).
-fn push_arc_cmd(
-    cmds: &mut Vec<PathCmd>,
-    x: f32,
-    y: f32,
-    r: f32,
-    a0: f32,
-    a1: f32,
-    ccw: bool,
-) -> Result<(), String> {
-    if !r.is_finite() || r < 0.0 {
-        return Err("IndexSizeError: arc radius must be non-negative".to_string());
-    }
-    if r == 0.0 {
-        return Ok(());
-    }
-    cmds.push(PathCmd::Circle {
-        c: [x, y],
-        r,
-        a0,
-        sweep: sweep_of(a0, a1, ccw),
-    });
-    Ok(())
-}
-
-/// Spec-shaped parameter list (center, radii, rotation, angles, direction).
-fn push_ellipse_cmd(
-    cmds: &mut Vec<PathCmd>,
-    x: f32,
-    y: f32,
-    rx: f32,
-    ry: f32,
-    rot: f32,
-    a0: f32,
-    a1: f32,
-    ccw: bool,
-) -> Result<(), String> {
-    if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
-        return Err("IndexSizeError: ellipse radii must be non-negative".to_string());
-    }
-    if rx == 0.0 || ry == 0.0 {
-        return Ok(());
-    }
-    cmds.push(PathCmd::Ellipse {
-        c: [x, y],
-        r: [rx, ry],
-        rot,
-        a0,
-        sweep: sweep_of(a0, a1, ccw),
-    });
-    Ok(())
-}
+type Share = Rc<RefCell<CanvasGpu>>;
 
 /// Bitmaps and invalidation belong to the engine. Painting and upload draining
 /// run through shared engine references, on its owning thread.
@@ -2332,9 +2101,53 @@ fn push_ellipse_cmd(
 pub struct CanvasStore {
     bitmaps: RefCell<HashMap<u32, Canvas2D>>,
     pending: RefCell<HashSet<u32>>,
+    ctx: RefCell<Option<crate::GpuContext>>,
+    /// Created by the first canvas large enough to need it.
+    gpu: RefCell<Option<Share>>,
+    min_area: std::cell::Cell<Option<u32>>,
+    /// Canvases whose content is a texture drawn elsewhere (WebGPU), and whether it changed.
+    external: RefCell<HashMap<u32, (External, bool)>>,
+}
+
+#[derive(Clone)]
+struct External {
+    view: wgpu::TextureView,
+    size: (u32, u32),
+    opaque: bool,
+}
+
+/// Draws elsewhere that sample `node` must see it as it was when they were issued, so they are
+/// flushed before it changes. A canvas with pending work therefore never has pending readers.
+fn flush_readers(bitmaps: &mut HashMap<u32, Canvas2D>, node: u32) {
+    let readers = bitmaps.get_mut(&node).map(|c| std::mem::take(&mut c.readers)).unwrap_or_default();
+    for r in readers {
+        if let Some(g) = bitmaps.get_mut(&r).and_then(|c| c.gpu.as_mut()) {
+            g.flush();
+        }
+    }
 }
 
 impl CanvasStore {
+    fn min_area(&self) -> u32 {
+        self.min_area.get().unwrap_or(gpu::MIN_AREA)
+    }
+
+    /// The shared GPU raster, for a canvas of this size.
+    fn share_for(&self, w: u32, h: u32) -> Option<Share> {
+        let mut gpu = self.gpu.borrow_mut();
+        if gpu.is_none() && w as u64 * h as u64 >= self.min_area() as u64 {
+            let ctx = self.ctx.borrow().clone()?;
+            *gpu = CanvasGpu::new(ctx).map(|mut g| {
+                g.min_area = self.min_area();
+                Rc::new(RefCell::new(g))
+            });
+            if gpu.is_none() {
+                self.ctx.take();
+            }
+        }
+        gpu.clone()
+    }
+
     pub fn with_canvas<R>(
         &self,
         node: u32,
@@ -2343,17 +2156,115 @@ impl CanvasStore {
         f: impl FnOnce(&mut Canvas2D) -> R,
     ) -> R {
         let mut bitmaps = self.bitmaps.borrow_mut();
-        let c = bitmaps
-            .entry(node)
-            .or_insert_with(|| Canvas2D::new(width, height));
+        flush_readers(&mut bitmaps, node);
+        let c = bitmaps.entry(node).or_insert_with(|| Canvas2D::new(0, 0));
         if c.size() != (width.min(MAX_CANVAS_DIM), height.min(MAX_CANVAS_DIM)) {
+            c.share = self.share_for(width.min(MAX_CANVAS_DIM), height.min(MAX_CANVAS_DIM));
             c.resize(width, height);
         }
         f(c)
     }
 
-    pub fn read_canvas<T>(&self, node: u32, f: impl FnOnce(Option<&Canvas2D>) -> T) -> T {
-        f(self.bitmaps.borrow().get(&node))
+    /// Inspect or read back a canvas. Drawing goes through [`CanvasStore::with_canvas`].
+    pub fn read_canvas<T>(&self, node: u32, f: impl FnOnce(Option<&mut Canvas2D>) -> T) -> T {
+        f(self.bitmaps.borrow_mut().get_mut(&node))
+    }
+
+    /// `drawImage` between canvases; a canvas may draw itself. Reads the source on the CPU only
+    /// when the two live on different backends.
+    pub fn draw_canvas(&self, src: u32, dst: u32, from: [f32; 4], to: [f32; 4]) {
+        let mut bitmaps = self.bitmaps.borrow_mut();
+        flush_readers(&mut bitmaps, dst);
+        let Some(mut s) = bitmaps.remove(&src) else { return };
+        if src == dst {
+            if let Some(g) = &mut s.gpu {
+                let tex = g.self_source();
+                s.draw_tex(&tex, true, from, to);
+            } else {
+                let (px, size) = (s.pixels.clone(), s.size());
+                s.draw_image(&px, size, None, from, to);
+            }
+        } else if let Some(d) = bitmaps.get_mut(&dst) {
+            match (&d.gpu, &mut s.gpu) {
+                (Some(_), Some(g)) => {
+                    g.flush();
+                    d.draw_tex(&g.source(), true, from, to);
+                    if !s.readers.contains(&dst) {
+                        s.readers.push(dst);
+                    }
+                }
+                (Some(g), None) => {
+                    let key = *s.snapshot.get_or_insert_with(|| g.shared().borrow_mut().snapshot_key());
+                    d.draw_image(&s.pixels, s.size(), Some(key), from, to);
+                }
+                (None, _) => {
+                    let size = s.size();
+                    d.draw_image(&s.read_pixels(), size, None, from, to);
+                    s.settle_backend();
+                }
+            }
+        }
+        bitmaps.insert(src, s);
+    }
+
+    /// Rasterize on this device from now on. Existing CPU canvases keep their pixels and move
+    /// over; ones that lived on a previous (lost) device come back blank and are returned.
+    pub fn attach_gpu(&self, ctx: crate::GpuContext) -> Vec<u32> {
+        *self.ctx.borrow_mut() = Some(ctx);
+        self.external.borrow_mut().clear();
+        *self.gpu.borrow_mut() = None;
+        let mut lost = Vec::new();
+        for (n, c) in self.bitmaps.borrow_mut().iter_mut() {
+            (c.share, c.snapshot) = (self.share_for(c.width, c.height), None);
+            c.readers.clear();
+            if c.gpu.is_some() {
+                lost.push(*n);
+                c.resize(c.width, c.height);
+            } else {
+                c.enter_gpu(false);
+            }
+        }
+        lost
+    }
+
+    /// Pixels from which a canvas is accelerated (default 128×128).
+    pub fn set_gpu_min_area(&self, area: u32) {
+        self.min_area.set(Some(area));
+        if let Some(g) = &*self.gpu.borrow() {
+            g.borrow_mut().min_area = area;
+        }
+    }
+
+    pub fn gpu_stats(&self) -> Option<gpu::CanvasGpuStats> {
+        self.gpu.borrow().as_ref().map(|g| g.borrow().stats)
+    }
+
+    /// Node, size and backend of every bitmap, for DevTools.
+    pub fn backends(&self) -> Vec<(u32, u32, u32, &'static str)> {
+        let mut out: Vec<_> = self.bitmaps.borrow().iter().map(|(n, c)| (*n, c.width, c.height, c.backend())).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Show `view` (premultiplied, or opaque) as the content of `node` in place of a bitmap.
+    pub fn present(&self, node: u32, view: wgpu::TextureView, size: (u32, u32), opaque: bool) {
+        self.external.borrow_mut().insert(node, (External { view, size, opaque }, true));
+        self.bitmaps.borrow_mut().remove(&node);
+        self.mark_dirty(node);
+    }
+
+    pub fn is_external(&self, node: u32) -> bool {
+        self.external.borrow().contains_key(&node)
+    }
+
+    /// Back to the canvas's own bitmap.
+    pub fn unpresent(&self, node: u32) {
+        if self.external.borrow_mut().remove(&node).is_some() {
+            if let Some(c) = self.bitmaps.borrow_mut().get_mut(&node) {
+                c.mark_full();
+            }
+            self.mark_dirty(node);
+        }
     }
 
     pub fn mark_dirty(&self, node: u32) {
@@ -2370,7 +2281,47 @@ impl CanvasStore {
 
     pub fn remove(&self, node: u32) -> bool {
         self.note_painted(node);
+        self.external.borrow_mut().remove(&node);
         self.bitmaps.borrow_mut().remove(&node).is_some()
+    }
+
+    /// Record every canvas's pending draws and submit them in one command buffer.
+    pub fn submit(&self) {
+        let share = self.gpu.borrow().clone();
+        if let Some(share) = share {
+            for c in self.bitmaps.borrow_mut().values_mut() {
+                c.readers.clear();
+                if let Some(g) = &mut c.gpu {
+                    g.flush();
+                }
+            }
+            share.borrow_mut().submit();
+        }
+    }
+
+    pub fn take_uploads(&self) -> Vec<CanvasUpload> {
+        self.submit();
+        let mut out = Vec::new();
+        let mut external = self.external.borrow_mut();
+        for (n, (e, fresh)) in external.iter_mut() {
+            if std::mem::take(fresh) {
+                out.push(CanvasUpload { node: *n, width: e.size.0, height: e.size.1, rgba: Vec::new(), dirty: None, view: Some(e.view.clone()), opaque: e.opaque });
+            }
+        }
+        for (n, c) in self.bitmaps.borrow_mut().iter_mut().filter(|(n, _)| !external.contains_key(n)) {
+            if let Some(r) = c.take_dirty() {
+                out.push(CanvasUpload {
+                    node: *n,
+                    width: c.width,
+                    height: c.height,
+                    rgba: c.pixels.clone(),
+                    dirty: Some(r),
+                    view: c.gpu.as_ref().map(|g| g.view().clone()),
+                    opaque: false,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -2381,24 +2332,10 @@ pub struct CanvasUpload {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub dirty: Option<[u32; 4]>,
-}
-
-impl CanvasStore {
-    pub fn take_uploads(&self) -> Vec<CanvasUpload> {
-        let mut out = Vec::new();
-        for (n, c) in self.bitmaps.borrow_mut().iter_mut() {
-            if let Some(r) = c.take_dirty() {
-                out.push(CanvasUpload {
-                    node: *n,
-                    width: c.width,
-                    height: c.height,
-                    rgba: c.pixels.clone(),
-                    dirty: Some(r),
-                });
-            }
-        }
-        out
-    }
+    /// Texture of an accelerated canvas: nothing to upload, `rgba` is empty.
+    pub view: Option<wgpu::TextureView>,
+    /// Ignore the texture's alpha.
+    pub opaque: bool,
 }
 
 #[cfg(test)]
@@ -2562,8 +2499,7 @@ mod tests {
         src.fill_rect(0.0, 0.0, 4.0, 4.0);
         let bits = src.pixels.clone();
         let mut dst = Canvas2D::new(8, 8);
-        dst.draw_image(&bits, 4, 4, 0.0, 0.0, 4.0, 4.0, 2.0, 2.0, 4.0, 4.0)
-            .unwrap();
+        dst.draw_image(&bits, (4, 4), None, [0.0, 0.0, 4.0, 4.0], [2.0, 2.0, 4.0, 4.0]);
         assert_eq!(px(&dst, 0, 0), [0, 0, 0, 0]);
         assert_eq!(px(&dst, 3, 3), [255, 0, 0, 255]);
         assert_eq!(px(&dst, 5, 5), [255, 0, 0, 255]);
@@ -2703,8 +2639,8 @@ mod tests {
         c.set_fill(Paint::Solid(Color::from_u8(255, 0, 255, 1.0)));
         let mut paths = PathStore::default();
         let id = paths.path_create();
-        assert!(paths.path_rect(id, 0.0, 0.0, 20.0, 20.0));
-        assert!(paths.path_rect(id, 5.0, 5.0, 10.0, 10.0));
+        assert!(paths.edit(id, |p| p.rect(0.0, 0.0, 20.0, 20.0)));
+        assert!(paths.edit(id, |p| p.rect(5.0, 5.0, 10.0, 10.0)));
         c.fill_with(&paths, id, false).unwrap();
         assert_eq!(px(&c, 10, 10), [255, 0, 255, 255], "nonzero fills the hole");
         let mut d = Canvas2D::new(20, 20);
@@ -2716,10 +2652,10 @@ mod tests {
         assert!(c.fill_with(&paths, 0xDEAD_BEEF, false).is_err());
         assert!(c.stroke_with(&paths, 0xDEAD_BEEF).is_err());
         assert!(c.clip_with(&paths, 0xDEAD_BEEF, false).is_err());
-        assert!(paths.path_arc(id, 0.0, 0.0, -1.0, 0.0, 1.0, false).is_err());
+        assert!(Path::default().arc(0.0, 0.0, -1.0, 0.0, 1.0, false).is_err());
         // Clone round-trips the commands.
         let id2 = paths.path_clone(id).unwrap();
-        assert!(paths.path_close(id2));
+        assert!(paths.edit(id2, |p| p.close()));
         paths.path_drop(id);
         paths.path_drop(id2);
         assert!(paths.path_clone(id).is_none(), "dropped ids are gone");
@@ -2732,8 +2668,8 @@ mod tests {
         c.set_line_width(4.0);
         let mut paths = PathStore::default();
         let id = paths.path_create();
-        assert!(paths.path_move_to(id, 2.0, 12.0));
-        assert!(paths.path_line_to(id, 22.0, 12.0));
+        assert!(paths.edit(id, |p| p.move_to(2.0, 12.0)));
+        assert!(paths.edit(id, |p| p.line_to(22.0, 12.0)));
         c.stroke_with(&paths, id).unwrap();
         assert_eq!(px(&c, 12, 12), [0, 0, 0, 255]);
         paths.path_drop(id);
@@ -2741,7 +2677,7 @@ mod tests {
         let mut d = Canvas2D::new(16, 16);
         d.set_fill(Paint::Solid(Color::WHITE));
         let cid = paths.path_create();
-        assert!(paths.path_rect(cid, 0.0, 0.0, 4.0, 4.0));
+        assert!(paths.edit(cid, |p| p.rect(0.0, 0.0, 4.0, 4.0)));
         d.clip_with(&paths, cid, false).unwrap();
         d.fill_rect(0.0, 0.0, 16.0, 16.0);
         assert_eq!(px(&d, 2, 2), [255, 255, 255, 255]);
@@ -2792,6 +2728,7 @@ mod tests {
                 h: 2,
                 rgba: vec![255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0],
                 is_color: false,
+                slot: None,
             }],
             &Paint::Solid(Color::from_u8(0, 255, 0, 1.0)),
             1.0,
@@ -2811,6 +2748,7 @@ mod tests {
                 h: 2,
                 rgba: vec![255; 16],
                 is_color: false,
+                slot: None,
             }],
             &Paint::Solid(Color::from_u8(0, 255, 0, 1.0)),
             1.0,
@@ -2855,5 +2793,47 @@ mod tests {
         assert_eq!(c.text_baseline(), CanvasTextBaseline::Middle);
         c.set_shadow_blur(-3.0);
         assert_eq!(c.shadow_blur, 0.0);
+    }
+
+    #[test]
+    fn curves_pass_through_their_midpoints() {
+        let mut c = Canvas2D::new(64, 64);
+        c.path_mut().move_to(4.0, 4.0);
+        c.path_mut().quadratic_to(32.0, 60.0, 60.0, 4.0);
+        c.fill();
+        // The curve's apex is at y = 32.
+        assert_eq!(px(&c, 32, 29)[3], 255);
+        assert_eq!(px(&c, 32, 35)[3], 0);
+        let mut d = Canvas2D::new(64, 64);
+        d.path_mut().move_to(4.0, 4.0);
+        d.path_mut().cubic_to(4.0, 44.0, 60.0, 44.0, 60.0, 4.0);
+        d.fill();
+        assert_eq!(px(&d, 32, 31)[3], 255);
+        assert_eq!(px(&d, 32, 37)[3], 0);
+    }
+
+    #[test]
+    fn gradients_with_a_transparent_stop_still_paint() {
+        let mut c = Canvas2D::new(32, 4);
+        c.set_fill(Paint::Linear(LinearGradient { x0: 0.0, y0: 0.0, x1: 32.0, y1: 0.0, stops: vec![(0.0, Color::WHITE), (1.0, Color::TRANSPARENT)] }));
+        c.fill_rect(0.0, 0.0, 32.0, 4.0);
+        assert!(px(&c, 1, 1)[3] > 230 && px(&c, 30, 1)[3] < 30);
+    }
+
+    #[test]
+    fn porter_duff_modes_weigh_colour_by_coverage() {
+        let mix = |mode: &str| {
+            let mut c = Canvas2D::new(1, 1);
+            c.set_fill(Paint::Solid(Color::rgba(0.0, 0.0, 1.0, 0.5)));
+            c.fill_rect(0.0, 0.0, 1.0, 1.0);
+            c.set_composite(CompositeOp::parse(mode));
+            c.set_fill(Paint::Solid(Color::rgba(1.0, 0.0, 0.0, 0.5)));
+            c.fill_rect(0.0, 0.0, 1.0, 1.0);
+            px(&c, 0, 0)
+        };
+        for (mode, want) in [("source-in", [255, 0, 0, 64]), ("source-out", [255, 0, 0, 64]), ("destination-in", [0, 0, 255, 64]), ("destination-out", [0, 0, 255, 64]), ("source-atop", [127, 0, 128, 128])] {
+            let got = mix(mode);
+            assert!((0..4).all(|k| got[k].abs_diff(want[k]) <= 1), "{mode}: {got:?}");
+        }
     }
 }

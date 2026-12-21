@@ -170,7 +170,7 @@ The CLI looks for the runtime in `RENDRIX_RUNTIME`, then `engine/target/{release
 ## Create an app
 
 ```sh
-rendrix init my-app              # --template app (default) | form | list-detail | 3d
+rendrix init my-app              # --template app (default) | form | list-detail | 3d | webgpu | shader-playground
 cd my-app
 rendrix dev                      # native window; rebuilds and hot-swaps on change
 ```
@@ -284,7 +284,7 @@ rendrix init my-app --template notes --theme atelier
 | `console` | Developer console: services, live log stream, command line | terminal |
 | `settings` | Preferences: section nav, profile form, switches, plan, danger zone | atelier |
 
-The plain templates (`app`, `form`, `list-detail`, `3d`) have no kit; add one with `--theme`.
+The plain templates (`app`, `form`, `list-detail`, `3d`, `webgpu`, `shader-playground`) have no kit; add one with `--theme`.
 Each designed template is a complete, working app. Start from the closest one and change the
 content and structure. That is faster than starting from an empty page and gives a better result.
 
@@ -622,7 +622,8 @@ Paint emits items in paint order: rects, shadows, text, images, 3D scenes, and p
 transforms, opacity, filters and layers. Rounded rects, borders, gradients and shadows are evaluated in the
 shader. Ordinary frames use one pipeline and usually one draw call. Small images pack into a shared atlas.
 Effects that must read pixels (`filter: blur()`, `backdrop-filter`, polygon clips, group opacity) render into
-offscreen compositing layers. Canvas 2D is rasterized on the CPU and composited as a texture.
+offscreen compositing layers, which are reused while their content is unchanged. Canvas 2D and WebGPU canvases are
+textures on the renderer's device. See [Graphics](graphics.md).
 
 ## Replaceable parts
 
@@ -636,6 +637,106 @@ routes `__native` to the host. Layout is behind `LayoutEngine`.
   multi-column are grid-like approximations.
 * Auto-inset absolute boxes use the containing block origin.
 * Each window has its own document and JavaScript context. One process, no sandbox.
+</script>
+<script type="text/markdown" data-id="graphics" data-title="Graphics architecture" data-group="How it works">
+# Graphics architecture
+
+How a frame is drawn, who owns GPU memory, and what is reused between frames. The APIs built on this are
+documented in [WEBGPU.md](webgpu.md) and [SHADERS.md](shaders.md); measurements are in
+[PERFORMANCE_AUDIT.md](https://github.com/ByteTheDev/Rendrix/blob/main/docs/PERFORMANCE_AUDIT.md).
+
+## One session, one device
+
+A window's `Session` and its `Renderer` share one `GpuContext` (instance, adapter, device, queue). The page, Canvas
+2D, WebGPU, 3D scenes and shader effects all use that device, so one can sample what another drew
+without a transfer. Two windows share nothing on the GPU.
+
+```text
+DOM + CSS ─▶ display list ─┐
+Canvas 2D ─▶ recorder ─────┤                       ┌▶ layers ─▶ blur / effect ─┐
+WebGPU ────▶ canvas texture┼─▶ Renderer::render ───┤                           ├─▶ window
+RendrixScene ▶ 3D pass ────┘                       └▶ flat content ────────────┘
+```
+
+Order within a frame: script runs and queues Canvas 2D and WebGPU work; layout and paint produce the display
+list; the canvas recorder submits; the renderer draws.
+
+## Canvas 2D
+
+JavaScript does not cross into Rust for each call. Drawing calls append to a command buffer that is handed over once
+per task, or when something needs the result (`getImageData`, `toDataURL`, `drawImage` of the canvas, `measureText`
+does not).
+
+A canvas of at least 128×128 pixels is drawn by the GPU backend (`canvas_gpu.rs`): one premultiplied
+texture per canvas, which the renderer samples directly. Fills become spans of coverage computed on the CPU by the
+same code as the software rasterizer and shaded on the GPU, so gradients, blending and
+compositing run there and the two backends agree within rounding. Consecutive draws with the same blend state and
+textures are one draw call. Glyphs come from an atlas, and images from a 128 MB least-recently-used cache.
+
+The software backend remains for small canvases, for sessions without a GPU and for WebGL2. `getImageData` on a GPU
+canvas waits for the GPU; no other call does. `rendrix.gfx.stats().canvases` tells which backend each canvas has.
+
+Limits: edges are not antialiased, as before; translucent `putImageData`/`getImageData` round trips go through premultiplied
+8-bit values and may differ by rounding; compositing operators touch only the covered pixels; `filter` and
+patterns are not supported.
+
+## Compositor
+
+Content that only paints goes straight to the window in one pass. An offscreen layer exists where one is needed:
+group opacity, `filter`, `backdrop-filter`, blend modes, masks, polygon clips and shader effects.
+
+* **Layer cache.** A layer drawn twice with the same content is kept, and further frames composite the kept
+  texture. Changing its opacity or moving it by whole pixels does not draw its content again. The cache holds 64 MB and
+  drops what a frame did not use. Content that changes every frame is never stored. A fractional move or a scale
+  draws the layer again, so text stays sharp.
+* **Damage tracking.** On pages without layers or 3D, frames that change little are drawn into a texture the renderer
+  owns, only where the display list differs, and that texture is copied to the window. The contents of
+  swapchain images are never relied on. It starts after three small changes in a row, and a resize or a change
+  over 40 % of the window draws everything. It is off for transparent windows and WebGL2.
+* **Targets** are pooled, and each layer is cleared and drawn in a single pass.
+
+`opacity` and `transform` animations still run on the CPU timeline and produce a display list per frame; the
+layer cache is what makes such a frame cheap on the GPU.
+
+## Resources and isolation
+
+| Resource | Owner | Freed |
+|---|---|---|
+| WebGPU objects, shaders, effect textures | Handle table in the session's `Host` | `destroy`/`dispose`, garbage collection, session end |
+| Canvas textures, recorder, glyph and image cache | `CanvasStore` in the session's `Engine` | With the canvas node or the session |
+| Atlases, layer targets, layer cache | `Renderer` | Pools are bounded; with the window |
+
+Handles pack a slot and a generation: a handle whose slot was reused is rejected. Each table belongs to a session,
+so a handle from another window finds nothing. Buffers and textures created through WebGPU and `gfx`
+count towards `gfx.memoryBudget`. Errors raised by one session's calls are collected in that session.
+wgpu keeps a resource alive until submitted work that uses it is done.
+
+## Losing the device
+
+`DeviceHealth` records a loss from wgpu's callback. Before the next frame the driver opens a new device, builds a renderer,
+queues all images again, replaces canvas textures, reports the loss to script and re-applies shader effects.
+
+## Looking at it
+
+The DevTools panel has a graphics section, and the protocol has `Rendrix.getGraphics`
+(see [headless](https://github.com/ByteTheDev/Rendrix/blob/main/packages/cli/docs/headless.md)): adapter, live resources, memory, backend of each canvas, recent GPU errors, and
+for the last frame draw calls, passes, layers and how many came from the cache, redrawn pixels, CPU time and GPU time. GPU
+time needs timestamp queries and arrives a few frames late. None of this is measured unless DevTools ask.
+
+`rendrix-runtime bench graphics` runs the graphics benchmarks; `RENDRIX_BENCH=text` limits them to the scenarios
+whose names contain that text.
+
+## Platforms
+
+| Platform | State |
+|---|---|
+| Windows x64, NVIDIA RTX 3060, Vulkan | Tests, examples and benchmarks run on hardware |
+| Other GPUs on Windows, macOS, Linux | Not run on hardware. CI builds and tests them; GPU tests skip without an adapter |
+| Android, iOS | Not run on a device; CI only compiles them |
+| Web target | Compile-checked. Canvas 2D is drawn in software; no `navigator.gpu` or `gfx` |
+
+Without timestamp queries, GPU time is reported as `null`. Without a GPU, headless sessions still run script, layout and
+Canvas 2D, and `requestAdapter()` resolves with `null`.
 </script>
 <script type="text/markdown" data-id="javascript" data-title="JavaScript runtime and JSX" data-group="How it works">
 # JavaScript runtime and JSX
@@ -681,7 +782,7 @@ experimental and its integration test currently fails; do not build on it.
 Available: DOM and events, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, Shadow DOM and
 custom elements (minimal), timers, `requestAnimationFrame`, promises, `fetch` with `FormData` and cookies,
 `WebSocket`, `URL`, `localStorage`, `AbortController`, `TextEncoder`/`TextDecoder`, `structuredClone`,
-`matchMedia`, `crypto.getRandomValues` and `subtle.digest`, Canvas 2D, dedicated `Worker`,
+`matchMedia`, `crypto.getRandomValues` and `subtle.digest`, Canvas 2D, [WebGPU](webgpu.md), dedicated `Worker`,
 `XMLHttpRequest` (asynchronous only) and durable `localStorage` (`rendrix.store` reports its quota).
 
 Missing: `IndexedDB`, Service Workers, `<video>`, `<audio>`, `Intl`, `WebAssembly`, Node and Bun APIs.
@@ -696,7 +797,7 @@ always allowed.
 # Native API: the rendrix module
 
 ```ts
-import rendrix, { window, clipboard, fs, dialog, shell, update, globalShortcut, tray, quit } from "rendrix";
+import rendrix, { window, clipboard, fs, dialog, shell, update, globalShortcut, tray, gfx, quit } from "rendrix";
 ```
 
 | Member | Signature | Permission |
@@ -711,6 +812,7 @@ import rendrix, { window, clipboard, fs, dialog, shell, update, globalShortcut, 
 | `update` | `check(feedUrl, version?)`, `download(url, sha256)`, `install(path)` | |
 | `globalShortcut` | `register(accelerator, callback)`, `unregister(accelerator)`, `unregisterAll()`, `isRegistered(accelerator)` | `shortcuts`, desktop only |
 | `tray` | `create({ tooltip, icon, menu })` → handle with `update`, `destroy`, `click` and `select` events | `tray`, desktop only |
+| `gfx` | `createShader`, `createCompute`, `stats()`, `supported`, `adapter`, `memoryBudget`; see [Shaders](shaders.md) | native targets |
 
 Paths given to `fs` are canonicalised and must lie inside a granted directory.
 
@@ -732,6 +834,195 @@ small subset only.
 
 Several of these APIs are partial or unverified on some platforms; see [Compatibility](compatibility.md).
 </script>
+<script type="text/markdown" data-id="webgpu" data-title="WebGPU" data-group="Reference">
+# WebGPU
+
+`navigator.gpu` is WebGPU over the native device that draws the window: `wgpu` on Vulkan, Metal, D3D12 or GL,
+with no browser involved. A canvas drawn with it is composited with the rest of the page on the GPU,
+without a copy through the CPU.
+
+Status: **implemented, new in 0.6.7**. It runs on real hardware on Windows x64 (NVIDIA RTX 3060, Vulkan). Other
+platforms are compiled and tested in CI only. The web target has no `navigator.gpu`.
+
+```ts
+const adapter = await navigator.gpu.requestAdapter();
+if (!adapter) throw new Error("no usable GPU");
+const device = await adapter.requestDevice();
+const context = document.querySelector("canvas")!.getContext("webgpu")!;
+context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat() });
+```
+
+`rendrix init my-app --template webgpu` is a complete starting point; `examples/webgpu` has a triangle, GPU
+particles and several canvases on one device. For TypeScript, add `rendrix/webgpu.d.ts` to `include`
+(the template does), unless your project already has WebGPU types.
+
+## What works
+
+| Area | Status | Notes |
+|---|---|---|
+| Adapter, device, features, limits | ✅ | Features and limits have to be requested, and requests beyond the adapter are refused. Every `GPUDevice` of a session is a view of the session's one native device. |
+| Buffers, `mapAsync`, `getMappedRange`, `mappedAtCreation` | ✅ | Mapping is asynchronous; nothing waits for the GPU. |
+| Textures, views, samplers | ✅ | 1D, 2D, 3D, arrays, cubes, mip levels, multisampling. Compressed formats when the adapter has the feature. |
+| Bind groups and layouts, `layout: "auto"` | ✅ | |
+| WGSL modules, `getCompilationInfo()` | ✅ | Validated by naga. Lines and columns refer to your code. |
+| Render and compute pipelines, constants, blending, depth and stencil | ✅ | |
+| Render and compute passes, indirect draws, render bundles | ✅ | |
+| Occlusion and timestamp queries | ✅ | Timestamps need the `timestamp-query` feature. |
+| `queue.submit`, `writeBuffer`, `writeTexture`, `copyExternalImageToTexture`, `onSubmittedWorkDone` | ✅ | |
+| Error scopes, `uncapturederror`, `GPUDevice.lost`, `destroy()` | ✅ | An uncaptured error that nobody handles is logged to the console. |
+| Canvas: `configure`, `getCurrentTexture`, resizing, `alphaMode` | ✅ | `drawImage(canvas)` and `getImageData` read a WebGPU canvas. |
+
+## Partial or unsupported
+
+What is not supported throws or reports a validation error; nothing pretends to have worked.
+
+| Feature | Behaviour |
+|---|---|
+| `importExternalTexture`, `texture_external` | Throws `NotSupportedError`. Draw the video to a canvas and use `copyExternalImageToTexture`. |
+| `depthSlice` in colour attachments (rendering to 3D textures) | Validation error. |
+| `setVertexBuffer(slot, null)` | Throws `NotSupportedError`. |
+| `null` entries in `vertex.buffers` | Validation error. |
+| Canvas `colorSpace` other than `"srgb"`, `toneMapping: "extended"` | `configure` throws `TypeError`. |
+| `copyExternalImageToTexture` | Destination must be an 8-bit `rgba` or `bgra` format. Pixels pass through the CPU. |
+| Reading an `rgba16float` canvas with `drawImage` or `getImageData` | Not supported. |
+| `create*PipelineAsync` | Compiles on the calling thread, then resolves. |
+| Limits above the defaults that you did not request | Not enforced: the device accepts what the adapter supports. Call `requestDevice` with what you need, so that it fails early on a smaller GPU. |
+| Workers | `navigator.gpu` exists in the window's context only. |
+| Web target, WebGL2 | No `navigator.gpu`. |
+
+A shader that never ends blocks the GPU like in any application. The driver resets the device after its own
+timeout, which is then reported as a lost device.
+
+## Memory and lifetime
+
+* `destroy()` frees a buffer or texture now. Objects you drop are freed after the next garbage
+  collection; work already submitted finishes first.
+* `rendrix.gfx.stats()` lists live objects by kind and the bytes buffers and textures hold.
+* `rendrix.gfx.memoryBudget` (2 GiB by default) limits those bytes per session. An allocation beyond it
+  fails with a `GPUOutOfMemoryError`.
+* Closing a window frees everything its script created.
+
+## Losing the device
+
+After a driver update, a GPU reset or an unplugged GPU, Rendrix opens a new device, draws the page
+again and resolves `device.lost` with reason `"unknown"`. WebGPU objects are gone at that point, as the standard
+says: request a device again and rebuild. Canvas 2D contents are lost too, and the canvas
+receives `contextlost` and `contextrestored`. Shaders applied with [`rendrix.gfx`](shaders.md) come back by themselves.
+
+The recovery path is covered by a test that simulates the loss; it has not been exercised by a real driver
+reset.
+
+## Isolation
+
+Handles are numbers that only mean something to the session that made them, and they are never
+reused for another object: a stale handle is an error, not someone else's texture. Validation errors
+reach the session that caused them. All windows share one process, so this is protection against mistakes,
+not a sandbox; see [SAFETY.md](safety.md).
+</script>
+<script type="text/markdown" data-id="shaders" data-title="Shaders on elements" data-group="Reference">
+# Shaders on elements
+
+`rendrix.gfx` draws any element through a WGSL function of yours, and runs compute shaders without the
+WebGPU ceremony. New in 0.6.7. Native targets only: in the web target `gfx.supported` is `false` and the other
+members throw.
+
+```ts
+import { gfx } from "rendrix";
+
+const wave = gfx.createShader({
+  uniforms: { amount: 0.5, tint: "#38bdf8" },
+  code: `
+    fn effect(in: EffectInput) -> vec4f {
+      let uv = in.uv + vec2f(sin(in.uv.y * 20.0 + in.time) * 0.02 * u.amount, 0.0);
+      return sampleContent(uv) * u.tint;
+    }`,
+});
+const applied = wave.apply(document.querySelector(".card")!);
+applied.set({ uniforms: { amount: 1 } });
+applied.dispose(); // the card is drawn normally again
+```
+
+The element stays an element: it is laid out, focused, clicked and read by assistive technology as before. Only
+its pixels change. `rendrix init my-app --template shader-playground` gives you an editor with live errors.
+
+## What the function sees
+
+| Name | Meaning |
+|---|---|
+| `in.uv` | Position in the border box, 0 to 1. Outside that range on the margin. |
+| `in.position`, `in.size` | The same position, and the box, in CSS pixels. |
+| `in.time` | Seconds since the shader was applied. |
+| `in.scale` | Device pixels per CSS pixel. |
+| `sampleContent(uv)` | The element with its children, as it would have been drawn. |
+| `u.<name>` | Your uniforms. |
+| `<name>`, `linearSampler` | Your textures (`texture_2d<f32>`) and a filtering sampler. |
+
+Colours are **premultiplied** sRGB, in and out: return `vec4f(rgb * a, a)`. The result is clipped to the
+rounded border box plus `margin`, and `opacity`, `filter`, `mask` and `mix-blend-mode` then apply to it.
+
+The function has access to its element's pixels, its uniforms and its textures. Any other binding is a
+compile error, so a shader cannot read the rest of the page or another window.
+
+## Uniforms and textures
+
+The defaults decide the types: a number is `f32`; 2, 3, 4 or 16 numbers are `vec2f`, `vec3f`, `vec4f` or
+`mat4x4f`; a CSS colour string is `vec4f`. Layout and padding are handled for you. `set()` checks names and sizes.
+
+Textures are named in `textures` and given to `apply` or `set` as a canvas, `ImageBitmap`, `ImageData`, loaded
+`<img>` or a `GPUTexture`. All but the last are copied at that moment; call `set({ textures })` again after drawing
+on the canvas. A `GPUTexture` is used directly, so what WebGPU renders into it shows without a copy. At
+most 8 textures and 4096 bytes of uniforms per shader.
+
+## Errors
+
+`shader.ready` rejects with a `ShaderError`, and the console shows it:
+
+```text
+shader 'wave' does not compile
+  3:16 no definition in scope for identifier: `nope`
+    |   return vec4f(nope, a, a, a);
+    |                ^
+```
+
+`error.messages` has `line`, `column` and `message`. An element whose shader does not compile is drawn normally.
+
+## Animation and cost
+
+A shader that reads `in.time` redraws its window on every frame while its element is on the page; `animate:
+false` stops that, and then only changes to the element, uniforms or textures draw. The element needs
+an offscreen texture of its size and one extra pass per frame.
+
+## Compute
+
+```ts
+const double = gfx.createCompute({
+  code: `
+    @group(0) @binding(0) var<storage, read_write> data: array<f32>;
+    @group(0) @binding(1) var<uniform> factor: vec4f;
+    @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+      if (id.x < arrayLength(&data)) { data[id.x] *= factor.x; }
+    }`,
+});
+const [result] = await double.run(Math.ceil(values.length / 64), [values, { uniform: new Float32Array([2, 0, 0, 0]) }]);
+```
+
+`run` uploads the arrays to bindings 0, 1, … of group 0, dispatches, and resolves with new arrays holding the
+storage buffers afterwards. The shader has to use every binding it is given. Buffers are pooled between runs; for work
+that stays on the GPU, use [WebGPU](webgpu.md) directly.
+
+## Ownership
+
+An effect belongs to its element: it is freed with `dispose()`, when another shader is applied to the
+element, or with the element itself. `shader.dispose()` removes the shader from all of its elements. After a lost
+device, shaders are compiled and applied again with their current uniforms and textures.
+
+## Limits
+
+* Content that overflows the border box is clipped, except on `margin`.
+* The part of an element outside the window is transparent to `sampleContent`.
+* On `<body>`, the page background is not part of the content: it belongs to the root.
+* One effect per element. Nest elements to chain shaders.
+</script>
 <script type="text/markdown" data-id="cli" data-title="CLI reference" data-group="Reference">
 # CLI reference
 
@@ -739,7 +1030,7 @@ Several of these APIs are partial or unverified on some platforms; see [Compatib
 
 | Command | Does |
 |---|---|
-| `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
+| `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, `webgpu`, `shader-playground`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
 | `rendrix dev [dir] [--no-hot] [--devtools] [--devtools-port P]` | Build, open a window, rebuild on change. Runs until Ctrl+C. |
 | `rendrix build [dir] [--out file] [--no-typecheck] [--check-js]` | Write `dist/<name>.rdxapp`. |
 | `rendrix check [dir] [--check-js] [--strict]` | Type-check, then list CSS declarations the engine ignores (`file:line` and a fix). `--strict` makes those an error. |
@@ -877,7 +1168,7 @@ The runtime prints `[devtools] listening on http://127.0.0.1:<port> (ws://127.0.
 - `Page`: `enable`, `disable`, `getLayoutMetrics`, `captureScreenshot` (PNG base64)
 - `Input`: `dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`
 - `Overlay`: `enable`, `disable`, `highlightNode`, `hideHighlight`
-- `Rendrix`: `getSnapshot` (same payload as `--inspect`), `getStats`, `overlay.{open,close,toggle,select,state}`, `reload` (state-preserving hot reload), `close`
+- `Rendrix`: `getSnapshot` (same payload as `--inspect`), `getStats`, `getGraphics` (adapter, GPU resources, canvas backends, shader errors; draw calls, passes, layers and timings of the last frame from the second call on, until `{ "measure": false }`), `overlay.{open,close,toggle,select,state}`, `reload` (state-preserving hot reload), `close`
 
 Requests with non-loopback `Host` headers or non-loopback `Origin` headers on WebSocket upgrade are rejected
 with `403 Forbidden`. When `--devtools-port` is omitted, no listener thread or socket is created.
@@ -980,22 +1271,26 @@ triple, but no Linux build of any architecture has been manually run with GPU-vi
 | `fetch`, `Headers`, `Request`, `Response`, `Blob`, `File`, `FormData` | 🟡 | Relative URLs read bundled assets; `data:` URLs; `http(s)` only when `permissions.network` is true. `FormData` encodes RFC 7578 multipart; a per-app session cookie jar persists cookies for the process lifetime with `Max-Age`/`Expires` expiry and a live `document.cookie` view (`navigator.cookieEnabled` is `true`). `document.cookie` is scoped to the `rendrix://app` origin, so it does not see cookies from HTTP fetch hosts. No streaming `ReadableStream` bodies (`Body.body` is `null`; use `text()`/`json()`/`arrayBuffer()`), no CORS/cache — documented native scope: Rendrix is a single-origin `rendrix://app` runtime, not a browser |
 | `WebSocket` | ✅ | `ws://`/`wss://` (rustls, native cert roots posture matching `ureq`), subprotocols, text/binary (binaryType `arraybuffer`/`blob`), `bufferedAmount`, close codes/reasons, `wss` needs `permissions.network` (loopback `ws://127.0.0.1` is always allowed for tests). Delivery is frame-budgeted (≤16 messages/frame, spill to next tick) and never blocks the frame loop |
 | `localStorage`, `sessionStorage` | ✅ | Local storage is one SQLite database per app (WAL, `synchronous=FULL`, one transaction per mutation), so a value is on disk before `setItem` returns and a killed process reads back every committed value; a test spawns a child, writes, aborts it mid-run and reads the data back from a second process. 5 MiB per app counted as UTF-8 key+value bytes is enforced with `QuotaExceededError`, and `rendrix.store.quota`/`usage()` report it (native and web targets alike). The pre-SQLite `localStorage.json` is imported once and renamed. `sessionStorage` stays per-process. No `storage` events; no encryption. See [STORAGE.md](https://github.com/ByteTheDev/Rendrix/blob/main/docs/STORAGE.md) |
-| `crypto.getRandomValues`, `randomUUID`, `crypto.subtle.digest` | 🟡 | OS CSPRNG. `subtle.digest` supports SHA-1/256/384/512 and accepts `ArrayBuffer`/views; other `SubtleCrypto` methods (`importKey`, `sign`, `encrypt`, …) ❌ |
-| `structuredClone`, `atob`/`btoa`, `performance.now`, `matchMedia`, `console` | ✅ | |
+| `crypto.getRandomValues`, `randomUUID`, `crypto.subtle` | 🟡 | Bulk OS CSPRNG (`ring`/`getrandom`). `SubtleCrypto` supports `digest` (SHA-1/256/384/512), `generateKey`/`importKey`/`exportKey`, `encrypt`/`decrypt` (`AES-GCM` 128/256), `sign`/`verify` (`HMAC`, `ECDSA` P-256/P-384, `Ed25519`), and `deriveBits`/`deriveKey` (`PBKDF2`, `HKDF`), plus `wrapKey`/`unwrapKey`. Static `ECDH` and RSA key ops remain unsupported and reject explicitly |
+| `ReadableStream`, `WritableStream`, `TransformStream`, `CompressionStream`, `DecompressionStream` | 🟡 | Pure-JS WHATWG Streams subset (`getReader`/`getWriter`, `pipeTo`, `pipeThrough`, `tee`, async iteration); `CompressionStream`/`DecompressionStream` backed by `flate2` (`gzip`, `deflate`, `deflate-raw`). `fetch` `Response.body` remains buffered (`null`) |
+| `MessageChannel`, `MessagePort`, `BroadcastChannel`, `URLPattern`, `PerformanceObserver`, `EventSource` | ✅ | Same-session channels with `structuredClone` and transfer neutering, `URLPattern` matching/groups, `performance.mark`/`measure`/`getEntries*`/`PerformanceObserver`, and SSE client (`EventSource`). Covered by `expansion.rs` |
+| `structuredClone`, `atob`/`btoa`, `performance.now`, `matchMedia`, `console` | ✅ | Enhanced `structuredClone` handles `DataView`, `Blob`, `File`, `URL`, `URLSearchParams`, and `{ transfer }` |
 | `navigator.clipboard` | 🟡 | Text only; fed by Copy/Cut in text controls |
 | Images via `<img>`, CSS backgrounds, `new Image()` with `load`/`error` | 🟡 | PNG is tested. JPEG, GIF (first frame) and WebP go through the same `image`-crate decoder but have no tests. SVG (`.svg` files, inline `<svg>`, and SVG `drawImage` sources): `rect`/`circle`/`ellipse`/`line`/`polyline`/`polygon`/`path` (M/L/H/V/C/S/Q/T/Z) with solid fills and strokes, CPU-rasterized with no new dependencies (hand-rolled, mirrors the Canvas2D raster conventions); `<text>`, gradients, filters, masks, percentage lengths, external refs ❌. No animation |
 | `location`, `history` | 🟡 | In-memory; there is no navigation |
-| Canvas 2D | ✅ (subset) | `getContext('2d')` returns a full CPU-rasterized context composited as a GPU texture: paths/fill (`nonzero`/`evenodd`)/stroke, transforms, linear/radial/conic gradients, `Path2D` (own path object for `fill`/`stroke`/`clip`; no SVG-string constructor), `clip()` (intersecting, restored on `save`/`restore`), `fillText`/`strokeText`/`measureText` with `font`/`textAlign`/`textBaseline` (shaped through the shared `TextSystem`; glyphs stay axis-aligned under rotation/skew), shadows (`shadowColor`/`Blur`/`OffsetX`/`OffsetY`, box-blur approximation; `drawImage` casts no shadow), `drawImage`, `get/putImageData`, `toDataURL`, `toBlob` (PNG), and `globalCompositeOperation` (Porter-Duff modes plus separable blends; non-separable hue/saturation/color/luminosity fall back to source-over). `OffscreenCanvas` ✅ (backed by a detached canvas, `convertToBlob`/`transferToImageBitmap`); video sources, patterns, filters and `webgpu`/`bitmaprenderer` (null) remain ❌. Canvas draws mark only the canvas element dirty |
+| Canvas 2D | ✅ (subset) | `getContext('2d')` is drawn on the GPU for canvases of 128×128 pixels and more, and by a CPU rasterizer that matches it below that or without a GPU (tests compare the two; edges are not antialiased in either). Drawing is batched and nothing is read back until script asks: paths/fill (`nonzero`/`evenodd`)/stroke, transforms, linear/radial/conic gradients, `Path2D` (own path object for `fill`/`stroke`/`clip`; no SVG-string constructor), `clip()` (intersecting, restored on `save`/`restore`), `fillText`/`strokeText`/`measureText` with `font`/`textAlign`/`textBaseline` (shaped through the shared `TextSystem`; glyphs stay axis-aligned under rotation/skew), shadows (`shadowColor`/`Blur`/`OffsetX`/`OffsetY`, box-blur approximation; `drawImage` casts no shadow), `drawImage`, `get/putImageData`, `toDataURL`, `toBlob` (PNG), and `globalCompositeOperation` (Porter-Duff modes plus separable blends; non-separable hue/saturation/color/luminosity fall back to source-over). `OffscreenCanvas` ✅ (backed by a detached canvas, `convertToBlob`/`transferToImageBitmap`); video sources, patterns, filters and `bitmaprenderer` (null) remain ❌. Canvas draws mark only the canvas element dirty |
+| WebGPU (`navigator.gpu`, `getContext('webgpu')`) | ✅ (subset, native only) | Buffers, textures, samplers, WGSL, render and compute pipelines, bundles, queries, error scopes, asynchronous mapping, device loss and canvases, over wgpu. Unsupported: external textures, `depthSlice`, unbinding vertex buffers, wide-gamut canvases, workers and the web target. Full list in [WEBGPU.md](webgpu.md). Tested on Windows/NVIDIA/Vulkan |
+| `rendrix.gfx` (Rendrix API) | ✅ (native only) | WGSL effects on elements, compute with typed arrays, GPU statistics and a memory budget. See [SHADERS.md](shaders.md) |
 | Canvas 3D (WebGL subset + `RendrixScene`) | 🟡 (subset) | One JS desc API, **two rendering paths**. `RendrixScene.createScene(canvas, desc)` / `setCamera` / `addBox` / `addPlane` / `update` / `remove` / `loadGltf` (+ `Rendrix3D.createBoxScene`); alias `canvas.getContext('webgl'|'webgl2')` supports `clearColor`/`clear`/`enable(DEPTH_TEST)`/`viewport`, `createBuffer`/`bindBuffer`/`bufferData`, `drawArrays(TRIANGLES)` and a `{position,color}` uniform path. **Plain `<canvas>`**: CPU-rasterized into the bitmap (flat Lambert + ambient, painter's algorithm, no depth buffer or clipping; `instances` draws once and `shadows` is ignored). **`<rendrix-scene>` / `<canvas data-3d>`**: GPU wgpu forward pass (`scene3d.wgsl`) with Depth24Plus testing, indexed meshes, frustum culling, **metallic/roughness PBR** (GGX distribution, Smith-Schlick visibility, Schlick Fresnel) lit by up to 4 directional + 4 point lights with optional range falloff, plus a summed-ambient environment term (the analytic UE4 split-sum approximation — no IBL probe capture, no BRDF LUT, no area lights, no tonemapping or sRGB encode). **Instancing**: `meshes[].instances: [{pos,rotEulerDeg,scale}, …]` draws N copies from one instance buffer in **one draw call** (bench: 1000 boxes = 1 draw vs 1000). **Shadow maps** (`"shadows": true` or `{enabled,mapSize,bias,point}`): the first directional light renders a single-cascade 2048² (configurable, power-of-two) depth map fitted to the scene bounds and sampled with 3×3 PCF and a one-texel normal offset; the first point light renders a cube map of `mapSize/2` per face with a single comparison tap. Directional texel size is `2·sceneRadius/mapSize` (softness ~1 texel), there is no cascade split and no PCSS. **glTF 2.0** via `RendrixScene.loadGltf(host, 'file.glb'|.gltf, {camera, lights, shadows})`: static triangle meshes, node hierarchy (world matrices), `pbrMetallicRoughness` factors, `baseColorTexture` (data: or bufferView PNG/JPEG), `emissiveFactor`, `alphaMode: BLEND` and `doubleSided`; buffers must be embedded (`data:` URI) or in the GLB chunk. No skinning, morph targets, animation, glTF cameras/lights, sparse accessors, Draco/meshopt/KTX2 or external `.bin`. Material: `base_color`/`metal`/`rough`/`emissive`/`cull`/`textureId`; `material.color[3] < 1` alpha-blends with back-to-front sorting; per-scene/per-mesh dynamic uniform slots. Desc: `camera{ fovY,near,far,position,lookAt }`, `meshes[{ geo{ kind:"box"|"plane"|"sphere"|"tris",size|verts|uvs }, material{…}, transform{ pos,rotEulerDeg,scale }|matrix, instances }]`, `lights[{ kind:"dir"|"ambient"|"point",… }]`, `shadows`, `background`. `RendrixScene.setTexture(id, rgba, w, h)` stages an RGBA texture for `material.textureId`. Still ❌: skeletal animation, morph targets, glTF animation, IBL probes, area lights, cascaded shadows, real WebGL shaders/framebuffers/`drawElements`, `webgpu` context — unsupported WebGL calls log `console.warn` and no-op (never crash) |
 | Dedicated Workers, Service Workers | 🟡/❌ | Dedicated `Worker` ✅: isolated `JsRuntime` per thread, `postMessage`/`onmessage`, binary/`structuredClone` payloads, error events, `terminate()`/`close()`, timers/console (data: `fetch` only), 16-msg/frame pump cap, 500 ms bounded shutdown. No `SharedArrayBuffer`, no DOM/window access, no nested workers, `transfer` is cloned. Service Workers ❌ |
 | `Notification` | 🟡 | Needs `permissions.notifications`. Desktop shells report `granted` without a prompt; browsers and bundled macOS/iOS applications can report `default` until `requestPermission()` is answered. Constructor, `tag` replacement, `close()`, the prompt flow and `show`/`click`/`close`/`error` events are tested against the headless backend. Backends: Windows toasts, `org.freedesktop.Notifications` (Linux/BSD), `UNUserNotificationCenter` (macOS/iOS; unbundled macOS programs use `osascript` and report no `click`/`close`) and the page's `Notification` (web). None has been run to show a real notification; the macOS, Linux, iOS and web ones are only type-checked. `icon` accepts bundled assets and `data:` URLs (ignored on macOS/iOS). No actions or service-worker notifications. Android ❌ |
 | `XMLHttpRequest` | 🟡 | XHR 2.0 on the same host request as `fetch`, so `permissions.network`, `data:` URLs and bundled asset paths behave identically: `open`/`send`/`setRequestHeader`/`getResponseHeader`/`getAllResponseHeaders`/`abort`/`overrideMimeType`, `readyState` 0→1→2→3→4 with `readystatechange` and the `loadstart`/`progress`/`load`/`error`/`abort`/`timeout`/`loadend` sequence (plus `xhr.upload` events when a body is sent), `responseType` `""`/`text`/`json`/`arraybuffer`/`blob`, `status`/`statusText`/`responseURL`/`responseXML` (null). Forbidden request headers are dropped as a browser drops them. Gaps: `open(..., false)` throws `NotSupportedError` (a synchronous request would stall the frame loop), the transport buffers so states 2 and 3 arrive with the body (no streaming `progress` deltas), `responseType = "document"` is ignored, and XHR is not defined inside dedicated workers (as before) |
-| IndexedDB, Geolocation | ❌ | Not defined |
+| IndexedDB (subset), Geolocation | 🟡/❌ | `indexedDB` subset backed by SQLite (`open`, `createObjectStore`, `deleteObjectStore`, `transaction`, `put`/`get`/`delete`/`clear`/`getAll`/`getAllKeys`/`count`, `onupgradeneeded`); no secondary indexes or cursors yet. Geolocation ❌ |
 | `<audio>` (media element API) | 🟡 | `HTMLAudioElement`, and the media half of `HTMLVideoElement`, decode and play WAV, FLAC, Ogg Vorbis, MP3 and AAC-in-MP4 through the new `rendrix-media` crate (pure-Rust decoding via symphonia 0.5, MPL-2.0). `src` takes a bundled asset path, a `data:` URL or an `http(s)` URL (the last under `permissions.network`; bundled assets and `data:` URLs need no permission). Properties: `src`/`currentSrc`, `play()` (rejects with `NotSupportedError` when the resource cannot play), `pause()`, `load()`, `currentTime` (read and seek), `duration`, `volume`/`muted`/`loop`, `paused`, `ended`, `readyState`, `networkState`, `error` (`MediaError.code`), `canPlayType`, `preload`/`autoplay`/`controls` (reflected only). Events: `loadstart`, `loadedmetadata`, `canplay`, `canplaythrough`, `play`, `pause`, `timeupdate`, `seeking`, `seeked`, `ended`, `error`. **The clock is the output device's consumed-frame count**, not a timer, so `currentTime` is monotonic while playing and lands exactly on a seek target; tests drive it through an in-memory sink and never open a device. Output is WASAPI/CoreAudio/ALSA through cpal on Windows, macOS and Linux desktop; Android, iOS and the web target build and run the clock but make no sound yet (a `play()` there reports an actionable `error`). Every claimed format (WAV, MP3, AAC-in-MP4, FLAC, Ogg Vorbis) has a committed fixture and a decode/duration/seek test. Approximations: no native controls widget; `play()` settles on request rather than on the first rendered frame; `timeupdate` every 0.25 s of media time; a seek is sample-accurate for PCM/WAV and packet-trimmed for other containers; sample-rate conversion to the device rate is linear interpolation with no anti-aliasing filter; `volume` is applied by the output stage, so a muted element still advances its clock |
-| `<video>` (pictures) | 🟡 | H.264 in a progressive MP4 decodes to pictures on Windows, macOS and Linux: OpenH264 (Cisco's decoder, built from source, BSD-2-Clause) behind the `h264` feature of `rendrix-media`, with `mp4parse` (MPL-2.0) demuxing the container. `videoWidth`/`videoHeight` and `duration` come from the video track, a picture is the newest frame due at the playback clock, and `currentTime = t` seeks to the nearest keyframe at or before `t` and rolls forward to the picture playing at `t`. A decoded frame becomes a GPU texture keyed by the element and paints through the same quad as `<img>` (intrinsic size from the frame, `object-fit`, border radii, clips, opacity); a new frame repaints without re-solving layout (measured at 1280×720: ~3 µs median paint per picture, first picture ~+25 µs for its one layout). A file with no audio track plays against a silent stream. Real-world files: B-frames are reordered through the `ctts` composition offsets (a seek compares pixel-identical with sequential playback), rotation metadata in the `tkhd` matrix is applied so portrait clips play upright and `videoWidth`/`videoHeight` are the displayed size, and a non-square sample aspect ratio is recovered from `tkhd`'s stated presentation size and resampled to square pixels. Each of those three has a committed ffmpeg-encoded fixture and a regression test. Known gaps: progressive MP4 only — no fragmented MP4, HLS, VP9/AV1/WebM, subtitles, edit lists, mirrored track matrices, or multiple video tracks; Android, iOS and the web target have no decoder yet (`<video>` there plays audio only and `videoWidth` stays `0`); no audio/video sync adjustment beyond the shared clock |
+| `<video>` (pictures) | 🟡 | H.264 in a progressive MP4 decodes to pictures on Windows, macOS and Linux: OpenH264 (Cisco's decoder, built from source, BSD-2-Clause) behind the `h264` feature of `rendrix-media`, with `mp4parse` (MPL-2.0) demuxing the container. `videoWidth`/`videoHeight` and `duration` come from the video track, a picture is the newest frame due at the playback clock, and `currentTime = t` seeks to the nearest keyframe at or before `t` and rolls forward to the picture playing at `t`. A decoded frame becomes a GPU texture keyed by the element and paints through the same quad as `<img>` (intrinsic size from the frame, `object-fit`, border radii, clips, opacity); a new frame repaints without re-solving layout (measured at 1280×720: ~3 µs median paint per picture, first picture ~+25 µs for its one layout). A file with no audio track plays against a silent stream. Real-world files: B-frames are reordered through the `ctts` composition offsets (a seek compares pixel-identical with sequential playback), rotation metadata in the `tkhd` matrix is applied so portrait clips play upright and `videoWidth`/`videoHeight` are the displayed size, and a non-square sample aspect ratio is recovered from `tkhd`'s stated presentation size and resampled to square pixels. Each of those three has a committed ffmpeg-encoded fixture and a regression test. Known gaps: progressive MP4 only — no fragmented MP4, HLS, VP9/AV1/WebM, edit lists, mirrored track matrices, or multiple video tracks; WebVTT/SRT subtitle parsing and audio waveform analysis exist at the `rendrix-media` crate level; Android, iOS and the web target have no decoder yet (`<video>` there plays audio only and `videoWidth` stays `0`); no audio/video sync adjustment beyond the shared clock |
 | Drag and drop | 🟡 | Native OS file drops deliver `dragenter`/`dragover`/`drop`/`dragleave` with a `DataTransfer` whose `files` carry `name` + Rendrix-extension `path` (read bytes only via `rendrix.fs` with permission). No draggable-element DnD, no `dragstart` synthesis from script yet |
 | `matchMedia` refinement | 🟡 | `prefers-reduced-motion` and `prefers-contrast` are answered on all native targets from `RENDRIX_REDUCED_MOTION=1` / `RENDRIX_CONTRAST_MORE=1`; real per-OS preference queries are not implemented on any platform yet |
-| `rendrix` module: `window`, `clipboard`, `quit`, `fs`, `dialog`, `shell`, `update`, `store` | ✅ | `fs` is limited to directories listed in `permissions.fs_read`/`fs_write`; `store` reports `localStorage` usage against its quota; `dialog`/`shell`/`update` documented below |
+| `rendrix` module | ✅/🟡 | `version`, `quit`, `window` (expanded desktop controls), `clipboard`, `store` (now also a named export), `fs` (binary, atomic, stat, chmod, flock, mmap, streaming, watching, checksums, dirSize, walkDir, trash, gzip, zip/tar), `dialog`, `shell`, `update`, `globalShortcut`, `tray`, `sys`, `env`, `process`, `ipc`, `app`, `db` (async SQLite), `kv`, `preferences`, `credentials`, `net`, `http`, `ws`, `mobile` (truthful capability reporting), `security`, `permissions`, `runtime`, `features`. See [SAFETY.md](safety.md) for permission gates |
 
 ## Measured performance (M0 harness)
 
@@ -1061,6 +1356,7 @@ wasm stub) and `rendrix-web`. Native-only code in `rendrix-js/src/host.rs` (`std
 | JavaScript engine | 🟡 | The browser's own engine, not QuickJS: `BrowserEngine` (`rendrix-web/src/engine.rs`) routes `__native(op, ...args)` to the same `DomHost`, runs the same prelude, and forwards console output to the page. No bundling of an engine in the wasm binary; browser JIT performance |
 | ES modules | 🟡 | Each bundle module becomes a Blob URL with static specifiers rewritten post-order to dependency URLs, so the browser loader does linking, TLA and live bindings. Literal and computed `import()` go through `__rendrix_dynImport`, resolved against the bundle map at call time; unknown specifiers reject. **Static import cycles cannot be expressed with Blob URLs and are reported as errors** — keep the module graph acyclic for the web target. `boot` (`DOMContentLoaded`/`load`) is deferred until the module queue is idle, as in a page |
 | Tasks and microtasks | 🟡 | Microtasks cannot be drained on demand (`run_jobs` is a no-op; promise jobs run when control returns to the worker event loop). The frame loop still settles several extra frames after input so queued jobs land. **No execution-budget interrupt**: a runaway script hangs the worker (the page stays alive), whereas native QuickJS is preempted after 5 s/task |
+| Canvas 2D on the GPU, WebGPU, `rendrix.gfx` | ❌ | Canvas 2D is drawn in software here. `navigator.gpu` is not exposed to the application and `gfx.supported` is `false` |
 | Rendering | 🟡 | wgpu `BROWSER_WEBGPU \| GL` on the transferred `OffscreenCanvas`, with downlevel WebGL2 limits requested where WebGPU is missing. Instance creation probes for a *usable* WebGPU adapter (`new_instance_with_webgpu_detection`): a bare `Instance::new` locks onto the WebGPU-only path from `navigator.gpu` alone, which headless Chromium (SwiftShader) exposes without being able to create an adapter. A manually reported headless Chromium 153 run was green (10 checks: mount, rAF frames, in-app clicks, storage, dialog rejection, WS error event) with SwiftShader WebGPU flags (`--enable-unsafe-swiftshader --in-process-gpu --disable-gpu-sandbox`); no automated browser driver test is checked into this repository, and real-GPU runs are untested. When the device has no storage buffers, the renderer now uses a uniform-backed 48-instance array with chunked draws and a uniform polygon buffer instead of SSBOs; a native pixel test under `downlevel_webgl2_defaults()` is identical to the WebGPU path, and the native single-storage-buffer path is unchanged. A real no-WebGPU browser run is still unrecorded, so treat this target as unverified on such browsers |
 | Input and environment | ✅ | Pointer/touch/wheel, keys, IME composition, text commit, paste, resize/DPR, focus, safe area, keyboard height, `prefers-color-scheme`, `maxTouchPoints`, gamepads (polled on the page — the Gamepad API is main-thread only) are forwarded by `rendrix-web.js`. `WebApp::eval` evaluates expressions in the app for diagnostics/tests |
 | `fetch` | ✅ | Browser `fetch` behind the host HTTP hook (forbidden headers are dropped by the browser); `data:` and bundle-relative URLs as on native |
@@ -1119,32 +1415,28 @@ capability checks. It is not a sandbox for hostile code.** Only run applications
 
 | Capability | Default | How it is enforced |
 |---|---|---|
-| Network (`fetch` to `http(s)`) | **denied** | `permissions.network` in `rendrix.json`; otherwise `fetch` rejects with a `TypeError`. There is no per-host allow-list for `fetch`. WebSocket has one hardcoded exception: loopback (`localhost`, `127.0.0.1`, `::1`) is always allowed, even when `permissions.network` is false. |
-| File reads | **denied** | Only through `rendrix.fs`; paths are canonicalised and must lie inside a directory listed in `permissions.fs_read`. Plain Web APIs cannot touch the filesystem. |
-| File writes | **denied** | Same, with `permissions.fs_write`. |
+| Network (`fetch`, `EventSource`, TCP/UDP, DNS) | **denied** | `permissions.network` in `rendrix.json`. When `permissions.network_allowlist` is non-empty, outbound hosts must match an exact host or `*.suffix` wildcard (otherwise rejected). WebSocket loopback (`localhost`, `127.0.0.1`, `::1`) remains allowed for local tests. |
+| Network servers (`rendrix.net.createServer`, `http`, `ws`) | **denied** | Requires `permissions.network_server: true`. |
+| File reads / writes (`rendrix.fs`) | **denied** | Paths are canonicalised and checked against `permissions.fs_read`/`fs_write`; dangling symlinks are rejected. ZIP/TAR extraction also rejects `..` traversal, absolute paths, drive prefixes, link entries, and payloads exceeding archive size limits. |
+| Process spawning (`rendrix.process.spawn`) | **denied** | Requires `permissions.process: true` and passes argv directly with no shell. Optional `permissions.process_allowlist` restricts executable names/paths; `cwd` must lie inside `permissions.fs_read`. |
+| Environment variables (`rendrix.env`) | **denied** | Scoped by `permissions.env_read` and `permissions.env_write` allowlists (`["*"]` grants all). |
+| External SQLite databases (`rendrix.db.open`) | **denied** | `:memory:` and app-private KV/IndexedDB storage are permitted; filesystem database paths and backups require `permissions.db: true` plus `permissions.fs_read`/`fs_write` containment. |
+| OS keychain (`rendrix.credentials`) | **denied** | Requires `permissions.keychain: true`. Reports unsupported honestly when no platform keychain backend is available. |
+| Startup / protocol / file-association registration | **denied** | Requires `permissions.background_service: true`. |
+| Screen / media capture flags | **denied** | `permissions.screen_capture` and `permissions.media_capture` default to `false`. |
 | Relative `fetch`, images, fonts, stylesheets | bundled assets only | `DirAssets` and bundle assets reject `..` segments. |
-| General process spawning, native add-ons, Node/Bun APIs | **do not exist** | There is no general script-facing spawn/add-on API. Two narrow host operations do reach the OS: `rendrix.update.install(path)` re-launches the current executable via `std::process::Command::spawn()`, and `rendrix.shell.openExternal()` asks the OS to open a URL. Neither accepts an arbitrary command. |
 | Remote script/module loading | **do not exist** | The build refuses `http(s):`/`node:` imports; the module loader only reads the bundle. |
+| Runtime permission narrowing & auditing | enabled | `rendrix.permissions.revoke(name)` narrows live permissions (never escalates). `rendrix audit` scans manifests and sources for overbroad permissions, `eval`, insecure `http://`, and possible hardcoded secrets. |
 
-Covered by tests: `filesystem_access_is_permission_gated` (reads, writes, denied paths, denied network),
-bundle trailer/format validation, and build-time rejection of Node built-ins and CommonJS.
+Covered by tests: `filesystem_access_is_permission_gated`, `expansion.rs` (`fs_sys_db_kv_idb_permissions_and_window_commands`, `web_platform_streams_compression_channels_urlpattern_and_crypto`, `devtools_exposes_diagnostics_resources_memory_and_permissions`), `crypto_ext::tests`, `fs_ext::tests`, `sys::tests`, `net::tests`, `db::tests`, and `packages/cli/test/platform-expansion.test.mjs`.
 
 ## What is not enforced
 
-* The execution budget is a liveness guard, not a sandbox: native QuickJS interrupts a task after 5 s and
-  reports it as an error, and memory is capped at 1 GiB with a 2 MiB stack. Workers are separate JS
-  contexts but run in the same process. On the experimental wasm target there is no execution-budget
-  interrupt, so a runaway script hangs the worker (the page stays alive).
-* QuickJS and native crates are not hardened against malicious inputs; treat untrusted images, fonts and
-  HTML as a risk.
-* Scripts can read the whole bundle and their own `localStorage` (one SQLite database per app in the
-  user data directory; on the web target, the page's origin-wide `localStorage`/`sessionStorage`, shared
-  with anything else served from that origin). Nothing is encrypted, and any process running as the user
-  can read it.
-* A bundle appended to an executable is not integrity-checked by the runtime. Signing helpers are wired
-  (`rendrix package --sign`, `--manifest`, `--manifest-key`, `--publish-url`, `--installer nsis`), but
-  packages are unsigned by default and no signed macOS/Linux install has been run or recorded.
-* `crypto.getRandomValues` uses the OS CSPRNG. `crypto.subtle.digest` (SHA-1/256/384/512) is available; the rest of `SubtleCrypto` does not exist.
+* The execution budget is a liveness guard, not a sandbox: native QuickJS interrupts a task after 5 s (configurable via `permissions.max_execution_ms`) and reports it as an error, and memory is capped at 1 GiB (configurable via `permissions.max_memory_mb`) with a 2 MiB stack. Workers are separate JS contexts in the same process. On the experimental wasm target there is no execution-budget interrupt.
+* QuickJS and native crates are not hardened against malicious inputs; treat untrusted images, fonts, archives, and HTML as a risk.
+* Scripts can read the whole bundle and their own `localStorage`/KV databases (unencrypted SQLite files in the user data directory by default; use `rendrix.kv.encrypt`/`decrypt` for AES-256-GCM + PBKDF2 authenticated records).
+* A bundle appended to an executable is not automatically signature-verified at launch. Signing helpers and `rendrix verify <exe>` (trailer + SHA-256 check) plus `rendrix.security.verifyEd25519` are available for opt-in verification.
+* `crypto.getRandomValues` uses the OS CSPRNG via bulk `ring`/`getrandom` calls. `SubtleCrypto` supports `digest` (SHA-1/256/384/512), `AES-GCM` (128/256), `HMAC`, `ECDSA` (`P-256`/`P-384`), `Ed25519`, `PBKDF2`, and `HKDF`; static `ECDH` and RSA key operations remain unsupported and reject explicitly.
 
 ## Reporting
 

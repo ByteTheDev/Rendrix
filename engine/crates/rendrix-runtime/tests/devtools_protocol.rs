@@ -387,6 +387,30 @@ fn cdp_runtime_dom_css_input_page_overlay_and_rendrix_extensions() {
 }
 
 #[test]
+fn graphics_are_measured_only_while_someone_asks() {
+    if rendrix_gfx::GpuContext::headless().is_err() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = thread::spawn(move || {
+        let mut h = rendrix_runtime::headless::Headless::new(&test_bundle(), (200, 200), 1.0).unwrap();
+        tx.send(h.enable_devtools_server(0).unwrap()).unwrap();
+        h.serve_devtools();
+    });
+    let mut c = Client::connect(rx.recv().unwrap());
+    let g = c.call("Rendrix.getGraphics", json!({}))["result"].clone();
+    assert!(g["adapter"]["backend"].is_string() && g["memory"]["budget"].as_u64().unwrap() > 0, "{g}");
+    assert!(g["frame"].is_null(), "nothing is measured before somebody asks");
+    c.call("Page.captureScreenshot", json!({}));
+    let g = c.call("Rendrix.getGraphics", json!({ "measure": false }))["result"].clone();
+    assert!(g["frame"]["draws"].as_u64().unwrap() >= 1 && g["frame"]["passes"].as_u64().unwrap() >= 1, "{g}");
+    c.call("Page.captureScreenshot", json!({}));
+    assert!(c.call("Rendrix.getGraphics", json!({ "measure": false }))["result"]["frame"].is_null());
+    c.call("Rendrix.close", json!({}));
+    app.join().unwrap();
+}
+
+#[test]
 fn fragmented_websocket_text_frame_reassembles() {
     let (port, stop, handle) = spawn_session_server(test_bundle());
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();

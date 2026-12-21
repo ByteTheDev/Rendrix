@@ -9,7 +9,7 @@ No browser parity is claimed.
 Run it: `node scripts/wpt.mjs` (needs a built runtime: `npm run runtime`).
 History: `scripts/wpt-history.json` (appended per run, last 50 kept).
 
-## Latest recorded run (2026-12-09, `99f9b9d`, runtime built 2026-12-09 22:52Z): 17/18 (94.4%)
+## Latest recorded run (2026-12-21, `feaab58a` + local changes, runtime built 2026-12-21 18:05Z): 17/18 (94.4%)
 
 |  | Case | Checks |
 |---|---|---|
@@ -32,9 +32,10 @@ History: `scripts/wpt-history.json` (appended per run, last 50 kept).
 | ✅ | table-layout-fixed | 3/3 |
 | ✅ | float-side-by-side | 3/3 |
 
-## Recorded runs (up to 12 most recent; currently 2)
+## Recorded runs (up to 12 most recent; currently 3)
 
 | Date | Pass |
 |---|---|
+| 2026-12-21 | 17/18 (94.4%) |
 | 2026-12-09 | 17/18 (94.4%) |
 | 2026-11-15 | 15/15 (100.0%) |

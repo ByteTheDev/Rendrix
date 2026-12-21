@@ -65,7 +65,15 @@ jobs:
           # do almost nothing (a date picker, a canvas gradient). Two threads keeps each test
           # inside its budget; nothing else in the shard is affected.
           if [ "${{ matrix.shard }}" = "dom" ]; then
-            cargo test --manifest-path engine/Cargo.toml -p rendrix-js -p rendrix-runtime -- --test-threads=2
+            if [ "${{ runner.os }}" = "Linux" ]; then
+              cargo test --manifest-path engine/Cargo.toml -p rendrix-js -- --test-threads=2
+              # rendrix-runtime's graphics, platform, session and devtools tests create fresh wgpu
+              # instances/devices; on Linux's headless software drivers (lavapipe/X11) concurrent
+              # device creation intermittently segfaults the test binary, just like rendrix-gfx above.
+              cargo test --manifest-path engine/Cargo.toml -p rendrix-runtime -- --test-threads=1
+            else
+              cargo test --manifest-path engine/Cargo.toml -p rendrix-js -p rendrix-runtime -- --test-threads=2
+            fi
           fi
 
   runtime:

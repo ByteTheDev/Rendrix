@@ -13,6 +13,7 @@ impl Lifetime {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Token(Weak<()>);
 
 impl Token {

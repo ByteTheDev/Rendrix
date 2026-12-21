@@ -92,30 +92,19 @@ impl Shot {
 fn render_session_rgba(session: &mut Session, renderer: &mut Renderer, size: (u32, u32), scale: f32) -> Vec<u8> {
     let (w, h) = ((size.0 as f32 * scale).round() as u32, (size.1 as f32 * scale).round() as u32);
     let engine = session.engine.borrow();
-    for id in engine.take_retired_images() {
-        renderer.free_image(id);
-    }
-    for img in engine.take_image_uploads() {
-        renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
-    }
-    for frame in engine.take_video_uploads() {
-        renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
-    }
-    // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
-    for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
-        if up.rgba.is_empty() {
-            renderer.remove_canvas(up.node);
-            continue;
-        }
-        match up.dirty {
-            Some(r) if r[2] * r[3] * 2 < up.width * up.height => {
-                renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r)
-            }
-            _ => renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
-        }
-    }
+    rendrix_js::canvas_ops::flush_uploads(&engine, renderer);
     let mut text = engine.text_borrow();
-    renderer.render_to_rgba(engine.display_list(), &mut text, (w, h), scale)
+    let rgba = renderer.render_to_rgba(engine.display_list(), &mut text, (w, h), scale);
+    drop(text);
+    drop(engine);
+    session.observe(renderer);
+    rgba
+}
+
+fn gpu_target() -> Result<(GpuContext, Renderer), String> {
+    let ctx = GpuContext::headless()?;
+    let renderer = Renderer::new(ctx.device.clone(), ctx.queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
+    Ok((ctx, renderer))
 }
 
 impl Headless {
@@ -129,15 +118,10 @@ impl Headless {
     pub fn new(bundle: &AppBundle, size: (u32, u32), scale: f32) -> Result<Headless, String> {
         let gpu = std::thread::Builder::new()
             .name("rendrix-gpu-init".into())
-            .spawn(|| -> Result<(String, Renderer), String> {
-                let ctx = GpuContext::headless()?;
-                let adapter = ctx.adapter_name();
-                let renderer = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
-                Ok((adapter, renderer))
-            })
+            .spawn(|| -> Result<(GpuContext, Renderer), String> { gpu_target() })
             .expect("GPU init thread");
         // CPU-only session construction overlaps the GPU init above.
-        let session = match Session::new(bundle, Box::new(MemoryClipboard::default()), (size.0 as f32, size.1 as f32, scale)) {
+        let mut session = match Session::new(bundle, Box::new(MemoryClipboard::default()), (size.0 as f32, size.1 as f32, scale)) {
             Ok(s) => s,
             Err(e) => {
                 // Don't leak a running init thread on the error path.
@@ -145,16 +129,13 @@ impl Headless {
                 return Err(e);
             }
         };
-        let (adapter, renderer) = match gpu.join() {
+        let (ctx, renderer) = match gpu.join() {
             Ok(Ok(pair)) => pair,
             // The thread died (never expected): redo the init synchronously.
-            _ => {
-                let ctx = GpuContext::headless()?;
-                let adapter = ctx.adapter_name();
-                let renderer = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
-                (adapter, renderer)
-            }
+            _ => gpu_target()?,
         };
+        let adapter = ctx.adapter_name();
+        session.js.attach_gpu(ctx);
         Ok(Headless {
             session,
             devtools: None,
@@ -227,12 +208,24 @@ impl Headless {
 
     /// One frame, ticking the overlay first so its DOM changes land in the frame being drawn.
     fn frame(&mut self) -> FrameInfo {
+        self.recover_gpu();
         #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
         self.poll_devtools();
         if let Some(d) = self.devtools.as_mut() {
             d.tick(&mut self.session);
         }
         self.session.frame()
+    }
+
+    /// Move to a new device when the driver lost the current one.
+    fn recover_gpu(&mut self) {
+        let lost = self.session.engine.borrow().gpu.as_ref().and_then(|g| g.health.lost());
+        let Some(reason) = lost else { return };
+        let Ok((ctx, renderer)) = gpu_target() else { return };
+        eprintln!("[rendrix] GPU device lost ({reason}); continuing on {}", ctx.adapter_name());
+        self.adapter = ctx.adapter_name();
+        self.renderer = renderer;
+        self.session.replace_gpu(ctx);
     }
 
     /// Run frames until the application is idle (no animation, no pending frame request) or `max` elapses.
@@ -299,25 +292,7 @@ impl Headless {
         let t = Instant::now();
         let view = self.target_view(w, h);
         let engine = self.session.engine.borrow();
-        for id in engine.take_retired_images() {
-            self.renderer.free_image(id);
-        }
-        for img in engine.take_image_uploads() {
-            self.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
-        }
-        for frame in engine.take_video_uploads() {
-            self.renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
-        }
-        // A3 canvas: create-or-refresh per-canvas GPU targets (partial re-upload).
-        for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
-            if up.rgba.is_empty() { self.renderer.remove_canvas(up.node); continue; }
-            match up.dirty {
-                Some(r) if r[2] * r[3] * 2 < up.width * up.height => {
-                    self.renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r)
-                }
-                _ => self.renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
-            }
-        }
+        rendrix_js::canvas_ops::flush_uploads(&engine, &mut self.renderer);
         let mut text = engine.text_borrow();
         self.renderer.render(engine.display_list(), &mut text, &view, (w, h), self.scale);
         let _ = self.renderer.device().poll(wgpu::PollType::Wait);
@@ -336,6 +311,11 @@ impl Headless {
             view_formats: &[],
         });
         tex.create_view(&Default::default())
+    }
+
+    /// Counters of the last GPU frame and the renderer's texture memory.
+    pub fn frame_stats(&self) -> (rendrix_gfx::renderer::FrameStats, u64) {
+        (self.renderer.frame_stats(), self.renderer.texture_bytes())
     }
 
     /// (instances, batches) of the last GPU frame.

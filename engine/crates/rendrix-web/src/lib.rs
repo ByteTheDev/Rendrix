@@ -256,25 +256,7 @@ impl WebApp {
         let view = frame.texture.create_view(&Default::default());
         {
             let engine = self.session.engine.borrow();
-            for id in engine.take_retired_images() {
-                self.renderer.free_image(id);
-            }
-            for img in engine.take_image_uploads() {
-                self.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
-            }
-            for frame in engine.take_video_uploads() {
-                self.renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
-            }
-            for up in rendrix_js::canvas_ops::take_canvas_uploads(&engine) {
-                if up.rgba.is_empty() {
-                    self.renderer.remove_canvas(up.node);
-                    continue;
-                }
-                match up.dirty {
-                    Some(r) if r[2] * r[3] * 2 < up.width * up.height => self.renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r),
-                    _ => self.renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
-                }
-            }
+            rendrix_js::canvas_ops::flush_uploads(&engine, &mut self.renderer);
             let mut text = engine.text_borrow();
             self.renderer.render(engine.display_list(), &mut text, &view, self.size, self.scale);
         }
