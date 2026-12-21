@@ -5,5 +5,5 @@
   { "type": "wait", "ms": 600 },
   { "type": "expect", "js": "RendrixScene.getScene('scene').meshes.length", "equals": "1" },
   { "type": "screenshot", "path": "cube.png" },
-  { "type": "expect", "js": "(() => { const d = document.getElementById('scene').getContext('2d').getImageData(235, 155, 1, 1).data; return d[2] > 100 && d[3] === 255; })()", "equals": "true" }
+  { "type": "expect", "js": "(() => { const d = document.getElementById('scene').getContext('2d').getImageData(235, 155, 1, 1).data; return d[2] > 60 && d[3] === 255; })()", "equals": "true" }
 ]

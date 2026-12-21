@@ -9,6 +9,8 @@ import { index as docsIndex, readDoc, search } from '../src/docs.mjs';
 import { serve } from '../src/mcp.mjs';
 import { setup } from '../src/setup.mjs';
 import { build, check, clean, dev, doctor, init, pack, render, run, templateNames, themeNames, ui } from '../src/app/commands.mjs';
+import { infoCmd, inspectCmd, benchmarkCmd, profileCmd, testCmd, auditCmd, migrateCmd, upgradeCmd } from '../src/app/dx.mjs';
+import { generateSbom, generateLicenseReport, verifyPackage } from '../src/app/supply-chain.mjs';
 
 const require = createRequire(import.meta.url);
 const VERSION = require('../package.json').version;
@@ -28,14 +30,27 @@ Usage:
   rendrix render <page.html|dir> -o out.png|out.pdf|frames/ [--size WxH] [--scale S] [--frames N] [--frame-ms MS] [--script steps.json]
   render a page headlessly (PNG, PDF, or a PNG frame sequence for the /video pipeline)
   rendrix clean [dir]                               delete the project's dist/ and .rendrix/ folders
-  rendrix doctor [dir]                              verify the toolchain, GPU and runtime
+  rendrix info [dir] [--json]                       show runtime, host, project and config status
+  rendrix inspect <dir|app.rdxapp|exe> [--json]     inspect project, bundle or packaged executable
+  rendrix benchmark [items] [--json]                run the runtime pipeline benchmark
+  rendrix profile <dir|app.rdxapp> [--json]         profile headless startup and snapshot metrics
+  rendrix test [dir] [--json]                       run project tests with node --test
+  rendrix audit [dir] [--json]                      audit permissions and source code security
+  rendrix migrate [dir] [--json]                    check Electron / Node.js migration readiness
+  rendrix sbom [dir] [--json]                       emit a CycloneDX 1.5 SBOM (npm + Cargo.lock)
+  rendrix licenses [dir] [--json]                   report dependency licenses
+  rendrix verify <exe> [--json]                     verify packaged executable trailer and SHA-256
+  rendrix upgrade [--json]                          show upgrade guidance and version status
+  rendrix doctor [dir] [--json]                     verify the toolchain, GPU, runtime and project
   rendrix docs [page] [--search words] [--json]     read the documentation
   rendrix mcp                                       serve the documentation to agents (MCP over stdio)
   rendrix setup | mcp install [--client claude|cursor] [--yes]  add the MCP server to an AI client
   rendrix help | version                            (also --help, -h, --version)
 
-Permissions (rendrix.json "permissions"): network, fs_read, fs_write, notifications,
-  shortcuts, tray. Everything is denied unless listed; shortcuts and tray are desktop only.
+Permissions (rendrix.json "permissions"): network, network_allowlist, network_server, fs_read,
+  fs_write, notifications, shortcuts, tray, env_read, env_write, process, process_allowlist,
+  keychain, screen_capture, media_capture, background_service, db, max_execution_ms, max_memory_mb.
+  Everything is denied unless listed; shortcuts and tray are desktop only.
 
 Options (any command that takes [dir] defaults to the current directory):
   --target TRIPLE                                    package for another OS/arch (e.g. aarch64-apple-darwin,
@@ -131,7 +146,18 @@ async function main() {
     case 'package': await pack(dir, opts); return 0;
     case 'render': if (!opts._[0]) throw new BuildError('usage: rendrix render <page.html|dir> -o out.png|out.pdf|frames/'); await render(opts._[0], opts); return 0;
     case 'clean': await clean(dir); return 0;
-    case 'doctor': return doctor(dir);
+    case 'info': return infoCmd(dir, opts, VERSION);
+    case 'inspect': if (!opts._[0]) throw new BuildError('usage: rendrix inspect <dir|app.rdxapp|exe>'); return inspectCmd(opts._[0], opts);
+    case 'benchmark': return benchmarkCmd(dir, opts);
+    case 'profile': if (!opts._[0]) throw new BuildError('usage: rendrix profile <dir|app.rdxapp>'); return profileCmd(opts._[0], opts);
+    case 'test': return testCmd(dir, opts);
+    case 'audit': return auditCmd(dir, opts);
+    case 'migrate': return migrateCmd(dir, opts);
+    case 'sbom': console.log(JSON.stringify(await generateSbom(dir, { cliVersion: VERSION }), null, 2)); return 0;
+    case 'licenses': console.log(JSON.stringify(await generateLicenseReport(dir), null, 2)); return 0;
+    case 'verify': if (!opts._[0]) throw new BuildError('usage: rendrix verify <file>'); { const r = await verifyPackage(path.resolve(opts._[0])); console.log(JSON.stringify(r, null, 2)); return r.valid ? 0 : 1; }
+    case 'upgrade': return upgradeCmd(opts, VERSION);
+    case 'doctor': return doctor(dir, opts);
     case 'docs': return docs(opts);
     case 'setup': return setup(opts);
     case 'mcp':

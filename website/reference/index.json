@@ -109,6 +109,22 @@
       "file": "engine.md"
     },
     {
+      "id": "graphics",
+      "title": "Graphics architecture",
+      "group": "How it works",
+      "summary": "GPU ownership, Canvas 2D, layer cache, damage tracking and graphics DevTools.",
+      "sections": [
+        "One session, one device",
+        "Canvas 2D",
+        "Compositor",
+        "Resources and isolation",
+        "Losing the device",
+        "Looking at it",
+        "Platforms"
+      ],
+      "file": "graphics.md"
+    },
+    {
       "id": "javascript",
       "title": "JavaScript runtime and JSX",
       "group": "How it works",
@@ -132,6 +148,36 @@
         "3D scenes"
       ],
       "file": "native-api.md"
+    },
+    {
+      "id": "webgpu",
+      "title": "WebGPU",
+      "group": "Reference",
+      "summary": "navigator.gpu on native targets: what works, what does not, memory and device loss.",
+      "sections": [
+        "What works",
+        "Partial or unsupported",
+        "Memory and lifetime",
+        "Losing the device",
+        "Isolation"
+      ],
+      "file": "webgpu.md"
+    },
+    {
+      "id": "shaders",
+      "title": "Shaders on elements",
+      "group": "Reference",
+      "summary": "rendrix.gfx: WGSL effects on elements, and compute shaders.",
+      "sections": [
+        "What the function sees",
+        "Uniforms and textures",
+        "Errors",
+        "Animation and cost",
+        "Compute",
+        "Ownership",
+        "Limits"
+      ],
+      "file": "shaders.md"
     },
     {
       "id": "cli",

@@ -8,6 +8,7 @@ license.workspace = true
 doctest = false
 
 [dependencies]
+web-time = "1"
 rendrix-css.workspace = true
 rendrix-layout.workspace = true
 cosmic-text.workspace = true

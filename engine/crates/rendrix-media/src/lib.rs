@@ -14,10 +14,12 @@ pub mod decode;
 pub mod player;
 pub mod silence;
 pub mod sink;
+pub mod subtitles;
 pub mod video;
 #[cfg(feature = "h264")]
 mod video_h264;
 pub mod wav;
+pub mod waveform;
 
 #[cfg(feature = "h264")]
 mod mp4_fixture;
@@ -26,7 +28,9 @@ pub use decode::{AudioDecoder, AudioInfo, DecodeError};
 pub use player::{PlaybackError, Player};
 pub use silence::SilentAudio;
 pub use sink::{AudioSink, MemorySink, SinkError};
+pub use subtitles::{active_cues, parse_subtitles, SubtitleCue};
 pub use video::{VideoDecoder, VideoFrame, VideoInfo};
+pub use waveform::{analyze_waveform, probe_and_waveform, WaveformSummary};
 
 #[cfg(feature = "device")]
 pub use sink::open_device;

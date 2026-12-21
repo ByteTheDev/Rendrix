@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Rendrix shaders</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="src/main.ts"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Shaders on elements</h1>
+      <div id="sky" role="img" aria-label="Moving clouds"></div>
+      <div class="row">
+        <div class="card" id="ripple"><strong>Ripple</strong><p>Hover to disturb this card. It is still ordinary text.</p></div>
+        <div class="card" id="reveal"><strong>Dissolve</strong><p>The mask is a Canvas 2D drawing.</p></div>
+      </div>
+      <label class="row">Dissolve <input id="amount" type="range" min="0" max="100" value="60" /></label>
+      <p class="status" id="status">starting…</p>
+    </main>
+  </body>
+</html>

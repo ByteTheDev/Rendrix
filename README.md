@@ -51,8 +51,8 @@ npm test                              # Rust workspace + CLI tests
 npm run wpt                           # curated CSS layout conformance subset
 ```
 
-Create your own: `rendrix init my-app && cd my-app && rendrix dev` (`--template form`, `list-detail` or `3d`
-for other starting points). Designed starting points: `dashboard`, `notes`, `music`, `chat`, `kanban`,
+Create your own: `rendrix init my-app && cd my-app && rendrix dev` (`--template form`, `list-detail`, `3d`,
+`webgpu` or `shader-playground` for other starting points). Designed starting points: `dashboard`, `notes`, `music`, `chat`, `kanban`,
 `console` and `settings`. Each one uses a theme from the `rendrix/ui` design kit: graphite, paper, nocturne,
 studio, brutal, terminal or atelier, with bundled fonts. Add the kit to any project with
 `rendrix ui add --theme <name>`. See [Designing apps](packages/cli/docs/design.md). Ship it: `rendrix package` produces one
@@ -91,11 +91,14 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   unpacked to SFNT inside the engine. See the matrix for exact gaps.
 * **Rendering.** SDF rounded-rect/border/shadow shader, persistent glyph atlas, display list with culling,
   clipping and 2D transforms, a shared atlas that batches small images into one draw, offscreen compositing
-  layers (isolated group opacity, separable Gaussian blur, real backdrop-filter), high-DPI, Canvas 2D
-  (CPU-rasterized, GPU texture), SVG painting, and an experimental 3D scene API (`RendrixScene` plus a small
+  layers (isolated group opacity, separable Gaussian blur, real backdrop-filter) that are cached while unchanged,
+  high-DPI, GPU-drawn Canvas 2D with a CPU fallback, SVG painting, and an experimental 3D scene API (`RendrixScene` plus a small
   WebGL subset). On one Windows 11 / RTX 3060 machine, a 9,009-node page re-renders a hover in
   ~1–1.8 ms, a DOM mutation in ~4.4–8.4 ms, and resizes in ~8–10 ms across recorded runs
   ([measurements](docs/PERFORMANCE_AUDIT.md), single-machine observations).
+* **GPU access.** [WebGPU](docs/WEBGPU.md) through `navigator.gpu` and `canvas.getContext("webgpu")`, native
+  over wgpu, and [`rendrix.gfx`](docs/SHADERS.md): draw any element through a WGSL function, or run a compute shader on
+  typed arrays. New in 0.6.7 and run on one GPU so far (NVIDIA, Windows, Vulkan).
 * **Web APIs.** `fetch` (with a cookie jar and `FormData`), `WebSocket`, `URL`, `localStorage`,
   `AbortController`, `TextEncoder`/`Decoder`, `matchMedia`, `structuredClone`, `crypto.getRandomValues`
   and `crypto.subtle.digest`, `<audio>` playback (WAV, FLAC, Ogg Vorbis, MP3 and AAC-in-MP4 through a
@@ -110,7 +113,7 @@ CLI: `init`, `dev`, `build`, `run`, `check`, `package`, `render`, `doctor`. Deta
   the same engine in a browser Worker with the browser's own JS engine.
 
 Known gaps include manual screen-reader and macOS/Linux GPU-visible validation, a WebGL2 fallback run
-in a browser without WebGPU, Service Workers, IndexedDB and a WebGPU canvas context. Remaining CSS gaps
+in a browser without WebGPU, Service Workers, IndexedDB, and WebGPU in the web target and in workers. Remaining CSS gaps
 include percentage columns in auto-width tables, floats spanning containing blocks, rotated vertical
 glyph runs and mask sizing and positioning. See the [compatibility matrix](docs/COMPATIBILITY.md) for
 feature-level status and test evidence and the [roadmap](docs/ROADMAP.md) for verification priorities.
@@ -128,9 +131,12 @@ feature-level status and test evidence and the [roadmap](docs/ROADMAP.md) for ve
 | `examples/react-contacts/`, `examples/solid-contacts/`, `examples/vue-contacts/` | A list/detail/form app per adapter, each with a scripted headless walk-through |
 | `examples/app-counter/` | The milestone application and its scripted end-to-end test |
 | `examples/app-3d/` | 3D scene example |
+| `examples/webgpu/` | WebGPU triangle, compute-driven particles under DOM controls, several canvases on one device |
+| `examples/shaders/` | Procedural and post-processing shaders on elements, a canvas as a texture, a compute kernel |
+| `examples/canvas-2d/` | Up to 50,000 animated Canvas 2D shapes |
 | `website/` | Marketing site, in-page documentation tabs (synced from `docs/`) and the full documentation page (`documentation.html`, built from `packages/cli/docs/` by `node website/build-docs.mjs`) |
 | `video/` | Optional Remotion project that renders launch videos from the Render/frame-sequence pipeline (not part of the engine) |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [adapters](docs/ADAPTERS.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [mobile](docs/MOBILE.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [graphics](docs/GRAPHICS.md), [WebGPU](docs/WEBGPU.md), [shaders](docs/SHADERS.md), [adapters](docs/ADAPTERS.md), [compatibility](docs/COMPATIBILITY.md), [building](docs/BUILDING.md), [mobile](docs/MOBILE.md), [safety](docs/SAFETY.md), [performance](docs/PERFORMANCE_AUDIT.md), [binary size](docs/PERF_BINARY_SIZE.md), [roadmap](docs/ROADMAP.md), [accessibility plan](docs/ACCESSIBILITY_PLAN.md) |
 
 Earlier versions of this project compiled a static HTML subset to a native view tree and shipped an Electron
 compatibility layer. That direction was replaced; the old code remains in git history

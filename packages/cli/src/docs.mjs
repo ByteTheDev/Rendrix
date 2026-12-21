@@ -15,8 +15,11 @@ export const PAGES = [
   ['pipeline', 'How it works', 'TypeScript to bundle to executable, and hot reload.'],
   ['frame-loop', 'How it works', 'Input, events, one frame, and runtime limits.'],
   ['engine', 'How it works', 'Crates, DOM, CSS, layout, text and the GPU renderer.'],
+  ['graphics', 'How it works', 'GPU ownership, Canvas 2D, layer cache, damage tracking and graphics DevTools.'],
   ['javascript', 'How it works', 'QuickJS, the JSX runtime and which Web APIs exist.'],
   ['native-api', 'Reference', 'The rendrix module: window, files, dialogs, tray, updates, 3D.'],
+  ['webgpu', 'Reference', 'navigator.gpu on native targets: what works, what does not, memory and device loss.'],
+  ['shaders', 'Reference', 'rendrix.gfx: WGSL effects on elements, and compute shaders.'],
   ['cli', 'Reference', 'Commands, flags, targets, exit codes and environment variables.'],
   ['headless', 'Reference', 'Screenshots, scripted tests and the inspector.'],
   ['compatibility', 'Reference', 'Exactly what is supported, partial and missing.'],
@@ -26,7 +29,7 @@ export const PAGES = [
 ].map(([id, group, summary]) => ({ id, group, summary }));
 
 /** Pages copied from the repository's docs/ folder by website/build-docs.mjs. */
-export const MIRRORED = { compatibility: 'COMPATIBILITY.md', safety: 'SAFETY.md', mobile: 'MOBILE.md' };
+export const MIRRORED = { compatibility: 'COMPATIBILITY.md', safety: 'SAFETY.md', mobile: 'MOBILE.md', webgpu: 'WEBGPU.md', shaders: 'SHADERS.md', graphics: 'GRAPHICS.md' };
 
 export function readPage(id) {
   const page = PAGES.find(p => p.id === id);

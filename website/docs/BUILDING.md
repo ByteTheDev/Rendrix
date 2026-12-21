@@ -98,8 +98,12 @@ selects `"jsx": "react-jsx"` and `"jsxImportSource": "rendrix"`.
 `rendrix dev` rebuilds and hot-swaps changed modules into a fresh JS runtime on the **live DOM**. State
 preservation is script-cooperative: globals and DOM state survive when the script re-initialises them, and a
 failed update keeps the last-good tree with the error logged. Use `--no-hot` to restore restart-on-change.
-The optional `--inspect out.json` runtime flag dumps a DOM/style/layout/engine-stats snapshot; there is no
-overlay inspector UI yet.
+`--devtools` opens the overlay inspector in a running app (also under `rendrix dev --devtools`): F12 or
+Ctrl+Shift+I toggles a panel with an element picker, the box model, the computed style of the picked element
+and live engine statistics (frames, restyles, layouts, style/layout/paint micros, display items, node count,
+JS heap, console errors). Its numbers come from the same snapshot as `--inspect out.json`, which still dumps
+that snapshot to a file for headless runs; the overlay asks for one only while it is open, so a build that
+never enables it pays nothing.
 
 ## Verifying a build
 

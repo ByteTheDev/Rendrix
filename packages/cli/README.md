@@ -24,7 +24,7 @@ A dynamic deployment must include the adjacent hashed libraries.
 
 
 ```sh
-rendrix init my-app     # new project; --template app (default) | form | list-detail | 3d
+rendrix init my-app     # new project; --template app (default) | form | list-detail | 3d | webgpu | shader-playground
 rendrix dev             # build, open a native window, rebuild + restart on change
 rendrix build           # type-check + compile to dist/<name>.rdxapp
 rendrix run             # build and run once   (--headless --screenshot out.png --script steps.json --size WxH)
@@ -32,7 +32,7 @@ rendrix render page.html -o out.png   # headless page render: PNG, PDF (-o out.p
 rendrix check           # type-check only
 rendrix package         # standalone executable (needs a built runtime; see below)
 rendrix clean           # delete the project's dist/ and .rendrix/ folders
-rendrix doctor          # toolchain, GPU adapter and project checks
+rendrix doctor [--json] # toolchain, version, GPU/backend, WebGPU, platform, deps and project checks
 rendrix docs            # read the documentation (--search words, --json)
 rendrix mcp             # serve the documentation to AI agents (MCP over stdio)
 rendrix setup           # asks whether to add that MCP server to Claude Code or Cursor

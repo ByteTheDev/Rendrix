@@ -24,6 +24,8 @@ const POLL: Duration = Duration::from_millis(100);
 
 pub struct Devtools {
     next_poll: Instant,
+    /// Whether this panel asked the session to measure its frames.
+    measuring: bool,
 }
 
 impl Default for Devtools {
@@ -34,7 +36,7 @@ impl Default for Devtools {
 
 impl Devtools {
     pub fn new() -> Self {
-        Devtools { next_poll: Instant::now() }
+        Devtools { next_poll: Instant::now(), measuring: false }
     }
 
     /// Evaluate the overlay in one session's JS context. Every window owns its own context, so
@@ -53,6 +55,10 @@ impl Devtools {
         self.next_poll = now + POLL;
         // One cheap JS call; a session that never installed the overlay simply answers false.
         let open = matches!(session.js.eval("typeof __rendrixDevtools === 'object' && __rendrixDevtools.wants()"), Ok(Val::Bool(true)));
+        if self.measuring != open {
+            self.measuring = open;
+            session.measure_gpu = open;
+        }
         if !open {
             return false;
         }
@@ -62,7 +68,11 @@ impl Devtools {
     /// Push one snapshot regardless of the open state (used by `--devtools` headless runs and
     /// by tests to prove the feed path works).
     pub fn refresh(&mut self, session: &mut Session) -> Result<(), String> {
-        let json = serde_json::to_string(&inspector::snapshot(session)).map_err(|e| e.to_string())?;
+        let json = {
+            let mut v = inspector::snapshot(session);
+            v["graphics"] = inspector::graphics(session);
+            serde_json::to_string(&v)
+        }.map_err(|e| e.to_string())?;
         session.js.eval(&format!("__rendrixDevtools.feed({json})")).map_err(|e| e.to_string())?;
         Ok(())
     }

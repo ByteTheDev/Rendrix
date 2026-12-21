@@ -246,7 +246,7 @@ fn fs_main(v: VOut) -> @location(0) vec4<f32> {
     } else {
         // Image or colour glyph: premultiplied texel, rounded-rect masked, modulated by opacity.
         let d = sd_rrect(p - center, half, inst.radii);
-        out = texel * inst.c0.a * coverage(d, aa);
+        out = vec4<f32>(texel.rgb, max(texel.a, inst.extra.y)) * inst.c0.a * coverage(d, aa);
     }
     // Pointwise `filter` factors (exact for brightness/grayscale; blur is expanded into
     // offset instances on the CPU side). Applied in premultiplied space: alpha untouched.

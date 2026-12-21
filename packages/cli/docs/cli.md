@@ -4,7 +4,7 @@
 
 | Command | Does |
 |---|---|
-| `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
+| `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, `webgpu`, `shader-playground`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
 | `rendrix dev [dir] [--no-hot] [--devtools] [--devtools-port P]` | Build, open a window, rebuild on change. Runs until Ctrl+C. |
 | `rendrix build [dir] [--out file] [--no-typecheck] [--check-js]` | Write `dist/<name>.rdxapp`. |
 | `rendrix check [dir] [--check-js] [--strict]` | Type-check, then list CSS declarations the engine ignores (`file:line` and a fix). `--strict` makes those an error. |
@@ -15,7 +15,7 @@
 | `rendrix render <page.html\|dir> -o out.png\|out.pdf\|frames/` | Headless render of a page. Also `--size`, `--scale`, `--frames`, `--frame-ms`, `--script`. Default size 1280x720. No type-check. |
 | `rendrix package [dir]` | Standalone app. Options: `--out`, `--runtime`, `--target`, `--icon`, `--installer none\|nsis\|zip\|tarball`, `--sign`, `--manifest`, `--manifest-key`, `--publish-url`, `--app-version`. |
 | `rendrix clean [dir]` | Delete `dist/` and `.rendrix/` (only inside a project). |
-| `rendrix doctor [dir]` | Check Node, TypeScript, runtime, GPU and project. Non-zero exit on problems. |
+| `rendrix doctor [dir] [--json]` | Check Node, TypeScript, runtime and CLI version compatibility, GPU adapter/backend, native WebGPU availability, platform capabilities, system dependencies, and project config (including `tsconfig.json`), with remediation hints. `--json` prints a machine-readable report. Non-zero exit on errors. |
 | `rendrix docs [page] [--search words] [--json]` | Read these docs in the terminal. |
 | `rendrix mcp` | Serve these docs to agents over the Model Context Protocol (stdio). |
 | `rendrix setup` | Ask whether to add the MCP server to Claude Code or Cursor. `--yes` adds it to every one found. |

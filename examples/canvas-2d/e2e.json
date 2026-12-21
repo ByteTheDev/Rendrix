@@ -1,0 +1,6 @@
+[
+  { "type": "wait", "ms": 900 },
+  { "type": "expect", "js": "document.getElementById('status').textContent.endsWith('gpu')", "equals": "true" },
+  { "type": "screenshot", "path": "canvas-2d.png" },
+  { "type": "expect", "js": "document.getElementById('stage').getContext('2d').getImageData(2, 2, 1, 1).data.join()", "equals": "16,16,20,255" }
+]

@@ -34,6 +34,11 @@ pub use worker::WorkerBackend;
 const EVENTS_JS: &str = include_str!("prelude/events.js");
 const DOM_JS: &str = include_str!("prelude/dom.js");
 const WEB_JS: &str = include_str!("prelude/web.js");
+const PLATFORM_JS: &str = include_str!("prelude/platform.js");
+#[cfg(not(target_arch = "wasm32"))]
+const NATIVE_JS: &str = include_str!("prelude/native.js");
+#[cfg(target_arch = "wasm32")]
+const NATIVE_JS: &str = "";
 const JSX_RUNTIME_JS: &str = include_str!("prelude/jsx-runtime.js");
 /// CLDR subset behind `Intl` and the locale-aware `toLocale*`/`localeCompare` hooks. The web target
 /// runs this prelude inside a Web Worker, where the host already has a complete `Intl`, so the data
@@ -46,6 +51,12 @@ const LOCALE_DATA_JS: &str = "";
 const INTL_JS: &str = include_str!("prelude/intl.js");
 #[cfg(target_arch = "wasm32")]
 const INTL_JS: &str = "";
+
+/// `navigator.gpu` and `rendrix.gfx`; browsers keep their own.
+#[cfg(not(target_arch = "wasm32"))]
+const GPU_BOOT_JS: &str = include_str!("prelude/gpu-boot.js");
+#[cfg(target_arch = "wasm32")]
+const GPU_BOOT_JS: &str = "";
 
 /// What the platform layer should do next.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -114,14 +125,22 @@ impl JsRuntime {
         durable: bool,
         make_engine: impl FnOnce(Rc<RefCell<DomHost>>) -> Result<Box<dyn JsEngine>, JsError>,
     ) -> Result<JsRuntime, JsError> {
+        let task_budget = permissions
+            .max_execution_ms
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_TASK_BUDGET);
+        let mem_limit = permissions.max_memory_mb.map(|mb| mb.saturating_mul(1024 * 1024));
         let host = Rc::new(RefCell::new(DomHost::build(engine.clone(), app_name, permissions, durable)));
         let mut js: Box<dyn JsEngine> = make_engine(host.clone())?;
-        let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n{LOCALE_DATA_JS}\n{INTL_JS}\n}})(globalThis);");
+        if let Some(limit) = mem_limit {
+            js.set_memory_limit(limit);
+        }
+        let prelude = format!("(function(global){{'use strict';\nconst N = global.__native;\ndelete global.__native;\n{EVENTS_JS}\n{DOM_JS}\n{WEB_JS}\n{PLATFORM_JS}\n{NATIVE_JS}\n{LOCALE_DATA_JS}\n{INTL_JS}\n{GPU_BOOT_JS}\n}})(globalThis);");
         js.eval_script("rendrix:prelude", &prelude)?;
-        js.add_module("rendrix", "export default globalThis.rendrix; export const { version, quit, window, fs, clipboard, dialog, shell, update, globalShortcut, tray } = globalThis.rendrix;".to_string());
+        js.add_module("rendrix", "export default globalThis.rendrix; export const { version, quit, window, fs, clipboard, store, dialog, shell, update, globalShortcut, tray, sys, env, process, ipc, app, db, kv, preferences, credentials, net, http, ws, mobile, security, permissions, runtime, features, gfx } = globalThis.rendrix;".to_string());
         js.add_module("rendrix/jsx-runtime", JSX_RUNTIME_JS.to_string());
         js.add_module("rendrix/jsx-dev-runtime", JSX_RUNTIME_JS.to_string());
-        Ok(JsRuntime { engine, host, js, errors: Vec::new(), task_budget: DEFAULT_TASK_BUDGET, maps: HashMap::new(), workers: WorkerRegistry::new() })
+        Ok(JsRuntime { engine, host, js, errors: Vec::new(), task_budget, maps: HashMap::new(), workers: WorkerRegistry::new() })
     }
 
     /// Register a bundler-emitted source map for the module under `name`, so error stacks that
@@ -162,6 +181,14 @@ impl JsRuntime {
 
     pub fn engine_name(&self) -> &'static str {
         self.js.name()
+    }
+
+    pub fn memory_stats_json(&self) -> String {
+        self.js.memory_stats_json()
+    }
+
+    pub fn set_memory_limit(&mut self, bytes: usize) {
+        self.js.set_memory_limit(bytes);
     }
 
     pub fn add_module(&mut self, name: &str, source: String) {
@@ -311,6 +338,19 @@ impl JsRuntime {
 
     /// Run due timers and completed fetches. Call once per event-loop iteration.
     pub fn tick(&mut self) -> TickInfo {
+        let (do_gc, new_limit) = {
+            let mut h = self.host.borrow_mut();
+            let gc = std::mem::take(&mut h.pending_gc);
+            let lim = h.pending_memory_limit.take();
+            (gc, lim)
+        };
+        if let Some(bytes) = new_limit {
+            self.js.set_memory_limit(bytes);
+        }
+        if do_gc {
+            self.js.collect_garbage();
+        }
+        self.host.borrow_mut().cached_memory_stats = self.js.memory_stats_json();
         let now = self.host.borrow().now_ms();
         let due = self.host.borrow_mut().take_due_timers(now);
         for id in due {
@@ -357,7 +397,67 @@ impl JsRuntime {
             self.call("__rendrix_desktopEvent", vec![Val::Str(kind.into()), Val::Num(id as f64), Val::Str(detail)]);
             self.finish_task();
         }
+        self.poll_gpu();
         self.tick_info()
+    }
+
+    /// Settle finished `mapAsync` and `onSubmittedWorkDone` promises.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_gpu(&mut self) {
+        let done = {
+            let host = self.host.borrow();
+            let ctx = host.engine.borrow().gpu.clone();
+            let done = host.gpu.borrow_mut().poll(ctx.as_ref());
+            done
+        };
+        if !done.is_empty() {
+            let flat = done.into_iter().flat_map(|(t, ok)| [Val::Num(t as f64), Val::Bool(ok)]).collect();
+            self.call("__rendrix_gpuEvent", vec![Val::Str("done".into()), Val::List(flat)]);
+            self.finish_task();
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn poll_gpu(&mut self) {}
+
+    /// Draw this session with `ctx` from now on: accelerated canvases and `navigator.gpu` use it.
+    /// When it replaces a lost device, script hears about everything that went with the old one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_gpu(&mut self, ctx: rendrix_gfx::GpuContext) {
+        let (replaced, lost) = {
+            let mut e = self.engine.borrow_mut();
+            let lost = e.canvases.attach_gpu(ctx.clone());
+            let replaced = e.gpu.replace(ctx);
+            if !lost.is_empty() || replaced.is_some() {
+                e.doc.dirty.paint = true;
+            }
+            (replaced, lost)
+        };
+        let reason = replaced.map(|old| old.health.lost().unwrap_or_else(|| "the device was replaced".to_string()));
+        if reason.is_some() {
+            self.host.borrow().gpu.borrow_mut().reset();
+            self.engine.borrow_mut().clear_effects();
+        }
+        let mut args = vec![Val::Str("attached".into()), Val::List(lost.into_iter().map(|n| Val::Num(n as f64)).collect())];
+        args.extend(reason.map(Val::Str));
+        self.call("__rendrix_gpuEvent", args);
+        self.finish_task();
+    }
+
+    /// Put what the frame's scripts drew with WebGPU on the page.
+    pub fn present_gpu(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.host.borrow().gpu.borrow_mut().present(&self.engine.borrow());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn gpu_busy(&self) -> bool {
+        self.host.borrow().gpu.borrow().busy()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn gpu_busy(&self) -> bool {
+        false
     }
 
     pub fn tick_info(&self) -> TickInfo {
@@ -370,7 +470,7 @@ impl JsRuntime {
         TickInfo {
             wants_frame: h.raf_requested || !h.window_commands.is_empty() || !h.window_open_requests.is_empty() || !h.window_close_requests.is_empty(),
             next_timer_ms,
-            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || !h.ws_overflow.is_empty() || h.desktop_events_queued() || h.media.is_active(),
+            pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || !h.ws_overflow.is_empty() || h.desktop_events_queued() || h.media.is_active() || self.gpu_busy(),
         }
     }
 

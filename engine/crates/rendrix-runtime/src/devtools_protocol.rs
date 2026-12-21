@@ -759,6 +759,12 @@ impl DevtoolsServer {
             // ---- Rendrix extensions ----
             "Rendrix.getSnapshot" => Ok(inspector::snapshot(session)),
             "Rendrix.getStats" => Ok(compact_stats(session)),
+            // Frames are measured from the first call on; `{"measure": false}` stops it.
+            "Rendrix.getGraphics" => {
+                let graphics = inspector::graphics(session);
+                session.measure_gpu = params.get("measure").and_then(Value::as_bool).unwrap_or(true);
+                Ok(graphics)
+            }
             "Rendrix.overlay.open" => {
                 let d = self.ensure_overlay(session).map_err(runtime_err)?;
                 session.js.eval("__rendrixDevtools.open()").map_err(|e| runtime_err(e.to_string()))?;
@@ -809,6 +815,39 @@ impl DevtoolsServer {
             "Rendrix.close" => {
                 outcome.close_requested = true;
                 Ok(json!({ "ok": true }))
+            }
+            "Rendrix.getResourceStats" => Ok(session.js.host.borrow().resource_stats_json()),
+            "Rendrix.getMemoryStats" => Ok(serde_json::from_str::<Value>(&session.js.memory_stats_json()).unwrap_or(Value::Null)),
+            "Rendrix.getPermissions" => Ok(session.js.host.borrow().permissions.to_json()),
+            "Rendrix.getNetworkLog" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                { Ok(session.js.host.borrow().net_state.network_log()) }
+                #[cfg(target_arch = "wasm32")]
+                { Ok(json!({})) }
+            }
+            "Rendrix.getQueryLog" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                { Ok(session.js.host.borrow().db_state.query_log()) }
+                #[cfg(target_arch = "wasm32")]
+                { Ok(json!({})) }
+            }
+            "Rendrix.getDiagnosticsReport" => {
+                let host = session.js.host.borrow();
+                #[cfg(not(target_arch = "wasm32"))]
+                let (net, db) = (host.net_state.network_log(), host.db_state.query_log());
+                #[cfg(target_arch = "wasm32")]
+                let (net, db) = (json!({}), json!({}));
+                let res = host.resource_stats_json();
+                let perms = host.permissions.to_json();
+                drop(host);
+                Ok(json!({
+                    "snapshot": inspector::snapshot(session),
+                    "memory": serde_json::from_str::<Value>(&session.js.memory_stats_json()).unwrap_or(Value::Null),
+                    "resources": res,
+                    "permissions": perms,
+                    "network": net,
+                    "database": db,
+                }))
             }
 
             other => Err((-32601, format!("Method not found: {other}"))),
