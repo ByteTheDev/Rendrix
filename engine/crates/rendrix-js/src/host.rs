@@ -331,6 +331,9 @@ fn storage_dir(app_name: &str) -> Option<PathBuf> {
 }
 
 pub struct DomHost {
+    #[cfg(not(target_arch = "wasm32"))]
+    lifetime: crate::lifetime::Lifetime,
+    pub(crate) paths: RefCell<rendrix_gfx::canvas::PathStore>,
     pub engine: Rc<RefCell<Engine>>,
     start: Instant,
     pub timers: BTreeMap<u32, (f64, Option<f64>)>,
@@ -385,10 +388,12 @@ pub struct DomHost {
     /// Overflow for WebSocket events beyond `WS_MAX_PER_TICK`; oldest first.
     pub(crate) ws_overflow: VecDeque<FetchResult>,
     ws_cmds: HashMap<u32, Sender<WsCommand>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ws_owners: HashMap<u32, std::sync::Arc<crate::socket::SocketOwner>>,
     /// Files verified and staged by `start_update_download` in this session (canonical path -> SHA-256 hex).
     /// `update_install` refuses any path not present here so scripts cannot replace/exec/delete arbitrary files.
     #[cfg(not(target_arch = "wasm32"))]
-    staged_updates: std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, String>>>,
+    staged_updates: std::sync::Arc<StagedUpdates>,
     /// Session cookie jar: host → name → entry with value and optional expiry. No persistence,
     /// but `Max-Age`/`Expires` are honoured and expired cookies are dropped on access.
     cookie_jar: HashMap<String, HashMap<String, CookieEntry>>,
@@ -495,6 +500,19 @@ fn rect_val(r: Option<[f32; 4]>) -> Val {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct StagedUpdates(std::sync::Mutex<BTreeMap<PathBuf, String>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StagedUpdates {
+    fn drop(&mut self) {
+        for path in self.0.get_mut().unwrap_or_else(|e| e.into_inner()).keys() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl DomHost {
     pub fn new(engine: Rc<RefCell<Engine>>, app_name: &str, permissions: Permissions) -> DomHost {
         DomHost::build(engine, app_name, permissions, true)
@@ -528,6 +546,9 @@ impl DomHost {
             }
         }
         DomHost {
+            #[cfg(not(target_arch = "wasm32"))]
+            lifetime: Default::default(),
+            paths: RefCell::default(),
             engine,
             start: Instant::now(),
             timers: BTreeMap::new(),
@@ -566,7 +587,9 @@ impl DomHost {
             ws_overflow: VecDeque::new(),
             ws_cmds: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            staged_updates: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            ws_owners: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            staged_updates: Default::default(),
             cookie_jar: HashMap::new(),
             prefs_reduced_motion: detect_reduced_motion(),
             prefs_contrast_more: detect_contrast_more(),
@@ -938,6 +961,8 @@ impl DomHost {
         while let Ok(r) = self.fetch_rx.try_recv() {
             if r.status_text == TAG_WS_CLOSE || r.status_text == TAG_WS_ERROR {
                 self.ws_cmds.remove(&r.id);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.ws_owners.remove(&r.id);
             }
             let is_ws = matches!(r.status_text.as_str(), TAG_WS_OPEN | TAG_WS_MESSAGE | TAG_WS_CLOSE | TAG_WS_ERROR);
             if is_ws {
@@ -1046,7 +1071,10 @@ impl DomHost {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        let lifetime = self.lifetime.token();
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
+            if lifetime.cancelled() { return; }
             let mut req = ureq::request(&method, &url).timeout(std::time::Duration::from_secs(60));
             for (k, v) in &headers {
                 req = req.set(k, v);
@@ -1074,7 +1102,7 @@ impl DomHost {
                     }
                     let mut buf = Vec::new();
                     use std::io::Read;
-                    match r.into_reader().take(64 * 1024 * 1024).read_to_end(&mut buf) {
+                    match lifetime.reader(r.into_reader()).take(64 * 1024 * 1024).read_to_end(&mut buf) {
                         Ok(_) => FetchResult { id: fid, status, status_text: text, headers: hdrs, body: buf, error: None, releases_slot: true },
                         Err(e) => FetchResult { id: fid, status: 0, status_text: String::new(), headers: vec![], body: vec![], error: Some(e.to_string()), releases_slot: true },
                     }
@@ -1334,28 +1362,17 @@ impl DomHost {
         let tx = self.fetch_tx.clone();
         let (cmd_tx, cmd_rx) = channel::<WsCommand>();
         self.ws_cmds.insert(id, cmd_tx);
+        let owner = std::sync::Arc::default();
+        let handle = std::sync::Arc::downgrade(&owner);
+        self.ws_owners.insert(id, owner);
+        let network = self.permissions.network;
+        let lifetime = self.lifetime.token();
         std::thread::spawn(move || {
+            if lifetime.cancelled() { return; }
             let emit = |tag: &str, status: u16, body: Vec<u8>, releases_slot: bool| {
                 let _ = tx.send(FetchResult { id, status, status_text: tag.into(), headers: vec![], body, error: None, releases_slot });
             };
-            // Build the handshake request so subprotocols (and a synthetic origin) survive.
-            // `ClientRequestBuilder` generates the key/version/host framing; a raw `Request`
-            // would be passed through untouched and rejected by the server.
-            let uri: tungstenite::http::Uri = match url.parse() {
-                Ok(u) => u,
-                Err(e) => {
-                    emit(TAG_WS_ERROR, 1006, format!("invalid WebSocket URL: {e}").into_bytes(), true);
-                    return;
-                }
-            };
-            let mut builder = tungstenite::ClientRequestBuilder::new(uri);
-            for p in &protocols {
-                builder = builder.with_sub_protocol(p);
-            }
-            if let Some(o) = origin {
-                builder = builder.with_header("Origin", o);
-            }
-            let (mut socket, response) = match tungstenite::connect(builder) {
+            let (mut socket, negotiated) = match crate::socket::connect(handle, network, url, protocols, origin) {
                 Ok(pair) => pair,
                 Err(e) => {
                     emit(TAG_WS_ERROR, 1006, format!("WebSocket connect failed: {e}").into_bytes(), true);
@@ -1366,17 +1383,23 @@ impl DomHost {
             // blocking `read`. 50 ms keeps end-to-end latency well under a frame budget slice.
             match socket.get_mut() {
                 tungstenite::stream::MaybeTlsStream::Plain(s) => {
+                    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(5)));
                     let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(50)));
                 }
                 tungstenite::stream::MaybeTlsStream::Rustls(s) => {
+                    let _ = s.get_mut().set_write_timeout(Some(std::time::Duration::from_secs(5)));
                     let _ = s.get_mut().set_read_timeout(Some(std::time::Duration::from_millis(50)));
                 }
                 _ => {}
             }
-            let negotiated = response.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             emit(TAG_WS_OPEN, 0, negotiated.into_bytes(), false);
-            loop {
-                while let Ok(cmd) = cmd_rx.try_recv() {
+            while !lifetime.cancelled() {
+                loop {
+                    let cmd = match cmd_rx.try_recv() {
+                        Ok(cmd) => cmd,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    };
                     match cmd {
                         WsCommand::Send(data, is_text) => {
                             let msg = if is_text { tungstenite::Message::Text(String::from_utf8_lossy(&data).into_owned().into()) } else { tungstenite::Message::Binary(data.into()) };
@@ -1459,12 +1482,14 @@ impl DomHost {
         }
         self.pending_fetches += 1;
         let tx = self.fetch_tx.clone();
+        let lifetime = self.lifetime.token();
         std::thread::spawn(move || {
+            if lifetime.cancelled() { return; }
             let body = match ureq::get(&feed_url).timeout(std::time::Duration::from_secs(30)).call() {
                 Ok(r) => {
                     let mut buf = String::new();
                     use std::io::Read;
-                    match r.into_reader().take(1024 * 1024).read_to_string(&mut buf) {
+                    match lifetime.reader(r.into_reader()).take(1024 * 1024).read_to_string(&mut buf) {
                         Ok(_) => update_available_json(&buf, &current),
                         Err(e) => format!(r#"{{"error":"manifest read failed: {e}"}}"#),
                     }
@@ -1499,8 +1524,10 @@ impl DomHost {
         }
         self.pending_fetches += 1;
         let tx = self.fetch_tx.clone();
-        let staged_updates = self.staged_updates.clone();
+        let staged_updates = std::sync::Arc::downgrade(&self.staged_updates);
+        let lifetime = self.lifetime.token();
         std::thread::spawn(move || {
+            if lifetime.cancelled() { return; }
             let body = match ureq::get(&url).timeout(std::time::Duration::from_secs(300)).call() {
                 Ok(r) => {
                     let (path, mut file) = match create_staged_update_file() {
@@ -1509,7 +1536,7 @@ impl DomHost {
                     };
                     use std::io::{Read, Write};
                     // Incremental SHA-256 without loading the artifact into memory.
-                    let (mut hasher, mut reader) = (Sha256::new(), r.into_reader());
+                    let (mut hasher, mut reader) = (Sha256::new(), lifetime.reader(r.into_reader()));
                     let mut buf = [0u8; 64 * 1024];
                     let mut downloaded: u64 = 0;
                     let fail = |e: String| {
@@ -1547,11 +1574,13 @@ impl DomHost {
                     if !sha256.is_empty() && hex != sha256 {
                         return fail(format!("SHA-256 mismatch: manifest wants {sha256}, got {hex}"));
                     }
-                    if let Ok(canon) = std::fs::canonicalize(&path) {
-                        if let Ok(mut map) = staged_updates.lock() {
-                            map.insert(canon, hex);
-                        }
-                    }
+                    let Some(staged) = staged_updates.upgrade() else {
+                        return fail("session closed".into());
+                    };
+                    let Ok(canon) = std::fs::canonicalize(&path) else {
+                        return fail("cannot resolve staged path".into());
+                    };
+                    staged.0.lock().unwrap_or_else(|e| e.into_inner()).insert(canon, hex);
                     format!(r#"{{"downloaded":{}}}"#, serde_json::to_string(&path.to_string_lossy()).unwrap_or_default())
                 }
                 Err(e) => format!(r#"{{"error":"download failed: {e}"}}"#),
@@ -1575,7 +1604,7 @@ impl DomHost {
         let canonical = std::fs::canonicalize(staged)
             .map_err(|_| "staged update file does not exist (call update.download first)".to_string())?;
         let expected_hash = self
-            .staged_updates
+            .staged_updates.0
             .lock()
             .ok()
             .and_then(|mut map| map.remove(&canonical))
@@ -1714,7 +1743,7 @@ fn url_host(url: &str) -> Option<String> {
 /// Why a WebSocket connect is refused before it starts, if it is: the app may not use the network
 /// (loopback echo servers are always allowed) or the URL is not a WebSocket URL. Shared by the
 /// native thread transport and the platform backends so both answer identically.
-fn ws_refusal(permissions: &Permissions, url: &str) -> Option<String> {
+pub(crate) fn ws_refusal(permissions: &Permissions, url: &str) -> Option<String> {
     let is_local = url_host(url).is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1");
     if !permissions.network && !is_local {
         return Some("network access is not permitted for this app".to_string());
@@ -2241,13 +2270,8 @@ impl Host for DomHost {
                     let mut e = doc!();
                     // Sweep now so script-side state for unreachable nodes is dropped promptly.
                     e.doc.collect_garbage();
-                    let freed = e.doc.take_freed();
-                    let mut all = e.take_freed_for_js();
-                    all.extend(freed);
-                    all
+                    e.take_freed_for_js()
                 };
-                // 3D scenes die with their host element (stops future renders + frees memory).
-                crate::scene3d::remove_many(crate::canvas_ops::doc_key(self), &all);
                 // Media elements stop playing and release their output device with the element.
                 for node in &all {
                     self.media.release(*node);
@@ -2423,7 +2447,9 @@ impl Host for DomHost {
             }
             "media_error_message" => self.media.error_message(id(a, 0)?).map(Val::Str).unwrap_or(Val::Null),
             "media_release" => {
-                self.media.release(id(a, 0)?);
+                let node = id(a, 0)?;
+                self.media.release(node);
+                self.engine.borrow_mut().clear_video_frame(node);
                 Val::Undefined
             }
             // ---- clipboard ----

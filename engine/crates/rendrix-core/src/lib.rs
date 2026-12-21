@@ -121,6 +121,9 @@ pub struct VideoFrameUpload {
 
 pub struct Engine {
     pub doc: Document,
+    pub canvases: rendrix_gfx::canvas::CanvasStore,
+    pub canvas_scenes: HashMap<NodeId, rendrix_gfx::canvas_scene::CanvasScene>,
+    retired_images: RefCell<Vec<rendrix_gfx::ImageId>>,
     pub(crate) text: RefCell<TextSystem>,
     /// The constraint-validation bubble shown for a failed `reportValidity()` / submit, if any.
     validation_bubble: Option<ValidationBubble>,
@@ -240,6 +243,9 @@ impl Engine {
     pub fn with_document(doc: Document, assets: Box<dyn AssetProvider>) -> Engine {
         Engine {
             doc,
+            canvases: Default::default(),
+            canvas_scenes: HashMap::new(),
+            retired_images: RefCell::default(),
             text: RefCell::new(TextSystem::new()),
             validation_bubble: None,
             layout: TaffyEngine::new(),
@@ -357,11 +363,19 @@ impl Engine {
 
     /// Rasterized inline `<svg>` for `node` at `w`×`h` px (cached by markup + size).
     pub fn inline_svg_entry(&self, node: NodeId, html: &str, w: u32, h: u32) -> Option<ImageEntry> {
-        self.images.borrow_mut().svg(node, html, w, h)
+        let mut images = self.images.borrow_mut();
+        let old = images.svg_id(node);
+        let image = images.svg(node, html, w, h)?;
+        if let Some(id) = old.filter(|id| *id != image.id) {
+            images.pending_upload.retain(|up| up.id != id);
+            self.retired_images.borrow_mut().push(id);
+        }
+        Some(image)
     }
 
     /// Ids of nodes freed since the last call (so script-side state keyed by id can be dropped).
     pub fn take_freed_for_js(&mut self) -> Vec<NodeId> {
+        self.retire_freed();
         std::mem::take(&mut self.freed_log)
     }
 
@@ -404,8 +418,59 @@ impl Engine {
     /// Stop showing pictures for a node (its element was released or unloaded).
     pub fn clear_video_frame(&mut self, node: NodeId) {
         if self.video_frames.borrow_mut().remove(&node).is_some() {
+            self.video_uploads.borrow_mut().retain(|frame| frame.node != node);
+            self.retired_images.borrow_mut().push(rendrix_gfx::video_image_id(node));
             self.doc.dirty.paint = true;
         }
+    }
+
+    pub fn scenes_mut(&mut self) -> &mut rendrix_gfx::SceneStore {
+        self.display.scenes_mut()
+    }
+
+    pub fn remove_scene(&mut self, node: NodeId) {
+        self.canvas_scenes.remove(&node);
+        if self.display.scenes.is_some() && self.scenes_mut().remove(node as u64) {
+            self.doc.dirty.paint = true;
+        }
+    }
+
+    /// Both JS and the frame driver can collect nodes. Retire GPU ids only
+    /// when a resource existed, even if both paths observe the same free.
+    fn retire_freed(&mut self) {
+        // Nodes freed by the DOM must not leave stale caches behind.
+        for id in self.doc.take_freed() {
+            self.release_node_resources(id);
+            self.freed_log.push(id);
+            if let Some(slot) = self.styles.get_mut(id as usize) {
+                if let Some(prev) = slot.take() {
+                    self.retire_style_features(Some(&prev));
+                }
+            }
+            self.anim.remove(&id);
+            if let Some(prev) = self.pseudo.remove(&(id, true)) {
+                self.retire_style_features(Some(&prev));
+            }
+            if let Some(prev) = self.pseudo.remove(&(id, false)) {
+                self.retire_style_features(Some(&prev));
+            }
+            self.scroll.borrow_mut().remove(&id);
+        }
+    }
+
+    fn release_node_resources(&mut self, node: NodeId) {
+        self.remove_scene(node);
+        if let Some(id) = self.images.get_mut().remove_svg(node) {
+            self.retired_images.get_mut().push(id);
+        }
+        if self.canvases.remove(node) {
+            self.retired_images.borrow_mut().push(rendrix_gfx::canvas_image_id(node));
+        }
+        self.clear_video_frame(node);
+    }
+
+    pub fn take_retired_images(&self) -> Vec<rendrix_gfx::ImageId> {
+        std::mem::take(&mut self.retired_images.borrow_mut())
     }
 
     pub fn read_asset(&self, path: &str) -> Option<Vec<u8>> {
@@ -582,23 +647,7 @@ impl Engine {
             self.last_gc = now;
             self.doc.collect_garbage();
         }
-        // Nodes freed by the DOM must not leave stale caches behind.
-        for id in self.doc.take_freed() {
-            self.freed_log.push(id);
-            if let Some(slot) = self.styles.get_mut(id as usize) {
-                if let Some(prev) = slot.take() {
-                    self.retire_style_features(Some(&prev));
-                }
-            }
-            self.anim.remove(&id);
-            if let Some(prev) = self.pseudo.remove(&(id, true)) {
-                self.retire_style_features(Some(&prev));
-            }
-            if let Some(prev) = self.pseudo.remove(&(id, false)) {
-                self.retire_style_features(Some(&prev));
-            }
-            self.scroll.borrow_mut().remove(&id);
-        }
+        self.retire_freed();
         let dirty = self.doc.take_dirty();
         // Subtrees that were detached lose their cached styles: re-attaching restyles them in context.
         for root in &dirty.detached {
@@ -930,7 +979,9 @@ impl Engine {
 
     fn paint(&mut self) {
         let Some(tree) = self.layout_tree.take() else {
+            let scenes = self.display.scenes.take();
             self.display = DisplayList::new(self.viewport.0, self.viewport.1, Color::WHITE);
+            self.display.scenes = scenes;
             self.hits.clear();
             return;
         };
@@ -968,6 +1019,7 @@ impl Engine {
         }
         // Boxes culled from painting (outside a clip or the viewport) still have geometry.
         self.add_layout_rects(&tree, (0.0, 0.0), &mut rects, true);
+        list.scenes = self.display.scenes.take();
         self.display = list;
         self.hits = hits;
         self.scrolls = scrolls;

@@ -85,6 +85,16 @@ impl Images {
         entry
     }
 
+    pub(crate) fn svg_id(&self, node: u32) -> Option<u32> {
+        self.svg_inline.get(&node).map(|(_, _, _, image)| image.id)
+    }
+
+    pub(crate) fn remove_svg(&mut self, node: u32) -> Option<u32> {
+        let (_, _, _, image) = self.svg_inline.remove(&node)?;
+        self.pending_upload.retain(|up| up.id != image.id);
+        Some(image.id)
+    }
+
     /// Rasterize an inline `<svg>` subtree at `w`×`h` px (cached by markup + size).
     /// Returns `None` for empty sizes or unparseable markup; failures are not cached.
     pub fn svg(&mut self, node: u32, html: &str, w: u32, h: u32) -> Option<ImageEntry> {

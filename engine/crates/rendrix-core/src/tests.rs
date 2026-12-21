@@ -1320,3 +1320,24 @@ fn viewport_only_resize_syncs_the_root_and_matches_a_fresh_layout() {
         assert_eq!(rect(&e, id), rect(&fresh, id), "#{id} after resize");
     }
 }
+
+#[test]
+fn retiring_nodes_cancels_pending_video_and_canvas_uploads_before_id_reuse() {
+    let mut e = engine("", "", 64.0, 64.0);
+    let canvas = e.doc.create_element("canvas");
+    let video = e.doc.create_element("video");
+    e.canvases.with_canvas(canvas, 2, 2, |c| c.mark_full());
+    e.canvases.mark_dirty(canvas);
+    e.scenes_mut().upsert_json(canvas as u64, "{}").unwrap();
+    e.set_video_frame(video, 2, 2, vec![255; 16]);
+    e.doc.collect_garbage();
+    e.take_freed_for_js();
+    assert!(e.canvases.pending_for().is_empty());
+    assert!(e.canvases.take_uploads().is_empty());
+    assert!(e.take_video_uploads().is_empty());
+    assert!(e.scenes_mut().is_empty());
+    let retired = e.take_retired_images();
+    assert!(retired.contains(&rendrix_gfx::canvas_image_id(canvas)));
+    assert!(retired.contains(&rendrix_gfx::video_image_id(video)));
+    assert!(e.take_retired_images().is_empty());
+}

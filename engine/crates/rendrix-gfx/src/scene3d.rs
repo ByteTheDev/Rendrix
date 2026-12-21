@@ -2,7 +2,7 @@
 //!
 //! A scene is keyed by a `u64` scene id (the DOM `NodeId` of the `<canvas data-3d>`
 //! or `<rendrix-scene>` element that hosts it). Script (via the JS-side agent) calls
-//! [`upsert_scene`] / [`remove_scene`]; the renderer reads scenes back when it composites
+//! [`SceneStore::upsert_json`] / [`SceneStore::remove`]; the renderer reads scenes back when it composites
 //! [`SceneDraw`] viewports from the display list.
 //!
 //! ## JSON contract (v1)
@@ -52,7 +52,7 @@
 
 use glam::{EulerRot, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 /// Scene id = the hosting element's DOM `NodeId`.
 pub type SceneId = u64;
@@ -108,7 +108,7 @@ impl Geometry {
     pub fn bounds(&self) -> ([f32; 3], f32) {
         match self {
             Geometry::Box => ([0.0; 3], 0.8660255),
-            Geometry::Plane => ([0.0; 3], 0.7071068),
+            Geometry::Plane => ([0.0; 3], std::f32::consts::FRAC_1_SQRT_2),
             Geometry::Sphere => ([0.0; 3], 0.5),
             Geometry::Tris { verts, .. } => bound_verts(verts),
         }
@@ -1156,17 +1156,38 @@ impl Scene {
 }
 
 // -------------------------------------------------------------------------------------------
-// Store: interior map + the process-global contract used by script
+// Document-local scenes and materials
 // -------------------------------------------------------------------------------------------
 
-/// CPU-side scene map owned by whoever drives frames (unit-testable without globals).
-///
-/// Scenes are held behind an [`Arc`] so renderer retrieval is a cheap refcount bump
-/// rather than a deep copy of every mesh (which can hold up to ~1M vertices).
-#[derive(Debug, Default)]
+// GPU cache keys must stay unique when a renderer switches documents or a display
+// list snapshot is edited. No resource or lookup table lives behind this counter.
+fn revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Texture {
+    pub rgba: Arc<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub revision: u64,
+}
+
+/// Script textures are document-local, imported image indices are file-local.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum TextureKey {
+    Script(u32),
+    Embedded(SceneId, u32),
+}
+
+/// Document-local scene descriptions. Display-list snapshots share immutable payloads.
+#[derive(Debug, Default, Clone)]
 pub struct SceneStore {
     scenes: HashMap<SceneId, Arc<Scene>>,
-    next_revision: u64,
+    pub(crate) textures: HashMap<TextureKey, Texture>,
+    pub(crate) texture_revision: u64,
 }
 
 impl SceneStore {
@@ -1178,16 +1199,50 @@ impl SceneStore {
     /// revision so the renderer rebuilds cached GPU buffers.
     pub fn upsert_json(&mut self, id: SceneId, desc_json: &str) -> Result<(), String> {
         let mut scene = Scene::from_json(desc_json)?;
-        self.next_revision += 1;
-        scene.revision = self.next_revision;
+        scene.revision = revision();
         // Fresh Arc on every upsert so renderers see a new allocation and rebuild
         // their cached GPU buffers when the scene is replaced.
-        self.scenes.insert(id, Arc::new(scene));
+        if self.scenes.insert(id, Arc::new(scene)).is_some() {
+            self.remove_embedded(id);
+        }
         Ok(())
     }
 
     pub fn remove(&mut self, id: SceneId) -> bool {
-        self.scenes.remove(&id).is_some()
+        if self.scenes.remove(&id).is_none() {
+            return false;
+        }
+        self.remove_embedded(id);
+        true
+    }
+
+    fn remove_embedded(&mut self, id: SceneId) {
+        let before = self.textures.len();
+        self.textures.retain(|key, _| !matches!(key, TextureKey::Embedded(owner, _) if *owner == id));
+        if self.textures.len() != before {
+            self.texture_revision = revision();
+        }
+    }
+
+    /// Validate the whole import before committing either geometry or textures.
+    pub fn upsert_gltf(&mut self, id: SceneId, loaded: crate::gltf::Loaded) -> Result<String, String> {
+        for tex in &loaded.textures {
+            Self::validate_texture(&tex.rgba, tex.width, tex.height)?;
+        }
+        self.upsert_json(id, &loaded.scene_json)?;
+        for tex in loaded.textures {
+            self.insert_texture(TextureKey::Embedded(id, tex.id), tex.rgba, tex.width, tex.height);
+        }
+        Ok(loaded.scene_json)
+    }
+
+    pub(crate) fn texture_key(&self, scene: SceneId, id: u32) -> TextureKey {
+        let embedded = TextureKey::Embedded(scene, id);
+        if id >= crate::gltf::TEXTURE_ID_BASE && self.textures.contains_key(&embedded) {
+            embedded
+        } else {
+            TextureKey::Script(id)
+        }
     }
 
     /// Borrow the scene by dereferencing the stored [`Arc`].
@@ -1213,85 +1268,67 @@ impl SceneStore {
     }
 }
 
-static GLOBAL: OnceLock<Mutex<SceneStore>> = OnceLock::new();
-
-fn global() -> &'static Mutex<SceneStore> {
-    GLOBAL.get_or_init(|| Mutex::new(SceneStore::new()))
-}
-
-// ---- Material textures ---------------------------------------------------------------
-// RGBA payloads staged by script (`scene3d_texture`) and drained by the renderer once.
-// Keyed by the material's `textureId`, independent of the 2D image/atlas id space.
-
-static TEX_STORE: OnceLock<Mutex<HashMap<u32, (Vec<u8>, u32, u32)>>> = OnceLock::new();
-
-fn tex_store() -> &'static Mutex<HashMap<u32, (Vec<u8>, u32, u32)>> {
-    TEX_STORE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Stage an RGBA texture for a material `textureId`. The renderer uploads it on its
-/// next frame; oversized payloads are rejected to bound GPU memory.
-pub fn set_scene_texture(id: u32, rgba: Vec<u8>, width: u32, height: u32) -> Result<(), String> {
-    if width == 0 || height == 0 || width > 2048 || height > 2048 {
-        return Err(format!("texture size {width}x{height} out of range (1..2048)"));
+impl SceneStore {
+    /// Stage an RGBA texture for a material `textureId`. The renderer uploads it on its
+    /// next frame; oversized payloads are rejected to bound GPU memory.
+    pub fn set_scene_texture(
+        &mut self,
+        id: u32,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        Self::validate_texture(&rgba, width, height)?;
+        self.insert_texture(TextureKey::Script(id), rgba, width, height);
+        Ok(())
     }
-    if rgba.len() < width as usize * height as usize * 4 {
-        return Err(format!("texture payload too small for {width}x{height}"));
+
+    fn validate_texture(rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+        if width == 0 || height == 0 || width > 2048 || height > 2048 {
+            return Err(format!(
+                "texture size {width}x{height} out of range (1..2048)"
+            ));
+        }
+        if rgba.len() != width as usize * height as usize * 4 {
+            return Err(format!(
+                "invalid texture payload length for {width}x{height}"
+            ));
+        }
+        Ok(())
     }
-    tex_store().lock().map_err(|_| "texture store is poisoned".to_string())?.insert(id, (rgba, width, height));
-    Ok(())
-}
 
-/// Drain staged texture uploads. Empty on ordinary frames (no per-frame cost).
-pub fn take_scene_texture_uploads() -> Vec<(u32, Vec<u8>, u32, u32)> {
-    tex_store().lock().map(|mut s| s.drain().map(|(id, (rgba, w, h))| (id, rgba, w, h)).collect()).unwrap_or_default()
-}
-
-/// Whether a texture has been staged or previously uploaded for this id.
-pub fn has_scene_texture(id: u32) -> bool {
-    tex_store().lock().map(|s| s.contains_key(&id)).unwrap_or(false)
-}
-
-/// Drop a staged texture (the renderer keeps any already-uploaded GPU texture).
-pub fn remove_scene_texture(id: u32) {
-    if let Ok(mut s) = tex_store().lock() {
-        s.remove(&id);
+    fn insert_texture(&mut self, id: TextureKey, rgba: Vec<u8>, width: u32, height: u32) {
+        self.texture_revision = revision();
+        self.textures.insert(
+            id,
+            Texture {
+                rgba: Arc::new(rgba),
+                width,
+                height,
+                revision: self.texture_revision,
+            },
+        );
     }
-}
 
-/// JS-agent contract: create or replace the scene hosted at `id`.
-///
-/// `desc_json` follows the schema documented at the top of this module; on error the
-/// store is left untouched and the returned string names the offending field.
-pub fn upsert_scene(id: SceneId, desc_json: &str) -> Result<(), String> {
-    global().lock().map_err(|_| "scene store is poisoned".to_string())?.upsert_json(id, desc_json)
-}
+    pub fn has_scene_texture(&self, id: u32) -> bool {
+        self.textures.contains_key(&TextureKey::Script(id))
+    }
 
-/// JS-agent contract: drop the scene hosted at `id`. Returns whether one existed.
-pub fn remove_scene(id: SceneId) -> bool {
-    global().lock().map(|mut s| s.remove(id)).unwrap_or(false)
-}
+    pub fn remove_scene_texture(&mut self, id: u32) {
+        if self.textures.remove(&TextureKey::Script(id)).is_some() {
+            self.texture_revision = revision();
+        }
+    }
 
-/// JS-agent contract: ids of all live scenes.
-pub fn scene_ids() -> Vec<SceneId> {
-    global().lock().map(|s| s.ids()).unwrap_or_default()
-}
-
-/// Diagnostic: how many directional / point lights the GPU scene at `id` will shade.
-/// Used by cross-crate bridge tests and the inspector; returns (0, 0) for a missing scene.
-pub fn scene_light_counts(id: SceneId) -> (u32, u32) {
-    let Some(scene) = global().lock().ok().and_then(|s| s.get_arc(id)) else { return (0, 0) };
-    let lighting = scene.lighting();
-    (lighting.dir_count, lighting.point_count)
-}
-
-/// Renderer hook: fetch the scene for compositing as a cheap [`Arc`] clone (a refcount
-/// bump, not a deep copy of the meshes). The store's mutex guard is dropped when this
-/// function returns, so the lock is never held across GPU work; the returned handle
-/// keeps the scene alive on its own.
-pub(crate) fn cloned_scene(id: SceneId) -> Option<Arc<Scene>> {
-    let store = global().lock().ok()?;
-    store.get_arc(id)
+    /// Diagnostic: how many directional / point lights the GPU scene at `id` will shade.
+    /// Used by cross-crate bridge tests and the inspector; returns (0, 0) for a missing scene.
+    pub fn scene_light_counts(&self, id: SceneId) -> (u32, u32) {
+        let Some(scene) = self.get(id) else {
+            return (0, 0);
+        };
+        let lighting = scene.lighting();
+        (lighting.dir_count, lighting.point_count)
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1532,6 +1569,25 @@ mod tests {
     }
 
     #[test]
+    fn embedded_image_indices_are_local_to_each_import() {
+        use crate::gltf::{Loaded, StagedTexture, TEXTURE_ID_BASE};
+        let id = TEXTURE_ID_BASE;
+        let mut store = SceneStore::new();
+        store.set_scene_texture(id, vec![0; 4], 1, 1).unwrap();
+        for owner in [1, 2] {
+            let tex = StagedTexture { id, rgba: vec![owner as u8; 4], width: 1, height: 1 };
+            let file = Loaded { scene_json: BOX.into(), textures: vec![tex], meshes: 1, triangles: 12 };
+            store.upsert_gltf(owner, file).unwrap();
+        }
+        assert_eq!(store.textures[&store.texture_key(1, id)].rgba[0], 1);
+        store.remove(1);
+        assert_eq!(store.textures[&store.texture_key(2, id)].rgba[0], 2);
+        store.upsert_json(2, BOX).unwrap();
+        assert_eq!(store.textures.len(), 1);
+        assert_eq!(store.textures[&store.texture_key(2, id)].rgba[0], 0);
+    }
+
+    #[test]
     fn scene_handles_are_cheap_arc_clones() {
         // Local store: two get_arc handles share the same allocation.
         let mut store = SceneStore::new();
@@ -1541,15 +1597,16 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b), "get_arc must clone the Arc, not the Scene");
         assert_eq!(a.revision, b.revision);
 
-        // Global hook: cloned_scene is also an Arc clone, and removal drops the entry.
-        const ID: SceneId = 0xDEAD_BEEF;
-        let _ = remove_scene(ID); // clear any leftover from a prior run
-        upsert_scene(ID, BOX).unwrap();
-        let c = cloned_scene(ID).unwrap();
-        let d = cloned_scene(ID).unwrap();
-        assert!(Arc::ptr_eq(&c, &d), "cloned_scene must return the same Arc twice");
-        assert!(remove_scene(ID));
-        assert!(cloned_scene(ID).is_none(), "lookup after remove returns None");
+        // A second store with the same id can be removed independently.
+        const ID: SceneId = 1;
+        let mut other = SceneStore::new();
+        other.upsert_json(ID, BOX).unwrap();
+        let c = other.get_arc(ID).unwrap();
+        let d = other.get_arc(ID).unwrap();
+        assert!(Arc::ptr_eq(&c, &d), "get_arc must return the same Arc twice");
+        assert!(other.remove(ID));
+        assert!(store.get(ID).is_some());
+        assert!(other.get_arc(ID).is_none(), "lookup after remove returns None");
     }
 
     #[test]

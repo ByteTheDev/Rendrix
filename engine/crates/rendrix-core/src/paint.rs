@@ -1311,8 +1311,7 @@ impl<'a> Painter<'a> {
                         }));
                     }
                     // Drain this canvas from the pending set: its draws are now displayed.
-                    let doc_key = (&engine.doc as *const rendrix_dom::Document) as usize;
-                    rendrix_gfx::canvas::note_painted(doc_key, tag);
+                    engine.canvases.note_painted(tag);
                 }
             }
             LayoutKind::Box => {

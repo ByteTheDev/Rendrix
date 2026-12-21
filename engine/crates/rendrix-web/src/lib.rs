@@ -256,6 +256,9 @@ impl WebApp {
         let view = frame.texture.create_view(&Default::default());
         {
             let engine = self.session.engine.borrow();
+            for id in engine.take_retired_images() {
+                self.renderer.free_image(id);
+            }
             for img in engine.take_image_uploads() {
                 self.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
             }

@@ -1776,19 +1776,8 @@ fn canvas_draws_do_not_restlye_or_relayout_siblings() {
 // 3D scenes (v1 subset): primary RendrixScene API, webgl2-context alias, CPU rasterizer
 // ------------------------------------------------------------------------------------
 
-/// The gfx scene store is process-global and keyed by DOM node id, and every runtime in this
-/// file builds a fresh document that hands out the same ids from 1. Two scene tests running in
-/// parallel therefore share keys: one test's scene is the other's "should be empty" store. The
-/// real fix is a store per document; until then, tests that touch it hold this guard so the
-/// assertion under test is about the bridge, not about which test won a race.
-fn scene_store_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 #[test]
 fn scene3d_api_presence_and_aliases() {
-    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=20 height=10></canvas><rendrix-scene id=s></rendrix-scene>");
     run(
         &mut r,
@@ -1827,7 +1816,6 @@ fn scene3d_api_presence_and_aliases() {
 
 #[test]
 fn scene3d_validation_errors_and_unsupported_gl_calls() {
-    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=20 height=10></canvas>");
     run(
         &mut r,
@@ -1867,7 +1855,6 @@ fn scene3d_validation_errors_and_unsupported_gl_calls() {
 
 #[test]
 fn scene3d_renders_into_the_canvas_bitmap_only_when_dirty() {
-    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=200 height=150></canvas>");
     run(
         &mut r,
@@ -1906,7 +1893,6 @@ fn scene3d_renders_into_the_canvas_bitmap_only_when_dirty() {
 
 #[test]
 fn scene3d_element_removal_drops_the_scene() {
-    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c width=40 height=30></canvas>");
     run(
         &mut r,
@@ -1939,7 +1925,6 @@ fn scene3d_element_removal_drops_the_scene() {
 
 #[test]
 fn scene3d_js_scenes_reach_the_gpu_store() {
-    let _scene_store = scene_store_guard();
     // The JS scene API bridges every upsert into the gfx scene store, which drives the
     // GPU viewport for <rendrix-scene> / <canvas data-3d>. A schema mismatch used to be
     // silently discarded by upsert(), leaving the GPU path empty. This test pins the
@@ -1949,8 +1934,6 @@ fn scene3d_js_scenes_reach_the_gpu_store() {
         let e = r.engine.borrow();
         (e.doc.get_element_by_id("c").unwrap(), e.doc.get_element_by_id("s").unwrap())
     };
-    rendrix_gfx::scene3d::remove_scene(canvas_id as u64);
-    rendrix_gfx::scene3d::remove_scene(host_id as u64);
 
     run(
         &mut r,
@@ -1964,26 +1947,24 @@ fn scene3d_js_scenes_reach_the_gpu_store() {
          globalThis.hc = RendrixScene.createScene('c', lit);
          globalThis.hs = RendrixScene.createScene(document.getElementById('s'), Rendrix3D.createBoxScene({ color: [0,1,0,1] }));",
     );
-    let ids = rendrix_gfx::scene3d::scene_ids();
+    let ids = r.engine.borrow().display_list().scenes.as_ref().unwrap().ids();
     assert!(ids.contains(&(canvas_id as u64)), "canvas data-3d host must reach the GPU store: {ids:?}");
     assert!(ids.contains(&(host_id as u64)), "<rendrix-scene> host must reach the GPU store: {ids:?}");
     assert_eq!(
-        rendrix_gfx::scene3d::scene_light_counts(canvas_id as u64),
+        r.engine.borrow().display_list().scenes.as_ref().unwrap().scene_light_counts(canvas_id as u64),
         (2, 1),
         "multiple dir + point lights must survive the JS -> canonical JSON -> GPU bridge"
     );
 
     // Updating the desc must refresh the GPU scene too, and removal must drop it.
     run(&mut r, "hc.setCamera({ fovY: 60 }); hs.remove();");
-    let ids = rendrix_gfx::scene3d::scene_ids();
+    let ids = r.engine.borrow().display_list().scenes.as_ref().unwrap().ids();
     assert!(ids.contains(&(canvas_id as u64)), "updated scene stays in the GPU store");
     assert!(!ids.contains(&(host_id as u64)), "removed scene leaves the GPU store");
-    rendrix_gfx::scene3d::remove_scene(canvas_id as u64);
 }
 
 #[test]
 fn scene3d_set_texture_reaches_the_gpu_texture_store() {
-    let _scene_store = scene_store_guard();
     let mut r = rt("<canvas id=c data-3d width=20 height=10></canvas>");
     // A 2x2 RGBA checker passed as a Uint8Array through the public JS API. The prelude
     // base64-encodes it and the native op stages it for the GPU renderer.
@@ -1991,10 +1972,10 @@ fn scene3d_set_texture_reaches_the_gpu_texture_store() {
         &mut r,
         "RendrixScene.setTexture(9, new Uint8Array([255,0,0,255, 0,0,255,255, 0,0,255,255, 255,0,0,255]), 2, 2);",
     );
-    assert!(rendrix_gfx::scene3d::has_scene_texture(9), "staged texture reaches the GPU store");
+    assert!(r.engine.borrow().display_list().scenes.as_ref().unwrap().has_scene_texture(9), "staged texture reaches the GPU store");
     run(&mut r, "RendrixScene.deleteTexture(9);");
     // The staged entry is gone; the renderer may still hold its own uploaded copy.
-    assert!(!rendrix_gfx::scene3d::has_scene_texture(9));
+    assert!(!r.engine.borrow().display_list().scenes.as_ref().unwrap().has_scene_texture(9));
 }
 
 // ----- notifications, global shortcuts, tray -----------------------------------------------------
@@ -2768,4 +2749,127 @@ fn workers_can_format_with_intl() {
     run(&mut r, "globalThis.got = []; const w = new Worker('worker.js'); w.onmessage = e => got.push(e.data); w.postMessage(1234.5);");
     wpump(&mut r, 400);
     assert_eq!(s(&mut r, "got.join('~')"), "1.234,50\u{a0}\u{20ac}|05/01/2026");
+}
+
+#[test]
+fn overlapping_document_ids_do_not_share_draws_or_scene_lifetimes() {
+    let html = "<canvas id=c width=8 height=8></canvas><rendrix-scene id=s></rendrix-scene>";
+    let mut a = rt(html);
+    let mut b = rt(html);
+    for (r, color) in [(&mut a, "red"), (&mut b, "blue")] {
+        run(
+            r,
+            &format!(
+                r#"
+            globalThis.ctx = document.getElementById('c').getContext('2d');
+            globalThis.path = new Path2D();
+            path.rect(0,0,8,8);
+            ctx.fillStyle = '{color}';
+            ctx.fill(path);
+            const desc = Rendrix3D.createBoxScene({{}});
+            desc.meshes[0].material.textureId = 7;
+            globalThis.scene = RendrixScene.createScene('s', desc);
+            RendrixScene.setTexture(7,new Uint8Array([1,2,3,255]),1,1);
+        "#
+            ),
+        );
+        r.engine.borrow_mut().update(0.0);
+    }
+    let id = |r: &JsRuntime| r.engine.borrow().doc.get_element_by_id("s").unwrap() as u64;
+    assert_eq!(id(&a), id(&b));
+    let left = crate::canvas_ops::take_canvas_uploads(&a.engine.borrow());
+    assert_eq!(&left[0].rgba[..4], &[255, 0, 0, 255]);
+    run(&mut a, "scene.remove(); RendrixScene.deleteTexture(7);");
+    drop(a);
+    let right = crate::canvas_ops::take_canvas_uploads(&b.engine.borrow());
+    assert_eq!(left[0].node, right[0].node);
+    assert_eq!(&right[0].rgba[..4], &[0, 0, 255, 255]);
+    let engine = b.engine.borrow();
+    let store = engine.display_list().scenes.as_ref().unwrap();
+    assert_eq!(
+        store.get(id(&b)).unwrap().meshes[0].material.texture_id,
+        Some(7)
+    );
+    assert!(store.has_scene_texture(7));
+    assert!(engine.canvas_scenes.contains_key(&(id(&b) as u32)));
+}
+
+#[test]
+fn dropping_runtime_closes_idle_socket_and_releases_host() {
+    use std::time::Duration;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (ready, wait) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        ready.send(()).unwrap();
+        match socket.read() {
+            Err(tungstenite::Error::Io(e)) => assert!(!matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )),
+            Err(_) | Ok(tungstenite::Message::Close(_)) => {}
+            other => panic!("expected disconnect, got {other:?}"),
+        }
+    });
+    let mut r = rt("");
+    let host = Rc::downgrade(&r.host);
+    run(
+        &mut r,
+        &format!("globalThis.ws = new WebSocket('ws://{addr}/');"),
+    );
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(r);
+    assert!(host.upgrade().is_none());
+    peer.join().unwrap();
+}
+
+#[test]
+fn self_closed_worker_handle_cannot_post_to_or_stop_a_reused_id() {
+    let mut runtime = wrt(&[
+        ("done.js", "close()"),
+        ("echo.js", "onmessage = e => postMessage(e.data)"),
+    ]);
+    run(&mut runtime, "globalThis.old = new Worker('done.js')");
+    runtime.poll_workers();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while runtime.worker_alive() {
+        assert!(std::time::Instant::now() < end);
+        wpump(&mut runtime, 5);
+    }
+    run(&mut runtime, "globalThis.got = []; globalThis.fresh = new Worker('echo.js');
+        fresh.onmessage = e => got.push(e.data);
+        old.postMessage(0); old.terminate(); fresh.postMessage(1);");
+    while s(&mut runtime, "got.length") == "0" {
+        assert!(std::time::Instant::now() < end);
+        wpump(&mut runtime, 5);
+    }
+    assert_eq!(s(&mut runtime, "got"), "[1]");
+}
+
+#[test]
+fn dropping_runtime_interrupts_an_unanswered_handshake() {
+    use std::io::Read;
+    use std::time::Duration;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut r = rt("");
+    run(&mut r, &format!("globalThis.ws = new WebSocket('ws://{addr}/');"));
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buf = [0; 1024];
+    assert!(peer.read(&mut buf).unwrap() > 0);
+    drop(r);
+    loop {
+        match peer.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("waiting for disconnect: {e}"),
+        }
+    }
 }

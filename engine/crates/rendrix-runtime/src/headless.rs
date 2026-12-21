@@ -92,6 +92,9 @@ impl Shot {
 fn render_session_rgba(session: &mut Session, renderer: &mut Renderer, size: (u32, u32), scale: f32) -> Vec<u8> {
     let (w, h) = ((size.0 as f32 * scale).round() as u32, (size.1 as f32 * scale).round() as u32);
     let engine = session.engine.borrow();
+    for id in engine.take_retired_images() {
+        renderer.free_image(id);
+    }
     for img in engine.take_image_uploads() {
         renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
     }
@@ -296,6 +299,9 @@ impl Headless {
         let t = Instant::now();
         let view = self.target_view(w, h);
         let engine = self.session.engine.borrow();
+        for id in engine.take_retired_images() {
+            self.renderer.free_image(id);
+        }
         for img in engine.take_image_uploads() {
             self.renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
         }

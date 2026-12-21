@@ -72,6 +72,7 @@ impl WorkerRegistry {
     /// Route worker lifecycle to the platform. Without a backend a spawn fails loudly, which is
     /// what a target with neither threads nor browser Workers should do.
     pub fn set_backend(&mut self, backend: std::rc::Rc<dyn WorkerBackend>) {
+        self.shutdown();
         self.backend = Some(backend);
     }
 
@@ -127,7 +128,7 @@ impl WorkerRegistry {
 
     pub fn terminate(&mut self, id: u32) {
         if let Some(backend) = &self.backend {
-            if self.live.contains(&id) {
+            if self.live.remove(&id) {
                 backend.terminate(id);
             }
         }
@@ -166,5 +167,14 @@ impl WorkerRegistry {
         }
         self.live.clear();
         self.queue.clear();
+        (self.tx, self.rx) = channel();
+    }
+}
+
+impl Drop for WorkerRegistry {
+    fn drop(&mut self) {
+        if !self.live.is_empty() {
+            self.shutdown();
+        }
     }
 }

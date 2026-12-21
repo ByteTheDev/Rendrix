@@ -1,8 +1,9 @@
 //! The wgpu renderer: flattens a [`DisplayList`] into GPU instances and draws them.
 
 use crate::display::*;
+use crate::scene3d::TextureKey;
 use crate::scene3d::{
-    build_box, build_plane, build_sphere, cloned_scene, directional_shadow_vp, point_shadow_vps, scene_sphere,
+    build_box, build_plane, build_sphere, directional_shadow_vp, point_shadow_vps, scene_sphere,
     FaceCull, Geometry, SceneDraw, Vertex3, MAX_DIR_LIGHTS, MAX_POINT_LIGHTS,
 };
 use crate::text::TextSystem;
@@ -575,7 +576,7 @@ struct TdMeshSlot {
     geom: TdGeom,
     transparent: bool,
     cull: FaceCull,
-    texture_id: u32,
+    texture_id: TextureKey,
     /// Squared distance from the camera to the mesh centre, for back-to-front sorting.
     depth: f32,
     inst_first: u32,
@@ -688,7 +689,9 @@ pub struct Renderer {
     pub last_3d_instances: usize,
     /// Dedicated material textures keyed by `textureId` (never use the 2D image atlas,
     /// whose UV sub-rects would need a separate transform in the 3D shader).
-    td_textures: HashMap<u32, ImageTex>,
+    td_textures: HashMap<TextureKey, ImageTex>,
+    td_texture_revision: u64,
+    td_versions: HashMap<TextureKey, u64>,
     depth: Option<(u32, u32, wgpu::Texture)>,
     /// Target size of the last `render` call (for standalone 3D compositing).
     last_size: (u32, u32),
@@ -1098,6 +1101,8 @@ impl Renderer {
             last_3d_draws: 0,
             last_3d_instances: 0,
             td_textures: HashMap::new(),
+            td_texture_revision: 0,
+            td_versions: HashMap::new(),
             dummy_depth,
             dummy_cube,
             td_shadow_sampler: shadow_sampler,
@@ -1435,10 +1440,39 @@ impl Renderer {
         self.images.insert(id, ImageTex { bind, view, texture, width, height });
     }
 
+    // A renderer never consumes another renderer's uploads. Compare one stamp
+    // on steady frames and upload only changed materials on a new generation.
+    fn sync_materials(&mut self, store: Option<&crate::SceneStore>) {
+        let revision = store.map_or(0, |s| s.texture_revision);
+        if revision == self.td_texture_revision {
+            return;
+        }
+        self.td_versions.retain(|id, _| {
+            let keep = store.is_some_and(|s| s.textures.contains_key(id));
+            if !keep {
+                self.td_textures.remove(id);
+            }
+            keep
+        });
+        if let Some(store) = store {
+            for (&id, tex) in &store.textures {
+                if self.td_versions.get(&id) != Some(&tex.revision) {
+                    self.upload_material(id, &tex.rgba, tex.width, tex.height);
+                    self.td_versions.insert(id, tex.revision);
+                }
+            }
+        }
+        self.td_texture_revision = revision;
+    }
+
     /// Upload a material texture into a dedicated GPU texture (never the shared 2D atlas,
     /// which would require a UV sub-rect transform in the 3D shader). Called with the
     /// payloads staged by `scene3d_texture`.
     pub fn upload_3d_texture(&mut self, id: u32, rgba: &[u8], width: u32, height: u32) {
+        self.upload_material(TextureKey::Script(id), rgba, width, height);
+    }
+
+    fn upload_material(&mut self, id: TextureKey, rgba: &[u8], width: u32, height: u32) {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rendrix 3d material texture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -1681,6 +1715,7 @@ impl Renderer {
     /// Every GPU pass of the frame is recorded into one encoder and submitted exactly once,
     /// in display-list order. Nested layer renders share this encoder via [`Self::render_inner`].
     pub fn render(&mut self, list: &DisplayList, text: &mut TextSystem, target: &wgpu::TextureView, size_px: (u32, u32), scale: f32) {
+        self.sync_materials(list.scenes.as_deref());
         // Atlas recycling is only safe at the start of a TOP-LEVEL frame: nested
         // render() calls from render_layer share the outer frame's already-emitted
         // instances, and clearing/repacking the atlas mid-frame would leave those
@@ -1729,6 +1764,7 @@ impl Renderer {
             match seg {
                 Segment::Flat(s) => {
                     let sub = DisplayList {
+                        scenes: list.scenes.clone(),
                         has_3d: s.items.iter().any(|i| matches!(i, Item::Scene3D(_))),
                         has_layers: false,
                         width: list.width,
@@ -1885,7 +1921,7 @@ impl Renderer {
             std::mem::swap(&mut self.td_frame_buf, &mut slot.td_frame_buf);
             std::mem::swap(&mut self.td_mesh_buf, &mut slot.td_mesh_buf);
             std::mem::swap(&mut self.td_bind, &mut slot.td_bind);
-            self.last_3d_meshes += self.composite_3d(enc, target, &dv, &scenes, size_px);
+            self.last_3d_meshes += self.composite_3d(enc, target, &dv, &scenes, size_px, list.scenes.as_deref());
             std::mem::swap(&mut self.td_frame_buf, &mut slot.td_frame_buf);
             std::mem::swap(&mut self.td_mesh_buf, &mut slot.td_mesh_buf);
             std::mem::swap(&mut self.td_bind, &mut slot.td_bind);
@@ -2224,6 +2260,7 @@ impl Renderer {
         child_items.extend_from_slice(children);
         child_items.push(Item::PopTransform);
         let child_list = DisplayList {
+            scenes: list.scenes.clone(),
             width: list.width,
             height: list.height,
             background: Color::from_u8(0, 0, 0, 0.0),
@@ -2370,6 +2407,7 @@ impl Renderer {
         }
         child_items.push(Item::PopTransform);
         let child_list = DisplayList {
+            scenes: list.scenes.clone(),
             width: list.width,
             height: list.height,
             background: Color::from_u8(0, 0, 0, 0.0),
@@ -2947,14 +2985,12 @@ impl Renderer {
         depth_view: &wgpu::TextureView,
         draws: &[SceneDraw],
         size_px: (u32, u32),
+        store: Option<&crate::SceneStore>,
     ) -> usize {
-        // Phase 0: drain staged material textures (empty on ordinary frames).
-        for (id, rgba, w, h) in crate::scene3d::take_scene_texture_uploads() {
-            self.upload_3d_texture(id, &rgba, w, h);
-        }
+        let Some(store) = store else { return 0 };
         // Phase 1 (needs `&mut`): upload any uncached raw-triangle meshes.
         for d in draws {
-            let Some(scene) = cloned_scene(d.scene_id) else { continue };
+            let Some(scene) = store.get(d.scene_id) else { continue };
             for (mi, mesh) in scene.meshes.iter().enumerate() {
                 let Geometry::Tris { verts, indices } = &mesh.geometry else { continue };
                 let key = (d.scene_id, mi, scene.revision);
@@ -3002,7 +3038,7 @@ impl Renderer {
                 continue;
             }
             // `cloned_scene` is a cheap Arc clone; deref it, never deep-copy the Scene.
-            let Some(scene) = cloned_scene(d.scene_id) else { continue };
+            let Some(scene) = store.get(d.scene_id) else { continue };
             if scene.meshes.is_empty() {
                 continue;
             }
@@ -3118,7 +3154,7 @@ impl Renderer {
                     geom,
                     transparent: mesh.material.base_color[3] < 1.0,
                     cull: mesh.material.cull,
-                    texture_id: mesh.material.texture_id.unwrap_or(0),
+                    texture_id: store.texture_key(d.scene_id, mesh.material.texture_id.unwrap_or(0)),
                     depth: dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2],
                     inst_first,
                     inst_count,
@@ -3257,13 +3293,14 @@ impl Renderer {
     /// Composite caller-supplied 3D viewports over `output_view` (standalone entry
     /// point; `render` calls the same path internally for display-list scenes).
     /// `depth_view` must match `output_view`'s size. Zero draws = zero GPU work.
-    pub fn render_3d_scenes(&mut self, draws: &[SceneDraw], output_view: &wgpu::TextureView, depth_view: &wgpu::TextureView) -> usize {
+    pub fn render_3d_scenes(&mut self, store: &crate::SceneStore, draws: &[SceneDraw], output_view: &wgpu::TextureView, depth_view: &wgpu::TextureView) -> usize {
         if draws.is_empty() {
             return 0;
         }
         let size = self.last_size;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rendrix 3d frame") });
-        let n = self.composite_3d(&mut enc, output_view, depth_view, draws, size);
+        self.sync_materials(Some(store));
+        let n = self.composite_3d(&mut enc, output_view, depth_view, draws, size, Some(store));
         if n > 0 {
             self.queue.submit(Some(enc.finish()));
         }
@@ -4005,12 +4042,12 @@ mod tests {
 
     #[test]
     fn scene3d_box_composites_over_the_2d_frame() {
-        use crate::scene3d;
         let Some(ctx) = GpuContext::headless().ok() else { return };
         let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
         let mut t = TextSystem::new();
         let id = 0x3D00_0001u64;
-        scene3d::upsert_scene(
+        let mut l = DisplayList::new(64.0, 64.0, Color::WHITE);
+        l.scenes_mut().upsert_json(
             id,
             r#"{"camera": {"position": [0, 0.6, 4.2], "lookAt": [0, 0, 0]},
                 "meshes": [{"geo": {"kind": "box"},
@@ -4025,10 +4062,9 @@ mod tests {
         assert_eq!(r.last_3d_meshes, 0, "no Scene3D items: nothing drawn");
         assert!(img0.chunks_exact(4).all(|p| p == [255, 255, 255, 255]));
         // Same frame with a scene viewport: the red box must land on top.
-        let mut l = DisplayList::new(64.0, 64.0, Color::WHITE);
         l.push(Item::Scene3D(Scene3DItem { scene_id: id, rect: [4.0, 4.0, 56.0, 56.0] }));
         let img = r.render_to_rgba(&l, &mut t, (64, 64), 1.0);
-        scene3d::remove_scene(id);
+        l.scenes_mut().remove(id);
         assert_eq!(r.last_3d_meshes, 1, "one visible box mesh drawn");
         let red = img.chunks_exact(4).filter(|p| p[0] > 150 && p[1] < 120 && p[2] < 120).count();
         assert!(red > 100, "box painted {red} reddish pixels");
@@ -4046,12 +4082,12 @@ mod tests {
     /// with the *last* mesh's transform+material (two overlapping blue boxes).
     #[test]
     fn scene3d_two_meshes_keep_their_own_transform_and_color() {
-        use crate::scene3d;
         let Some(ctx) = GpuContext::headless().ok() else { return };
         let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
         let mut t = TextSystem::new();
         let id = 0x3D00_0002u64;
-        scene3d::upsert_scene(
+        let mut l = DisplayList::new(64.0, 64.0, Color::WHITE);
+        l.scenes_mut().upsert_json(
             id,
             r#"{"camera": {"position": [0, 0, 5], "lookAt": [0, 0, 0]},
                 "meshes": [
@@ -4064,10 +4100,9 @@ mod tests {
                 ]}"#,
         )
         .unwrap();
-        let mut l = DisplayList::new(64.0, 64.0, Color::WHITE);
         l.push(Item::Scene3D(Scene3DItem { scene_id: id, rect: [0.0, 0.0, 64.0, 64.0] }));
         let img = r.render_to_rgba(&l, &mut t, (64, 64), 1.0);
-        scene3d::remove_scene(id);
+        l.scenes_mut().remove(id);
         assert_eq!(r.last_3d_meshes, 2, "both box meshes drawn");
 
         let is_red = |p: &[u8]| p[0] > 150 && p[1] < 120 && p[2] < 120;
@@ -4097,7 +4132,6 @@ mod tests {
     /// hardcoded `1.0` and the old pipeline used `BlendState::REPLACE`).
     #[test]
     fn scene3d_translucent_mesh_blends_over_the_2d_frame() {
-        use crate::scene3d;
         let Some(ctx) = GpuContext::headless().ok() else { return };
         let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
         let mut t = TextSystem::new();
@@ -4113,11 +4147,11 @@ mod tests {
         let mut l = DisplayList::new(64.0, 64.0, Color::WHITE);
         l.push(Item::Scene3D(Scene3DItem { scene_id: id, rect: [0.0, 0.0, 64.0, 64.0] }));
 
-        scene3d::upsert_scene(id, &desc(1.0)).unwrap();
+        l.scenes_mut().upsert_json(id, &desc(1.0)).unwrap();
         let opaque = r.render_to_rgba(&l, &mut t, (64, 64), 1.0);
-        scene3d::upsert_scene(id, &desc(0.35)).unwrap();
+        l.scenes_mut().upsert_json(id, &desc(0.35)).unwrap();
         let translucent = r.render_to_rgba(&l, &mut t, (64, 64), 1.0);
-        scene3d::remove_scene(id);
+        l.scenes_mut().remove(id);
         assert_eq!(r.last_3d_meshes, 1);
 
         let solid = px(&opaque, 64, 32, 32);
@@ -4131,7 +4165,6 @@ mod tests {
     /// primitive's UVs. The 2x2 checker gives one red and one blue quadrant on the plane.
     #[test]
     fn scene3d_material_texture_samples_with_uvs() {
-        use crate::scene3d;
         let Some(ctx) = GpuContext::headless().ok() else { return };
         let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
         let mut t = TextSystem::new();
@@ -4140,11 +4173,10 @@ mod tests {
             255, 0, 0, 255, 0, 0, 255, 255, // row 0
             0, 0, 255, 255, 255, 0, 0, 255, // row 1
         ];
-        // Upload directly onto this renderer: the staged global queue is shared across
-        // test threads and would be drained by any other renderer's frame.
-        r.upload_3d_texture(tex_id, &checker, 2, 2);
         let id = 0x3D00_0004u64;
-        scene3d::upsert_scene(
+        let mut l = DisplayList::new(64.0, 64.0, Color::WHITE);
+        l.scenes_mut().set_scene_texture(tex_id, checker, 2, 2).unwrap();
+        l.scenes_mut().upsert_json(
             id,
             r#"{"camera": {"position": [0, 0, 2], "lookAt": [0, 0, 0]},
                 "lights": [{"kind": "ambient", "color": [1,1,1], "intensity": 1}],
@@ -4153,12 +4185,14 @@ mod tests {
                             "transform": {"scale": [3, 3, 1]}}]}"#,
         )
         .unwrap();
-        let mut l = DisplayList::new(64.0, 64.0, Color::WHITE);
         l.push(Item::Scene3D(Scene3DItem { scene_id: id, rect: [0.0, 0.0, 64.0, 64.0] }));
         let img = r.render_to_rgba(&l, &mut t, (64, 64), 1.0);
-        scene3d::remove_scene(id);
-        scene3d::remove_scene_texture(tex_id);
+        l.scenes_mut().remove(id);
+        assert!(r.td_textures.contains_key(&TextureKey::Script(tex_id)));
+        l.scenes_mut().remove_scene_texture(tex_id);
         assert_eq!(r.last_3d_meshes, 1);
+        r.render_to_rgba(&l, &mut t, (64, 64), 1.0);
+        assert!(!r.td_textures.contains_key(&TextureKey::Script(tex_id)));
         let (mut reddish, mut bluish) = (0u32, 0u32);
         for y in 16..48u32 {
             for x in 16..48u32 {

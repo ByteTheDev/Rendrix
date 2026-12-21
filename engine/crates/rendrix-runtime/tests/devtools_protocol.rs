@@ -434,3 +434,26 @@ fn fragmented_websocket_text_frame_reassembles() {
     stop.store(true, Ordering::SeqCst);
     handle.join().unwrap();
 }
+
+#[test]
+fn server_drop_disconnects_unpolled_clients_and_partial_frames() {
+    let server = DevtoolsServer::start(0, "test", "test").unwrap();
+    let mut http = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    http.write_all(b"GET /json HTTP/1.1\r\n").unwrap();
+    http.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut client = Client::connect(server.port());
+    let tungstenite::stream::MaybeTlsStream::Plain(ws) = client.ws.get_mut() else {
+        unreachable!()
+    };
+    ws.write_all(&[0x81, 0x85, 1]).unwrap();
+    drop(server);
+    for stream in [&mut http, ws] {
+        let mut buf = Vec::new();
+        if let Err(e) = stream.read_to_end(&mut buf) {
+            assert!(!matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+        }
+    }
+}

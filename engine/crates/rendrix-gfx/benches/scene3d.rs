@@ -6,7 +6,6 @@
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use rendrix_css::Color;
-use rendrix_gfx::scene3d;
 use rendrix_gfx::{DisplayList, GpuContext, Item, Renderer, Scene3DItem, TextSystem};
 
 const COUNT: usize = 1000;
@@ -61,8 +60,8 @@ fn run(c: &mut Criterion) {
     let mut text = TextSystem::new();
     let (w, h) = (512u32, 512u32);
     let mut frame = |scene_id: u64, desc: &str| {
-        scene3d::upsert_scene(scene_id, desc).expect("scene");
         let mut list = DisplayList::new(w as f32, h as f32, Color::from_u8(10, 12, 16, 1.0));
+        list.scenes_mut().upsert_json(scene_id, desc).expect("scene");
         list.push(Item::Scene3D(Scene3DItem { scene_id, rect: [0.0, 0.0, w as f32, h as f32] }));
         let _ = r.render_to_rgba(&list, &mut text, (w, h), 1.0);
         (r.last_3d_draws, r.last_3d_instances)

@@ -216,3 +216,13 @@ impl Notifier {
         self.center.is_some()
     }
 }
+
+impl Drop for Notifier {
+    fn drop(&mut self) {
+        if let Ok(mut routes) = routes().lock() {
+            for identifier in self.shown.values() {
+                routes.remove(identifier);
+            }
+        }
+    }
+}

@@ -21,6 +21,7 @@ type Options<'a> = HashMap<&'a str, Value<'a>>;
 pub struct Portal {
     /// The complete set to bind, sent after each change.
     changes: Sender<Bindings>,
+    connection: Connection,
     bound: Bindings,
 }
 
@@ -85,6 +86,7 @@ impl Portal {
                 }
             }
         });
+        let owner = connection.clone();
         let (changes, queue) = channel::<Bindings>();
         std::thread::spawn(move || {
             let mut serial = 0;
@@ -116,7 +118,7 @@ impl Portal {
                 close_session(&connection, &last);
             }
         });
-        Ok(Portal { changes, bound: Bindings::new() })
+        Ok(Portal { changes, connection: owner, bound: Bindings::new() })
     }
 
     pub fn register(&mut self, accelerator: &Accelerator) -> Result<(), String> {
@@ -128,5 +130,13 @@ impl Portal {
         if self.bound.remove(&accelerator.canonical()).is_some() {
             let _ = self.changes.send(self.bound.clone());
         }
+    }
+}
+
+// Closing the private bus connection also wakes an unanswered portal request
+// and the activation listener, both of which can otherwise wait indefinitely.
+impl Drop for Portal {
+    fn drop(&mut self) {
+        let _ = self.connection.clone().close();
     }
 }

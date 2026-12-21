@@ -15,6 +15,7 @@ const CLOSED_BY_CALL: u32 = 3;
 type Live = Arc<Mutex<HashMap<u32, u32>>>;
 
 struct Server {
+    connection: Connection,
     proxy: Proxy<'static>,
     body_markup: bool,
 }
@@ -53,7 +54,7 @@ fn connect(tx: &Sender<DesktopEvent>, live: &Live) -> zbus::Result<Server> {
             }
         }
     });
-    Ok(Server { proxy, body_markup: capabilities.iter().any(|c| c == "body-markup") })
+    Ok(Server { connection, proxy, body_markup: capabilities.iter().any(|c| c == "body-markup") })
 }
 
 impl Notifier {
@@ -66,8 +67,7 @@ impl Notifier {
             self.server = Some(connect(&self.tx, &self.live).map_err(|e| format!("no notification service is available: {e}"))?);
         }
         let icon = request.icon.as_deref().and_then(|bytes| {
-            let path = std::env::temp_dir().join(format!("rendrix-note-{}-{}.{}", std::process::id(), request.id, extension(bytes)));
-            std::fs::write(&path, bytes).ok()?;
+            let path = notification_icon(bytes)?;
             self.icons.push(path.clone());
             Some(path.to_string_lossy().into_owned())
         });
@@ -103,6 +103,10 @@ impl Notifier {
 
 impl Drop for Notifier {
     fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            // Signal iterators hold their own connection references.
+            let _ = server.connection.close();
+        }
         for path in &self.icons {
             let _ = std::fs::remove_file(path);
         }

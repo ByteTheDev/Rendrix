@@ -365,7 +365,7 @@ impl JsRuntime {
             next_timer_ms = Some(next_timer_ms.map_or(poll, |t| t.min(poll)));
         }
         TickInfo {
-            wants_frame: h.raf_requested,
+            wants_frame: h.raf_requested || !h.window_commands.is_empty() || !h.window_open_requests.is_empty() || !h.window_close_requests.is_empty(),
             next_timer_ms,
             pending_io: h.pending_fetches > 0 || !h.immediate_fetches.is_empty() || !h.ws_overflow.is_empty() || h.desktop_events_queued() || h.media.is_active(),
         }

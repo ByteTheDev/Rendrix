@@ -61,6 +61,24 @@ fn extension(bytes: &[u8]) -> &'static str {
     }
 }
 
+// Notification ids restart in each JS realm. Never overwrite another
+// window's icon, even if several notifiers use the same id concurrently.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn notification_icon(bytes: &[u8]) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("rendrix-note-{}-{id}.{}", std::process::id(), extension(bytes)));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+    if file.write_all(bytes).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    Some(path)
+}
+
 #[cfg(not(target_os = "ios"))]
 mod shortcuts {
     use super::*;
@@ -314,8 +332,7 @@ mod notifications {
         pub fn show(&mut self, request: &NotificationRequest) -> Result<(), String> {
             let app_id = register_app_id(&request.app_name)?;
             let icon_url = request.icon.as_deref().and_then(|bytes| {
-                let path = std::env::temp_dir().join(format!("rendrix-toast-{}-{}.{}", std::process::id(), request.id, extension(bytes)));
-                std::fs::write(&path, bytes).ok()?;
+                let path = notification_icon(bytes)?;
                 let url = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
                 self.icons.push(path);
                 Some(url)

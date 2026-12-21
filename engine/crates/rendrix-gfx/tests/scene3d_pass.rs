@@ -2,26 +2,17 @@
 //! They skip when no adapter is available, like the other renderer tests.
 
 use rendrix_css::Color;
-use rendrix_gfx::scene3d;
 use rendrix_gfx::{DisplayList, GpuContext, Item, Renderer, Scene3DItem, TextSystem};
 
 const W: u32 = 256;
 const H: u32 = 256;
 
-/// Each render gets its own scene id: the store is process-global and these tests run in
-/// parallel threads.
-fn scene_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1000);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
 fn render(desc: &str, w: u32, h: u32) -> Option<(Vec<u8>, usize, usize)> {
     let ctx = GpuContext::headless().ok()?;
     let mut r = Renderer::new(ctx.device, ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
-    let id = scene_id();
-    scene3d::upsert_scene(id, desc).expect("scene desc");
+    let id = 1;
     let mut list = DisplayList::new(w as f32, h as f32, Color::from_u8(18, 18, 22, 1.0));
+    list.scenes_mut().upsert_json(id, desc).expect("scene desc");
     list.push(Item::Scene3D(Scene3DItem { scene_id: id, rect: [0.0, 0.0, w as f32, h as f32] }));
     let mut text = TextSystem::new();
     let rgba = r.render_to_rgba(&list, &mut text, (w, h), 1.0);

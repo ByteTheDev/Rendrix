@@ -4,10 +4,14 @@
 pub mod desktop;
 pub mod engine_trait;
 pub mod host;
+#[cfg(not(target_arch = "wasm32"))]
+mod lifetime;
 pub mod media;
 pub mod video_pipeline;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod quickjs;
+#[cfg(not(target_arch = "wasm32"))]
+mod socket;
 pub mod runtime;
 pub mod scene3d;
 pub mod sourcemap;
