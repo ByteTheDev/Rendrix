@@ -65,10 +65,29 @@ export async function loadProject(dir) {
 
 function normalizePermissions(p = {}) {
   const list = v => (Array.isArray(v) ? v.map(String) : []);
-  return {
-    network: p.network === true, fs_read: list(p.fs_read), fs_write: list(p.fs_write),
-    notifications: p.notifications === true, shortcuts: p.shortcuts === true, tray: p.tray === true,
+  const out = {
+    network: p.network === true,
+    fs_read: list(p.fs_read),
+    fs_write: list(p.fs_write),
+    notifications: p.notifications === true,
+    shortcuts: p.shortcuts === true,
+    tray: p.tray === true,
   };
+  if (Array.isArray(p.network_allowlist)) out.network_allowlist = list(p.network_allowlist);
+  if (p.network_server === true) out.network_server = true;
+  if (Array.isArray(p.env_read)) out.env_read = list(p.env_read);
+  if (Array.isArray(p.env_write)) out.env_write = list(p.env_write);
+  if (p.process === true) out.process = true;
+  if (Array.isArray(p.process_allowlist)) out.process_allowlist = list(p.process_allowlist);
+  if (p.keychain === true) out.keychain = true;
+  if (p.screen_capture === true) out.screen_capture = true;
+  if (p.media_capture === true) out.media_capture = true;
+  if (p.background_service === true) out.background_service = true;
+  if (p.db === true) out.db = true;
+  if (Number.isFinite(p.max_execution_ms) && p.max_execution_ms > 0) out.max_execution_ms = Math.floor(p.max_execution_ms);
+  if (Number.isFinite(p.max_memory_mb) && p.max_memory_mb > 0) out.max_memory_mb = Math.floor(p.max_memory_mb);
+  if (typeof p.csp === 'string') out.csp = p.csp;
+  return out;
 }
 
 // ----- module resolution ----------------------------------------------------------------------
