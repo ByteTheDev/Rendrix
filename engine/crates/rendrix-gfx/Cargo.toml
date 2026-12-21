@@ -11,6 +11,7 @@ doctest = false
 web-time = "1"
 rendrix-css.workspace = true
 rendrix-layout.workspace = true
+rendrix-sched.workspace = true
 cosmic-text.workspace = true
 wgpu.workspace = true
 

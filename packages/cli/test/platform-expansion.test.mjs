@@ -16,6 +16,14 @@ test('validateConfig accepts valid config and catches invalid fields', () => {
   assert.equal(w.warnings.length, 1);
 });
 
+test('validateConfig checks the rendering section', () => {
+  const errors = rendering => validateConfig({ name: 'demo', rendering }).errors;
+  assert.deepEqual(errors({ threading: 'auto', workerThreads: 'auto', frameRate: 'display', powerMode: 'balanced' }), []);
+  assert.deepEqual(errors({ threading: 'single', workerThreads: 0, frameRate: 144, powerMode: 'efficiency' }), []);
+  assert.equal(errors({ threading: 'many', workerThreads: 17, frameRate: 0, powerMode: 'max', turbo: true }).length, 5);
+  assert.equal(errors('fast').length, 1);
+});
+
 test('auditProject detects overbroad permissions and risky code patterns', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'rendrix-audit-'));
   try {

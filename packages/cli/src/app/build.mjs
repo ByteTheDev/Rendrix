@@ -3,7 +3,7 @@
 //   project/  rendrix.json, index.html, src/**/*.{ts,tsx,js}, assets…
 //      │  TypeScript compiler API: type-check, then per-module transpile to ES modules
 //      ▼
-//   rendrix-app/1 bundle (JSON): { html, modules{path→js}, sourceMaps{path→map}, assets{path→text|base64}, window, permissions }
+//   rendrix-app/1 bundle (JSON): { html, modules{path→js}, sourceMaps{path→map}, assets{path→text|base64}, window, permissions, rendering }
 //
 // The runtime never sees TypeScript: every module is plain ES2022 JavaScript before it is executed.
 // Bare imports are resolved here (node_modules ESM); the runtime resolves only bundle-relative ids.
@@ -28,6 +28,7 @@
 import ts from 'typescript';
 import path from 'node:path';
 import { readFile, readdir, stat, writeFile, mkdir } from 'node:fs/promises';
+import { renderingErrors } from './rendering.mjs';
 
 export const BUNDLE_FORMAT = 'rendrix-app/1';
 const BUILTIN_MODULES = new Set(['rendrix', 'rendrix/jsx-runtime', 'rendrix/jsx-dev-runtime']);
@@ -52,6 +53,8 @@ export async function loadProject(dir) {
   catch (e) { throw new BuildError(`${path.join(dir, 'rendrix.json')}: ${e.code === 'ENOENT' ? 'not found. Run this command inside a Rendrix project (or run `rendrix init`).' : e.message}`); }
   const name = raw.name;
   if (typeof name !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name)) throw new BuildError('rendrix.json: "name" must be 1-64 letters, digits, "-" or "_", starting with a letter');
+  const mistakes = renderingErrors(raw.rendering);
+  if (mistakes.length) throw new BuildError(`rendrix.json: ${mistakes.join('; ')}`);
   const win = raw.window || {};
   const size = (v, d) => (Number.isInteger(v) && v >= 100 && v <= 8192 ? v : d);
   return {
@@ -60,6 +63,7 @@ export async function loadProject(dir) {
     width: size(win.width, 960), height: size(win.height, 640),
     entry: raw.entry || 'index.html',
     permissions: normalizePermissions(raw.permissions),
+    rendering: raw.rendering,
   };
 }
 
@@ -327,7 +331,7 @@ export async function buildApp(projectDir, { typecheck = true, checkJs = false }
 
   const bundle = {
     format: BUNDLE_FORMAT, name: project.name, title: project.title, width: project.width, height: project.height,
-    html, modules, sourceMaps, assets, permissions: project.permissions,
+    html, modules, sourceMaps, assets, permissions: project.permissions, rendering: project.rendering,
   };
   return { bundle, project, warnings, sources };
 }

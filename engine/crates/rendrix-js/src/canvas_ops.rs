@@ -96,7 +96,7 @@ fn run(host: &DomHost, op: &str, args: &[Val]) -> Result<Val, String> {
         }
         // Straight RGBA of a rectangle of a decoded image: url, x, y, w, h.
         "canvas_image_data" => {
-            let e = host.engine.borrow().image_entry(str_of(args, 0)).ok_or("InvalidStateError: the image has not loaded")?;
+            let e = host.engine.borrow().image_pixels(str_of(args, 0)).ok_or("InvalidStateError: the image has not loaded")?;
             let [x, y, w, h] = [1, 2, 3, 4].map(|i| num(args, i) as usize);
             if x + w > e.width as usize || y + h > e.height as usize {
                 return Err("OperationError: the rectangle is outside the image".to_string());
@@ -312,7 +312,7 @@ fn draw_canvas(host: &DomHost, n: u32, src: u32, (from, to): ([f32; 4], [f32; 4]
 
 /// `drawImage` from a decoded image; one that has not loaded paints nothing.
 fn draw_url(host: &DomHost, n: u32, url: &str, (from, to): ([f32; 4], [f32; 4])) -> Result<(), String> {
-    let entry = host.engine.borrow().image_entry(url);
+    let entry = host.engine.borrow().image_pixels(url);
     let Some(e) = entry.filter(|e| in_source(from, e.width, e.height)) else { return Ok(()) };
     with(host, n, |c| c.draw_image(&e.rgba, (e.width, e.height), Some(e.id as u64), from, to))
 }
@@ -590,30 +590,49 @@ fn fill_text(
 
 pub use rendrix_gfx::canvas::CanvasUpload;
 
-/// Hand everything an engine changed since the last frame to its renderer: retired and decoded
-/// images, video frames, and canvases. Accelerated canvases are bound, not uploaded.
-pub fn flush_uploads(engine: &rendrix_core::Engine, renderer: &mut rendrix_gfx::Renderer) {
-    for id in engine.take_retired_images() {
-        renderer.free_image(id);
-    }
-    for img in engine.take_image_uploads() {
-        renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
-    }
-    for frame in engine.take_video_uploads() {
-        renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
-    }
-    for up in take_canvas_uploads(engine) {
-        if let Some(view) = &up.view {
-            renderer.bind_canvas(up.node, view, up.width, up.height, up.opaque);
-        } else if up.rgba.is_empty() {
-            renderer.remove_canvas(up.node);
-        } else {
-            match up.dirty {
-                Some(r) if r[2] * r[3] * 2 < up.width * up.height => renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r),
-                _ => renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
+/// Everything an engine changed since the last frame that its renderer has to know: retired and
+/// decoded images, video frames, and canvases.
+pub struct Uploads {
+    retired: Vec<rendrix_gfx::ImageId>,
+    images: Vec<rendrix_core::ImageEntry>,
+    videos: Vec<rendrix_core::VideoFrameUpload>,
+    canvases: Vec<CanvasUpload>,
+}
+
+pub fn take_uploads(engine: &rendrix_core::Engine) -> Uploads {
+    Uploads { retired: engine.take_retired_images(), images: engine.take_image_uploads(), videos: engine.take_video_uploads(), canvases: take_canvas_uploads(engine) }
+}
+
+impl Uploads {
+    /// Hand it over. Accelerated canvases are bound, not uploaded.
+    pub fn apply(self, renderer: &mut rendrix_gfx::Renderer) {
+        for id in self.retired {
+            renderer.free_image(id);
+        }
+        for img in self.images {
+            renderer.upload_image_as(img.id, &img.rgba, img.width, img.height);
+        }
+        for frame in self.videos {
+            renderer.upload_video(frame.node, &frame.rgba, frame.width, frame.height);
+        }
+        for up in self.canvases {
+            if let Some(view) = &up.view {
+                renderer.bind_canvas(up.node, view, up.width, up.height, up.opaque);
+            } else if up.rgba.is_empty() {
+                renderer.remove_canvas(up.node);
+            } else {
+                match up.dirty {
+                    Some(r) if r[2] * r[3] * 2 < up.width * up.height => renderer.update_canvas_region(up.node, &up.rgba, up.width, up.height, r),
+                    _ => renderer.upload_canvas(up.node, &up.rgba, up.width, up.height),
+                }
             }
         }
     }
+}
+
+/// [`take_uploads`] straight into a renderer.
+pub fn flush_uploads(engine: &rendrix_core::Engine, renderer: &mut rendrix_gfx::Renderer) {
+    take_uploads(engine).apply(renderer);
 }
 
 pub fn take_canvas_uploads(engine: &rendrix_core::Engine) -> Vec<CanvasUpload> {

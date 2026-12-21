@@ -1,6 +1,7 @@
-//! The native window driver: winit event loop → per-window `Session`, `Renderer` → wgpu surface.
+//! The native window driver: winit event loop → per-window `Session` → `Presenter` → wgpu surface.
 
 use crate::bundle::AppBundle;
+use crate::present::{Miss, Presenter, WindowScreen, THREADED};
 use crate::session::{KeyInput, Mods, Session, SystemClipboard};
 use accesskit_winit::Adapter;
 use rendrix_css::Cursor;
@@ -25,12 +26,15 @@ const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 /// `docs/COMPATIBILITY.md`).
 struct WindowState {
     window: Arc<Window>,
-    /// `None` while Android has the app suspended (the native window is gone); recreated on resume.
-    surface: Option<wgpu::Surface<'static>>,
+    /// Renderer and swapchain. Has no screen while Android has the app suspended (the native window
+    /// is gone); it gets one back on resume.
+    presenter: Presenter,
     instance: wgpu::Instance,
     config: wgpu::SurfaceConfiguration,
-    renderer: Renderer,
     session: Session,
+    pace: Pace,
+    /// When the monitor list and window placement were last handed to scripts, unless stale.
+    placement: Option<Instant>,
     mods: ModifiersState,
     devtools: Option<crate::devtools::Devtools>,
     // OS window ids may be reused while children are still open.
@@ -52,13 +56,64 @@ struct WindowState {
     ime_on: bool,
 }
 
+/// When a window may start its frames.
+struct Pace {
+    /// Start of the last frame.
+    last: Instant,
+    /// Not before this, although something asked for one.
+    not_before: Option<Instant>,
+    /// Time between two refreshes of the window's display.
+    refresh: Duration,
+    /// Time between two frames when the application limits its frame rate.
+    limit: Option<Duration>,
+    /// Nobody can see the window.
+    hidden: bool,
+    /// Nothing was presented yet, or what was is gone.
+    blank: bool,
+}
+
+/// Frames of a hidden window: enough for `requestAnimationFrame` code to notice, as in browsers.
+const HIDDEN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How old the monitor list and window placement scripts see may get while the page repaints.
+const PLACEMENT_REFRESH: Duration = Duration::from_millis(500);
+
+/// Bytes of decoded images handed to the GPU in one frame.
+const UPLOAD_BUDGET: usize = 16 << 20;
+
+impl Pace {
+    /// How long to put a frame off, if at all.
+    fn hold(&self, now: Instant) -> Option<Instant> {
+        self.not_before.filter(|t| *t > now)
+    }
+
+    /// Decide when the next frame may start. A frame that presented something is followed at the
+    /// presenter's pace, which is the display's. One that did not has nothing to wait for, so it
+    /// is timed here: `requestAnimationFrame` runs once per refresh either way.
+    fn after_frame(&mut self, presented: bool) {
+        let gap = if self.hidden { Some(HIDDEN_INTERVAL) } else { [self.limit, (!presented).then_some(self.refresh)].into_iter().flatten().max() };
+        self.not_before = gap.map(|g| self.last + g);
+    }
+}
+
+/// Time between refreshes of the display showing `window`.
+fn refresh_interval(window: &Window) -> Duration {
+    let hz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).unwrap_or(60_000).clamp(10_000, 1_000_000);
+    Duration::from_secs_f64(1000.0 / hz as f64)
+}
+
+/// A window's swapchain for its presenter.
+fn screen(window: &Arc<Window>, surface: wgpu::Surface<'static>, config: &wgpu::SurfaceConfiguration) -> Box<WindowScreen> {
+    let w = window.clone();
+    Box::new(WindowScreen::new(surface, config.clone(), Box::new(move || w.pre_present_notify())))
+}
+
 struct App {
     bundle: AppBundle,
     windows: HashMap<WindowId, WindowState>,
     next_owner: u64,
     error: Option<String>,
     start: Instant,
-    frames: u64,
     /// Delivers AccessKit action requests to the main loop thread (AT callbacks may fire on any
     /// thread, but `Session` is main-thread only).
     a11y_proxy: Option<EventLoopProxy<accesskit_winit::Event>>,
@@ -141,7 +196,7 @@ fn run_event_loop_inner(
     devtools_server: Option<crate::devtools_protocol::DevtoolsServer>,
 ) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App { bundle, windows: HashMap::new(), next_owner: 0, error: None, start: Instant::now(), frames: 0, a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), devtools, #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))] devtools_server, dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
+    let mut app = App { bundle, windows: HashMap::new(), next_owner: 0, error: None, start: Instant::now(), a11y_proxy: None, trace: std::env::var_os("RENDRIX_TRACE_EVENTS").is_some(), devtools, #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))] devtools_server, dump: std::env::var_os("RENDRIX_DUMP_FRAME").map(|p| (std::path::PathBuf::from(p), Instant::now() - Duration::from_secs(1))), hot_mtime: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] pads: crate::gamepad::Pads::new(), pads_active: false };
     app.a11y_proxy = Some(event_loop.create_proxy());
     event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
     match app.error.take() {
@@ -335,12 +390,12 @@ fn refresh_safe_area(state: &mut WindowState) {
 fn recover_gpu(state: &mut WindowState) -> Result<(), String> {
     let lost = state.session.engine.borrow().gpu.as_ref().and_then(|g| g.health.lost());
     let Some(reason) = lost else { return Ok(()) };
-    let ctx = GpuContext::new(state.surface.as_ref(), Some(state.instance.clone())).map_err(|e| format!("GPU device lost ({reason}) and not replaced: {e}"))?;
+    let (instance, format) = (state.instance.clone(), state.config.format);
+    let ctx = state.presenter.replace_renderer(|surface| {
+        let ctx = GpuContext::new(surface, Some(instance)).map_err(|e| format!("GPU device lost ({reason}) and not replaced: {e}"))?;
+        Ok((Renderer::new(ctx.device.clone(), ctx.queue.clone(), format), ctx))
+    })?;
     eprintln!("[rendrix] GPU device lost ({reason}); continuing on {}", ctx.adapter_name());
-    if let Some(surface) = &state.surface {
-        surface.configure(&ctx.device, &state.config);
-    }
-    state.renderer = Renderer::new(ctx.device.clone(), ctx.queue.clone(), state.config.format);
     state.session.replace_gpu(ctx);
     Ok(())
 }
@@ -348,17 +403,28 @@ fn recover_gpu(state: &mut WindowState) -> Result<(), String> {
 /// Match the surface and session to the window's current size.
 fn resize_window_state(state: &mut WindowState) {
     let size = surface_size(&state.window);
-    if size.width == 0 || size.height == 0 {
+    let empty = size.width == 0 || size.height == 0;
+    // The last frame has the old size: nothing but a new one may be shown.
+    state.presenter.pause(true);
+    state.pace.not_before = None;
+    state.placement = None;
+    if empty {
         return;
     }
-    state.config.width = size.width;
-    state.config.height = size.height;
-    if let Some(surface) = &state.surface {
-        surface.configure(state.renderer.device(), &state.config);
-    }
+    (state.config.width, state.config.height) = (size.width, size.height);
     let s = state.window.scale_factor();
     state.session.resize((size.width as f64 / s) as f32, (size.height as f64 / s) as f32, s as f32);
     refresh_safe_area(state);
+}
+
+impl WindowState {
+    /// Ask for a frame as soon as the window may have one.
+    fn want_frame(&mut self) {
+        match self.pace.hold(Instant::now()) {
+            Some(at) => self.frame_wake = Some(self.frame_wake.map_or(at, |w| w.min(at))),
+            None => self.window.request_redraw(),
+        }
+    }
 }
 
 impl App {
@@ -407,7 +473,23 @@ impl App {
         // Android has no OS backend: the host refuses these APIs there.
         #[cfg(target_os = "android")]
         let desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>> = None;
+        let rendering = self.bundle.rendering.resolve();
         let mut session = Session::new_native(&self.bundle, Box::new(SystemClipboard::new()), (lw as f32, lh as f32, scale as f32), desktop, ctx)?;
+        let waker = window.clone();
+        let presenter = Presenter::new(renderer, screen(&window, surface, &config), (config.width, config.height), THREADED && rendering.render_thread, Box::new(move || waker.request_redraw()));
+        {
+            let mut engine = session.engine.borrow_mut();
+            engine.threads = rendering.threads;
+            if rendering.threads > 1 {
+                engine.decode_images_in_background();
+                engine.upload_budget = UPLOAD_BUDGET;
+            }
+            // Without a render thread there is nobody to continue it.
+            engine.record_motion = presenter.threaded();
+        }
+        let refresh = refresh_interval(&window);
+        presenter.set_interval(refresh);
+        let pace = Pace { last: Instant::now(), not_before: None, refresh, limit: rendering.frame_interval, hidden: false, blank: true };
         // Mobile opens the soft keyboard only once a text control has focus.
         window.set_ime_allowed(!MOBILE);
         // Attach the screen-reader bridge before first show; a missing proxy (tests) skips it.
@@ -420,7 +502,7 @@ impl App {
         self.next_owner += 1;
         window.set_visible(true);
         window.request_redraw();
-        self.windows.insert(id, WindowState { owner, frame_wake: None, devtools, mods: ModifiersState::empty(), window, surface: Some(surface), instance, config, renderer, session, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: false, a11y, a11y_cache: None });
+        self.windows.insert(id, WindowState { owner, frame_wake: None, devtools, mods: ModifiersState::empty(), window, presenter, instance, config, session, pace, placement: None, cursor_pos: PhysicalPosition::new(0.0, 0.0), script_id, hovered_file: false, #[cfg(any(target_os = "android", target_os = "ios"))] ime_on: false, a11y, a11y_cache: None });
         let state = self.windows.get_mut(&id).expect("just inserted");
         if MOBILE {
             state.session.set_max_touch_points(5);
@@ -509,9 +591,18 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         let Some(state) = self.windows.get_mut(&id) else { return };
-        if state.surface.is_none() {
+        if !state.presenter.has_screen() {
             return;
         }
+        if let Some(at) = state.pace.hold(Instant::now()) {
+            state.frame_wake = Some(state.frame_wake.map_or(at, |w| w.min(at)));
+            return;
+        }
+        // One frame at a time: the presenter asks for this redraw again when it is done.
+        if !state.presenter.ready() {
+            return;
+        }
+        state.pace.last = Instant::now();
         if MOBILE {
             refresh_safe_area(state);
         }
@@ -580,8 +671,15 @@ impl App {
                 WC::SetTaskbarProgress(_, _) | WC::SetBadge(_) | WC::SetTitle(_) | WC::Close | WC::Resize(_, _) | WC::Quit => {}
             }
         }
-        // Keep sys.monitors() and window.saveState() fresh with zero per-frame allocation when idle.
-        if info.repainted || !info.window_commands.is_empty() {
+        // Keep sys.monitors() and window.saveState() fresh. Asking the system takes longer than many
+        // frames do, so only when something may have changed, or it has been a while.
+        if !info.window_commands.is_empty() {
+            state.placement = None;
+        }
+        if state.placement.is_none_or(|t| info.repainted && t.elapsed() > PLACEMENT_REFRESH) {
+            state.placement = Some(Instant::now());
+            state.pace.refresh = refresh_interval(&state.window);
+            state.presenter.set_interval(state.pace.refresh);
             let monitors: Vec<serde_json::Value> = state
                 .window
                 .available_monitors()
@@ -634,52 +732,28 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        if info.repainted || self.frames == 0 {
-            let Some(surface) = &state.surface else { return };
-            let frame = match surface.get_current_texture() {
-                Ok(f) => f,
-                Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                    surface.configure(state.renderer.device(), &state.config);
-                    state.window.request_redraw();
-                    return;
-                }
-                // No image was free in time (occluded or minimized on some compositors). The display
-                // list was already consumed, so ask for a forced present instead of losing the frame.
-                Err(wgpu::SurfaceError::Timeout) => {
-                    self.frames = 0;
-                    state.window.request_redraw();
-                    return;
-                }
-                Err(e) => {
-                    self.error = Some(format!("surface: {e}"));
-                    event_loop.exit();
-                    return;
-                }
-            };
-            let view = frame.texture.create_view(&Default::default());
-            {
-                let engine = state.session.engine.borrow();
-                rendrix_js::canvas_ops::flush_uploads(&engine, &mut state.renderer);
-                let mut text = engine.text_borrow();
-                state.renderer.render(engine.display_list(), &mut text, &view, (size.width, size.height), state.window.scale_factor() as f32);
-            }
-            state.session.observe(&mut state.renderer);
-            state.window.pre_present_notify();
-            frame.present();
-            self.frames += 1;
-            if let Some((path, last)) = self.dump.clone() {
+        let missed = state.presenter.missed();
+        if let Some(Miss::Fatal(e)) = missed {
+            self.error = Some(e);
+            event_loop.exit();
+            return;
+        }
+        let present = info.repainted || state.pace.blank || missed.is_some();
+        if present {
+            let (size, scale) = ((size.width, size.height), state.window.scale_factor() as f32);
+            state.presenter.pause(state.pace.hidden);
+            state.presenter.submit(&mut state.session, size, scale);
+            state.session.observe(state.presenter.rendered());
+            state.pace.blank = false;
+            if let Some((path, last)) = &mut self.dump {
                 if last.elapsed() > Duration::from_millis(150) {
-                    if let Some((_, last_mut)) = self.dump.as_mut() {
-                        *last_mut = Instant::now();
-                    }
-                    let engine = state.session.engine.borrow();
-                    let mut text = engine.text_borrow();
-                    let scale = state.window.scale_factor() as f32;
-                    let rgba = state.renderer.render_to_rgba(engine.display_list(), &mut text, (size.width, size.height), scale);
-                    let _ = image::save_buffer(&path, &rgba, size.width, size.height, image::ColorType::Rgba8);
+                    *last = Instant::now();
+                    let rgba = state.presenter.capture(&state.session, size, scale);
+                    let _ = image::save_buffer(&*path, &rgba, size.0, size.1, image::ColorType::Rgba8);
                 }
             }
         }
+        state.pace.after_frame(present);
         // Fresh display list → push the accessibility tree, but only while AT is listening, and
         // only the nodes whose semantics changed since the last push.
         if info.repainted {
@@ -689,10 +763,10 @@ impl App {
                 }
             }
         }
-        if info.continuous {
-            state.window.request_redraw();
-        }
         state.frame_wake = info.next_wake_s.and_then(|t| wake_at(t, state.session.now_s()));
+        if info.continuous {
+            state.want_frame();
+        }
     }
 }
 
@@ -701,9 +775,9 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
         if !self.windows.is_empty() {
             // Back from suspension: the app state survived, only the native surface did not.
             for state in self.windows.values_mut() {
-                if state.surface.is_none() {
+                if !state.presenter.has_screen() {
                     match state.instance.create_surface(state.window.clone()) {
-                        Ok(surface) => state.surface = Some(surface),
+                        Ok(surface) => state.presenter.set_screen(Some(screen(&state.window, surface, &state.config))),
                         Err(e) => {
                             self.error = Some(format!("recreate surface: {e}"));
                             event_loop.exit();
@@ -712,7 +786,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     }
                     resize_window_state(state);
                     // The new surface holds nothing yet: present even if the page is unchanged.
-                    self.frames = 0;
+                    state.pace.blank = true;
                     state.window.request_redraw();
                 }
             }
@@ -730,7 +804,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
         // Android destroys the native window here; the surface must not outlive it.
         if cfg!(target_os = "android") {
             for state in self.windows.values_mut() {
-                state.surface = None;
+                state.presenter.set_screen(None);
             }
         }
     }
@@ -778,7 +852,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                 .map(|(wid, _)| *wid);
             if let Some(wid) = target_id {
                 if let Some(state) = self.windows.get_mut(&wid) {
-                    let renderer = &mut state.renderer;
+                    let presenter = &mut state.presenter;
                     let window = &state.window;
                     let outcome = server.poll(&mut state.session, &mut |session| {
                         let size = surface_size(window);
@@ -786,11 +860,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                             return Err("window has zero drawable size".into());
                         }
                         session.engine.borrow_mut().ensure_layout();
-                        let engine = session.engine.borrow();
-                        rendrix_js::canvas_ops::flush_uploads(&engine, renderer);
-                        let mut text = engine.text_borrow();
-                        let scale = window.scale_factor() as f32;
-                        let rgba = renderer.render_to_rgba(engine.display_list(), &mut text, (size.width, size.height), scale);
+                        let rgba = presenter.capture(session, (size.width, size.height), window.scale_factor() as f32);
                         crate::devtools_protocol::encode_png(&rgba, size.width, size.height)
                     });
                     if outcome.handled {
@@ -806,8 +876,9 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
         for state in self.windows.values_mut() {
             let next = state.session.pump();
             let tick = state.session.js.tick_info();
-            if state.session.engine.borrow().needs_update() || tick.wants_frame {
-                state.window.request_redraw();
+            let wanted = state.session.engine.borrow().needs_update() || tick.wants_frame;
+            if wanted {
+                state.want_frame();
             }
             need_wait |= tick.pending_io;
             // Session clocks start at different instants. Convert each deadline
@@ -863,6 +934,20 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(state) = self.windows.get_mut(&id) {
                     resize_window_state(state);
+                }
+            }
+            WindowEvent::Moved(_) => {
+                // Possibly onto a display with another refresh rate.
+                if let Some(state) = self.windows.get_mut(&id) {
+                    state.placement = None;
+                }
+                return;
+            }
+            WindowEvent::Occluded(hidden) => {
+                if let Some(state) = self.windows.get_mut(&id) {
+                    state.pace.hidden = hidden;
+                    state.pace.not_before = None;
+                    state.presenter.pause(hidden);
                 }
             }
             WindowEvent::ModifiersChanged(m) => {

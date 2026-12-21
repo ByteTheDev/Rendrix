@@ -89,6 +89,8 @@ pub(crate) struct Painter<'a> {
     ctx3d: Vec<Option<Mat4>>,
     /// Elements with a `view-transition-name` and the display items each painted.
     pub vt_ranges: Vec<crate::viewtx::NamedRange>,
+    /// Motion shown by the items painted so far.
+    pub motions: Vec<crate::motion::Motion>,
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -260,7 +262,7 @@ fn clamp_content(content: &Arc<InlineContent>, max_width: f32, engine: &Engine) 
 impl<'a> Painter<'a> {
     pub fn new(engine: &'a Engine, res: &'a LayoutResult, list: DisplayList, root: NodeId) -> Self {
         let (list_w, list_h) = (list.width, list.height);
-        Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root, text_mask: false, ctx3d: vec![None], vt_ranges: Vec::new() }
+        Painter { engine, res, list, hits: Vec::new(), scrolls: Vec::new(), xf: vec![IDENTITY], clips: vec![[0.0, 0.0, list_w, list_h]], skip_body_bg: None, root, text_mask: false, ctx3d: vec![None], vt_ranges: Vec::new(), motions: Vec::new() }
     }
 
     /// Paint the constraint-validation bubble: a soft-shadowed rounded surface in the app's own
@@ -460,6 +462,12 @@ impl<'a> Painter<'a> {
             && !style.clips_overflow();
         // The full matrix of this box in the coordinates it is emitted in.
         let mut f3 = IDENTITY4;
+        // Motion a presenter can continue needs its transform and its layer in the list even
+        // while they do nothing.
+        let mut moving = if self.engine.record_motion && is_real && !three_d && style.offset_path.is_none() { self.engine.moving(node.id as NodeId) } else { None };
+        if let Some(m) = &mut moving {
+            m.motion.rect = [x, y, b.width, b.height];
+        }
         if three_d {
             if style.has_transform() {
                 let own = transform_matrix4(&style.full_transform(), style.transform_origin, b.width, b.height);
@@ -493,9 +501,11 @@ impl<'a> Painter<'a> {
             let cum = mat_mul(self.cur_xf(), flat);
             self.xf.push(cum);
             popped_xf = true;
-        } else if style.has_transform() {
-            let m = transform_matrix(&style.full_transform(), style.transform_origin, b.width, b.height);
-            let full = mat_mul(mat_mul([1.0, 0.0, 0.0, 1.0, x, y], m), [1.0, 0.0, 0.0, 1.0, -x, -y]);
+        } else if style.has_transform() || moving.as_ref().is_some_and(|m| m.transform) {
+            let full = crate::motion::box_transform(&style, [x, y, b.width, b.height]);
+            if let Some(m) = &mut moving {
+                m.motion.transform = Some(self.list.items.len());
+            }
             self.list.push(Item::PushTransform(full));
             let cum = mat_mul(self.cur_xf(), full);
             self.xf.push(cum);
@@ -517,7 +527,8 @@ impl<'a> Painter<'a> {
         // `mask-image`: the layer samples the image's alpha per pixel, so a spatially varying
         // mask stays exact instead of collapsing to one average alpha. An unresolved image
         // paints no mask.
-        let mask = style.mask_image.as_deref().and_then(|url| self.engine.image_entry(url)).map(|img| MaskInfo {
+        // Without its pixels a mask would let everything through, so this waits for them.
+        let mask = style.mask_image.as_deref().and_then(|url| self.engine.image_pixels(url)).map(|img| MaskInfo {
             image: u64::from(img.id),
             // One tile placed by `mask-size`/`mask-position`. With both at their initial values the
             // image covers the border box (a single image tile cannot repeat).
@@ -546,8 +557,12 @@ impl<'a> Painter<'a> {
             || polygon.is_some()
             || style.mix_blend_mode != rendrix_css::BlendMode::Normal
             || style.isolation
-            || effect.is_some();
+            || effect.is_some()
+            || moving.as_ref().is_some_and(|m| m.opacity);
         if needs_layer {
+            if let Some(m) = &mut moving {
+                m.motion.layer = Some(self.list.items.len());
+            }
             self.list.push(Item::PushLayer(LayerInfo {
                 blend: style.mix_blend_mode,
                 isolate: style.isolation,
@@ -575,6 +590,7 @@ impl<'a> Painter<'a> {
                 pops.push(Item::PopFilter);
             }
         }
+        self.motions.extend(moving.map(|m| m.motion));
         // `clip-path` clips the whole box (background included), so it wraps everything
         // below and pops before the markers above (pushed last, popped first).
         let mut pushed_clip_path = false;

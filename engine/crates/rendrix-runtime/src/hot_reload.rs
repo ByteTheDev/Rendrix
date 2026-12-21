@@ -186,6 +186,7 @@ pub fn apply_module_update(
         modules: changed.clone(),
         source_maps: BTreeMap::new(),
         assets: BTreeMap::new(),
+        rendering: Default::default(),
         permissions: crate::bundle::PermissionConfig {
             network: false,
             fs_read: perms

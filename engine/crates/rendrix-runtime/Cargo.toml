@@ -19,6 +19,7 @@ rendrix-dom.workspace = true
 rendrix-css.workspace = true
 rendrix-gfx.workspace = true
 rendrix-js.workspace = true
+rendrix-sched.workspace = true
 wgpu.workspace = true
 image.workspace = true
 serde.workspace = true

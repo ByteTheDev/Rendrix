@@ -8,7 +8,6 @@ use cosmic_text::fontdb;
 use rendrix_css::{FontStyle, TextAlign, TextTransform, TextWrapStyle, WhiteSpace, WordBreak};
 use rendrix_layout::{FloatWrap, InlineContent, InlineRun, TextMeasurer};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 pub struct GlyphInfo {
@@ -83,16 +82,19 @@ pub const PARA_CACHE_CAP: usize = 8192;
 pub const PARA_CACHE_QUANT: f32 = 0.5;
 
 /// Minimum number of not-yet-shaped contents before [`TextSystem::prewarm_parallel`]
-/// spawns worker threads. Below this, on-demand shaping beats thread-pool overhead.
+/// uses worker threads. Below this, shaping on demand is cheaper.
 pub const PREWARM_PARALLEL_MIN: usize = 16;
 
 /// Compile-time proof that the prewarm pipeline can cross threads: the font database,
 /// built paragraphs and inline contents are plain data (`Arc` contents are shared, not
-/// owned by the workers). `FontSystem` itself is intentionally absent — it holds a
-/// `Box<dyn Fallback>` and stays on its owning thread.
+/// owned by the workers).
 #[allow(dead_code)]
 fn assert_prewarm_types_are_send() {
     fn is_send<T: Send>() {}
+    is_send::<Arc<Paragraph>>();
+    is_send::<FontSeed>();
+    is_send::<ShapedText>();
+    is_send::<TextSystem>();
     is_send::<fontdb::Database>();
     is_send::<Paragraph>();
     is_send::<HashSet<String>>();
@@ -115,7 +117,7 @@ fn width_bits(q: f32) -> u32 {
 }
 
 struct CacheEntry {
-    para: Rc<Paragraph>,
+    para: Arc<Paragraph>,
     last_used: u64,
 }
 
@@ -124,7 +126,7 @@ struct CacheEntry {
 /// instead of re-running rustybuzz, which cosmic-text makes safe because `BufferLine`
 /// clones carry the cached `ShapeLine` and `set_size` only re-runs the (cheap) wrapping.
 struct TemplateEntry {
-    para: Rc<Paragraph>,
+    para: Arc<Paragraph>,
     last_used: u64,
 }
 
@@ -144,6 +146,27 @@ struct FontDbLoad {
 enum FontState {
     Loading(std::sync::mpsc::Receiver<FontDbLoad>),
     Loaded,
+}
+
+/// The fonts of a [`TextSystem`], for another one to shape and rasterise exactly the same with.
+pub struct FontSeed {
+    locale: String,
+    db: fontdb::Database,
+    installed: HashSet<String>,
+}
+
+/// The shaped text of one display list, by content and width. See [`TextSystem::shape_list`].
+#[derive(Default)]
+pub struct ShapedText(HashMap<(usize, u32), Arc<Paragraph>>);
+
+impl ShapedText {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 pub struct TextSystem {
@@ -171,6 +194,10 @@ pub struct TextSystem {
     pub shape_nanos: u64,
     /// Cumulative nanoseconds spent in template clone + re-wrap builds.
     pub rewrap_nanos: u64,
+    /// Raised whenever the set of fonts changes.
+    font_revision: u64,
+    /// Text of the list being drawn, shaped by the system that laid it out.
+    given: ShapedText,
 }
 
 // Phase timers for the startup breakdown in `rendrix-runtime bench`. They live here because the
@@ -278,7 +305,7 @@ impl TextSystem {
         FONT_DB_LOAD_NANOS.with(|c| c.set(start.elapsed().as_nanos() as u64));
         let fonts = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
         let installed = build_installed(&fonts);
-        TextSystem { fonts, font_state: FontState::Loaded, swash: SwashCache::new(), cache: HashMap::default(), templates: rendrix_layout::IdMap::default(), clock: 0, installed, shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0 }
+        TextSystem { fonts, font_state: FontState::Loaded, swash: SwashCache::new(), cache: HashMap::default(), templates: rendrix_layout::IdMap::default(), clock: 0, installed, shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0, font_revision: 1, given: ShapedText::default() }
     }
 
     /// Native: the font database loads on a background thread (disk cache hit or full
@@ -307,7 +334,7 @@ impl TextSystem {
         // A placeholder font system: cheap to build (empty database), replaced by
         // `ensure_loaded` before anything can consume it.
         let fonts = FontSystem::new_with_locale_and_db(sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string()), fontdb::Database::new());
-        TextSystem { fonts, font_state: FontState::Loading(rx), swash: SwashCache::new(), cache: HashMap::default(), templates: rendrix_layout::IdMap::default(), clock: 0, installed: HashSet::new(), shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0 }
+        TextSystem { fonts, font_state: FontState::Loading(rx), swash: SwashCache::new(), cache: HashMap::default(), templates: rendrix_layout::IdMap::default(), clock: 0, installed: HashSet::new(), shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0, font_revision: 1, given: ShapedText::default() }
     }
 
     /// Block until the background font-DB load (if any) finished and install the result.
@@ -334,6 +361,55 @@ impl TextSystem {
     pub fn fonts(&mut self) -> &mut FontSystem {
         self.ensure_loaded();
         &mut self.fonts
+    }
+
+    /// Changes whenever fonts are added.
+    pub fn font_revision(&self) -> u64 {
+        self.font_revision
+    }
+
+    /// These fonts, for a text system on another thread.
+    pub fn font_seed(&mut self) -> FontSeed {
+        self.ensure_loaded();
+        FontSeed { locale: self.fonts.locale().to_string(), db: self.fonts.db().clone(), installed: self.installed.clone() }
+    }
+
+    /// Use the fonts of another system from now on. Font ids, and with them every glyph key,
+    /// mean the same in both.
+    pub fn use_fonts(&mut self, seed: FontSeed) {
+        self.font_state = FontState::Loaded;
+        self.fonts = FontSystem::new_with_locale_and_db(seed.locale, seed.db);
+        self.installed = seed.installed;
+        self.cache.clear();
+        self.templates.clear();
+        self.font_revision += 1;
+    }
+
+    /// A system with the fonts of another one.
+    pub fn from_seed(seed: FontSeed) -> TextSystem {
+        let fonts = FontSystem::new_with_locale_and_db(seed.locale, seed.db);
+        TextSystem { fonts, font_state: FontState::Loaded, swash: SwashCache::new(), cache: HashMap::default(), templates: rendrix_layout::IdMap::default(), clock: 0, installed: seed.installed, shape_count: 0, rewrap_count: 0, cache_hits: 0, shape_nanos: 0, rewrap_nanos: 0, font_revision: 1, given: ShapedText::default() }
+    }
+
+    /// Everything `list` needs shaped, so that it can be drawn with another text system. Layout
+    /// left all of it in the cache.
+    pub fn shape_list(&mut self, list: &crate::DisplayList) -> ShapedText {
+        let mut out = HashMap::new();
+        for i in &list.items {
+            if let crate::Item::Text(t) = i {
+                let key = (Arc::as_ptr(&t.content) as usize, t.width.to_bits());
+                if let std::collections::hash_map::Entry::Vacant(e) = out.entry(key) {
+                    e.insert(self.paragraph(&t.content, Some(t.width)));
+                }
+            }
+        }
+        ShapedText(out)
+    }
+
+    /// Use `text` for the list it was shaped for, as long as that list is alive: contents are told
+    /// apart by address. Anything missing from it is shaped here.
+    pub fn give(&mut self, text: ShapedText) {
+        self.given = text;
     }
 
     /// Number of paragraphs currently cached.
@@ -380,6 +456,7 @@ impl TextSystem {
         self.installed = build_installed(&self.fonts);
         self.cache.clear();
         self.templates.clear();
+        self.font_revision += 1;
     }
 
     /// Register an application font (TTF/OTF/TTC, or WOFF/WOFF2 which are unpacked to SFNT first).
@@ -390,6 +467,7 @@ impl TextSystem {
         self.cache.clear();
         // New binary fonts can change every glyph: old templates are stale.
         self.templates.clear();
+        self.font_revision += 1;
     }
 }
 
@@ -818,7 +896,7 @@ impl TextSystem {
     /// (cheap) wrapping, so the rewrap is bit-for-bit what a fresh full shape would have
     /// produced — pinned by the `rewrap_is_measurement_identical` test — at a fraction of
     /// the cost. `shape_count` counts full shapes; `rewrap_count` counts clone+rewraps.
-    fn build(&mut self, content: &InlineContent, width: Option<f32>) -> Rc<Paragraph> {
+    fn build(&mut self, content: &InlineContent, width: Option<f32>) -> Arc<Paragraph> {
         self.ensure_loaded();
         if let (Some(width), Some(wrap)) = (width, content.float_wrap.as_deref()) {
             // Byte offsets from shaping only map back onto the runs while no `text-transform`
@@ -833,14 +911,14 @@ impl TextSystem {
             t.last_used = self.clock;
             if let Some(template) = t.para.buffer.as_ref() {
                 let t0 = std::time::Instant::now();
-                let para = Rc::new(rewrap_paragraph(template, &mut self.fonts, content, width));
+                let para = Arc::new(rewrap_paragraph(template, &mut self.fonts, content, width));
                 self.rewrap_count += 1;
                 self.rewrap_nanos += t0.elapsed().as_nanos() as u64;
                 return para;
             }
         }
         let t0 = std::time::Instant::now();
-        let para = Rc::new(shape_paragraph(&mut self.fonts, &self.installed, content, width));
+        let para = Arc::new(shape_paragraph(&mut self.fonts, &self.installed, content, width));
         self.shape_count += 1;
         self.shape_nanos += t0.elapsed().as_nanos() as u64;
         // LRU-bounded: same cap as the paragraph cache, so the template set (which pins
@@ -872,101 +950,64 @@ impl TextSystem {
         }
     }
 
-    /// First-frame shaping across worker threads.
+    /// Shape contents that layout is about to measure, on up to `threads` threads.
     ///
-    /// [`prewarm`](Self::prewarm) is the general opt-in lever; this is the cold-start
-    /// specialisation. A first frame measures every text block at min-content *and*
-    /// max-content before painting, so for a large initial DOM almost all of its shaping
-    /// is knowable the moment the box tree exists. The contents are chunked across
-    /// short-lived worker threads, each with its own `FontSystem` built from a clone of
-    /// this system's font database (deterministic: same DB, same cosmic-text, same
-    /// glyphs). Each worker full-shapes its contents once (unconstrained width, which
-    /// doubles as the rewrap template) and re-wraps the min-content variant from it.
-    /// Results are inserted through the same cache the on-demand path uses, keyed exactly
-    /// as [`paragraph`](Self::paragraph) would key them, so the first frame's layout
-    /// lookups hit instead of shaping. Below [`PREWARM_PARALLEL_MIN`] fresh contents the
-    /// call is a no-op: on-demand shaping is cheaper than a thread pool for small apps.
-    ///
-    /// Workers that fail (panic, OOM) are simply skipped: their contents shape on demand,
-    /// so a prewarm failure can only cost time, never correctness.
-    pub fn prewarm_parallel(&mut self, contents: &[Arc<InlineContent>]) {
-        if contents.is_empty() {
+    /// Layout measures every text block at min-content *and* max-content, so once the box tree
+    /// exists almost all of its shaping is known. Each thread shapes with its own `FontSystem`,
+    /// made from a clone of this system's font database (same database and shaper, so the same
+    /// glyphs). A content is shaped once without a width, which doubles as its rewrap template,
+    /// and re-wrapped at min-content from that. Results go into the cache under the keys
+    /// [`paragraph`](Self::paragraph) uses, so layout finds them instead of shaping. Below
+    /// [`PREWARM_PARALLEL_MIN`] fresh contents, or with one thread, this does nothing: shaping on
+    /// demand is cheaper.
+    pub fn prewarm_parallel(&mut self, contents: &[Arc<InlineContent>], threads: usize) {
+        if contents.len() < PREWARM_PARALLEL_MIN || threads < 2 {
             return;
         }
         // Dedup by content key; skip anything already shaped (its template exists).
         let mut seen = std::collections::HashSet::new();
-        let fresh: Vec<Arc<InlineContent>> = contents
-            .iter()
-            .filter(|c| seen.insert(c.key()) && !self.templates.contains_key(&c.key()))
-            .cloned()
-            .collect();
+        let mut fresh: Vec<&Arc<InlineContent>> = contents.iter().filter(|c| !self.templates.contains_key(&c.key()) && seen.insert(c.key())).collect();
         if fresh.len() < PREWARM_PARALLEL_MIN {
             return;
         }
-        self.prewarm_parallel_impl(&fresh);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn prewarm_parallel_impl(&mut self, fresh: &[Arc<InlineContent>]) {
+        // More than the caches hold would evict its own beginning.
+        fresh.truncate(PARA_CACHE_CAP / 2);
         self.ensure_loaded();
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8).min(fresh.len());
-        let locale = self.fonts.locale().to_string();
-        let db = self.fonts.db().clone();
-        let installed = self.installed.clone();
-        let chunk = (fresh.len() + threads - 1) / threads;
-        let mut shape_nanos = 0u64;
-        let mut rewrap_nanos = 0u64;
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for part in fresh.chunks(chunk) {
-                let (locale, db, installed) = (locale.clone(), db.clone(), installed.clone());
-                handles.push(scope.spawn(move || {
-                    let mut fonts = FontSystem::new_with_locale_and_db(locale, db);
-                    let mut out = Vec::with_capacity(part.len());
-                    let (mut full_ns, mut rewrap_ns) = (0u64, 0u64);
-                    for content in part {
-                        let key = content.key();
-                        let t0 = std::time::Instant::now();
-                        let natural = shape_paragraph(&mut fonts, &installed, content, None);
-                        full_ns += t0.elapsed().as_nanos() as u64;
-                        // Min-content variant, the other half of every first-frame
-                        // measurement pair. `nowrap` content normalises every width to
-                        // None, so the unconstrained shape above already covers it.
-                        let zero = if content_wrap(content).0 { None } else {
-                            let t1 = std::time::Instant::now();
-                            let Some(template) = natural.buffer.as_ref() else { continue };
-                            let p = rewrap_paragraph(template, &mut fonts, content, Some(0.0));
-                            rewrap_ns += t1.elapsed().as_nanos() as u64;
-                            Some(p)
-                        };
-                        out.push((key, natural, zero));
-                    }
-                    (out, full_ns, rewrap_ns)
-                }));
+        let (db, installed) = (self.fonts.db(), &self.installed);
+        let locale = self.fonts.locale();
+        // Font systems not in use: a thread takes one per piece and makes one only when none is free.
+        let spare: std::sync::Mutex<Vec<FontSystem>> = Default::default();
+        let pieces = (threads * 4).min(fresh.len().div_ceil(PREWARM_PARALLEL_MIN / 2));
+        let size = fresh.len().div_ceil(pieces);
+        let built = rendrix_sched::pool().map(fresh.len().div_ceil(size), 1, threads, |i| {
+            let free = spare.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let mut fonts = free.unwrap_or_else(|| FontSystem::new_with_locale_and_db(locale.to_string(), db.clone()));
+            let mut out = Vec::with_capacity(size);
+            let (mut shape_ns, mut rewrap_ns) = (0u64, 0u64);
+            for content in fresh.iter().skip(i * size).take(size) {
+                let t0 = web_time::Instant::now();
+                let natural = shape_paragraph(&mut fonts, installed, content, None);
+                shape_ns += t0.elapsed().as_nanos() as u64;
+                // `nowrap` content ignores the width, so the shape above already covers it.
+                let zero = natural.buffer.as_ref().filter(|_| !content_wrap(content).0).map(|template| {
+                    let t1 = web_time::Instant::now();
+                    let p = rewrap_paragraph(template, &mut fonts, content, Some(0.0));
+                    rewrap_ns += t1.elapsed().as_nanos() as u64;
+                    p
+                });
+                out.push((content.key(), natural, zero));
             }
-            for handle in handles {
-                let Ok((built, full_ns, rewrap_ns)) = handle.join() else { continue };
-                shape_nanos += full_ns;
-                rewrap_nanos += rewrap_ns;
-                for (key, natural, zero) in built {
-                    self.shape_count += 1;
-                    if zero.is_some() {
-                        self.rewrap_count += 1;
-                    }
-                    self.insert_prewarmed(key, natural, zero);
-                }
-            }
+            spare.lock().unwrap_or_else(|e| e.into_inner()).push(fonts);
+            (out, shape_ns, rewrap_ns)
         });
-        self.shape_nanos += shape_nanos;
-        self.rewrap_nanos += rewrap_nanos;
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn prewarm_parallel_impl(&mut self, fresh: &[Arc<InlineContent>]) {
-        // No thread spawn on the web target: shape serially through the normal path,
-        // which still leaves the first frame with cache hits.
-        for content in fresh {
-            let _ = self.paragraph(content, None);
+        for (part, shape_ns, rewrap_ns) in built {
+            self.shape_nanos += shape_ns;
+            self.rewrap_nanos += rewrap_ns;
+            for (key, natural, zero) in part {
+                self.shape_count += 1;
+                self.rewrap_count += usize::from(zero.is_some());
+                self.insert_prewarmed(key, natural, zero);
+            }
         }
     }
 
@@ -975,12 +1016,12 @@ impl TextSystem {
     /// paragraph as the content's rewrap template. Mirrors `paragraph`'s miss path,
     /// including LRU eviction, so prewarmed and on-demand entries are indistinguishable.
     fn insert_prewarmed(&mut self, key: u64, natural: Paragraph, zero: Option<Paragraph>) {
-        let natural = Rc::new(natural);
+        let natural = Arc::new(natural);
         self.clock = self.clock.wrapping_add(1);
         self.insert_bounded(ParaKey { content: key, width_bits: 0 }, natural.clone(), self.clock);
         if let Some(zero) = zero {
             self.clock = self.clock.wrapping_add(1);
-            self.insert_bounded(ParaKey { content: key, width_bits: width_bits(0.0) }, Rc::new(zero), self.clock);
+            self.insert_bounded(ParaKey { content: key, width_bits: width_bits(0.0) }, Arc::new(zero), self.clock);
         }
         if self.templates.len() >= PARA_CACHE_CAP {
             if let Some(victim) = self.templates.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| *k) {
@@ -992,7 +1033,7 @@ impl TextSystem {
     }
 
     /// Insert with the same LRU bound as `paragraph`'s miss path.
-    fn insert_bounded(&mut self, key: ParaKey, para: Rc<Paragraph>, last_used: u64) {
+    fn insert_bounded(&mut self, key: ParaKey, para: Arc<Paragraph>, last_used: u64) {
         if self.cache.len() >= PARA_CACHE_CAP && !self.cache.contains_key(&key) {
             if let Some(victim) = self.cache.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| *k) {
                 self.cache.remove(&victim);
@@ -1001,7 +1042,10 @@ impl TextSystem {
         self.cache.insert(key, CacheEntry { para, last_used });
     }
 
-    pub fn paragraph(&mut self, content: &InlineContent, width: Option<f32>) -> Rc<Paragraph> {
+    pub fn paragraph(&mut self, content: &InlineContent, width: Option<f32>) -> Arc<Paragraph> {
+        if let Some(p) = width.filter(|_| !self.given.is_empty()).and_then(|w| self.given.0.get(&(content as *const InlineContent as usize, w.to_bits()))) {
+            return p.clone();
+        }
         if let (Some(w), TextWrapStyle::Balance | TextWrapStyle::Pretty) = (width, content.container.text_wrap_style) {
             let wraps = !matches!(content.container.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre);
             if wraps && content.float_wrap.as_deref().is_none_or(|f| f.bands.is_empty()) && !content.container.writing_mode.is_vertical() {
@@ -1016,7 +1060,7 @@ impl TextSystem {
     /// to 10 lines), `pretty` at the widest one that leaves at least two words on the last
     /// line. Lines stay aligned within the full width. The result is cached under the
     /// requested width, so layout and paint see the same lines.
-    fn paragraph_styled_wrap(&mut self, content: &InlineContent, w: f32) -> Rc<Paragraph> {
+    fn paragraph_styled_wrap(&mut self, content: &InlineContent, w: f32) -> Arc<Paragraph> {
         const SALT: u64 = 0x6261_6c61_6e63_6521;
         let qw = quantize_width(w);
         let key = ParaKey { content: content.key() ^ SALT, width_bits: width_bits(qw) };
@@ -1068,7 +1112,7 @@ impl TextSystem {
                     TextAlign::Right | TextAlign::End => qw - wq,
                     _ => 0.0,
                 };
-                if shift > 0.0 { Rc::new(shifted(&p, shift)) } else { p }
+                if shift > 0.0 { Arc::new(shifted(&p, shift)) } else { p }
             }
             _ => base,
         };
@@ -1077,7 +1121,7 @@ impl TextSystem {
         para
     }
 
-    fn paragraph_at(&mut self, content: &InlineContent, width: Option<f32>) -> Rc<Paragraph> {
+    fn paragraph_at(&mut self, content: &InlineContent, width: Option<f32>) -> Arc<Paragraph> {
         // `build()` ignores the width for nowrap/pre content (Wrap::None plus an
         // unconstrained size), so every width yields the same paragraph. Normalize
         // before keying so layout's min-content (Some(0)), max-content (None) and
@@ -1127,7 +1171,7 @@ impl TextSystem {
     /// the lines that fit inside that band, and continues below it: exactly how a browser places
     /// line boxes next to a float. Slices are cut on visual-line boundaries, and the composite
     /// carries per-slice byte ranges so caret, hit and selection stay exact.
-    fn build_wrapped(&mut self, content: &InlineContent, width: f32, wrap: &FloatWrap) -> Rc<Paragraph> {
+    fn build_wrapped(&mut self, content: &InlineContent, width: f32, wrap: &FloatWrap) -> Arc<Paragraph> {
         // Each slice must advance the byte offset (checked below).
         let text = content_text(content);
         let mut glyphs: Vec<GlyphInfo> = Vec::new();
@@ -1185,7 +1229,7 @@ impl TextSystem {
         // The composite's buffer only carries the text for machinery that expects one; all
         // positional queries go through `chunks`.
         let carrier = shape_paragraph(&mut self.fonts, &self.installed, &slice_content(content, 0), None);
-        Rc::new(Paragraph { width: max_w, height: y, line_count, glyphs, segments, text, buffer: carrier.buffer, float_wrapped: true, line_starts: carrier.line_starts, wrap: Some(width) })
+        Arc::new(Paragraph { width: max_w, height: y, line_count, glyphs, segments, text, buffer: carrier.buffer, float_wrapped: true, line_starts: carrier.line_starts, wrap: Some(width) })
     }
 
     /// Caret position (x, top y, height) for a byte offset into the concatenated text.
@@ -1329,13 +1373,12 @@ impl TextSystem {
 //
 // Why the engine does NOT share one `FontSystem` across threads (considered and
 // rejected): every shaping call needs `&mut FontSystem`, `TextSystem` is reached through
-// a `RefCell` and hands out `Rc<Paragraph>` (not `Send`), and sharing would need a lock
-// held for the whole shape, serialising anyway. The cold-start levers instead:
+// a `RefCell`, and sharing would need a lock held for the whole shape, serialising anyway. The cold-start levers instead:
 // `TextSystem::prewarm` (batch known content serially), template rewraps (clone a shaped
-// buffer, re-wrap at another width — no rustybuzz), and `prewarm_parallel` (first-frame
-// contents chunked over short-lived worker threads, each with its OWN `FontSystem` built
-// from a clone of this system's `fontdb::Database`; same DB + same cosmic-text ⇒
-// bit-identical glyphs, inserted through the ordinary cache keys afterwards).
+// buffer, re-wrap at another width — no rustybuzz), and `prewarm_parallel` (contents layout
+// is about to measure, shaped on the shared worker pool, each thread with its OWN
+// `FontSystem` built from a clone of this system's `fontdb::Database`; same DB + same
+// cosmic-text ⇒ bit-identical glyphs, inserted through the ordinary cache keys afterwards).
 //
 // Env overrides (tests/debugging):
 // - `RENDRIX_CACHE_DIR`: directory holding `fontdb-v1.cache`.
@@ -2083,7 +2126,7 @@ mod tests {
         // Prewarmed system: workers shape, the cache serves afterwards.
         let mut prewarmed = TextSystem::new();
         let arcs: Vec<Arc<InlineContent>> = corpus.iter().map(|c| Arc::new(c.clone())).collect();
-        prewarmed.prewarm_parallel(&arcs);
+        prewarmed.prewarm_parallel(&arcs, 4);
         for (c, want) in corpus.iter().zip(&expected) {
             assert_eq!(&snapshot(&prewarmed.paragraph(c, None)), want, "prewarmed paragraph == on-demand paragraph");
         }
