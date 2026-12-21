@@ -9,16 +9,16 @@
   ],
   "budgets": {
     "win32-x64": {
-      "bytes": 23774208,
-      "measured": 23307264,
+"bytes": 25134080,
+      "measured": 24641216,
       "date": "2026-12-21",
-      "note": "0.6.7 local release build (x64, fat LTO), 870,912 B above a 0.6.6 build from the same machine. Adds the WebGPU API and wgpu's compute and mapping paths behind it, rendrix.gfx, the GPU Canvas 2D backend, the layer cache and device recovery. Budget uses the standard 2% headroom rounded up to KiB. Replace with the CI number when the release is built."
+      "note": "Combined graphics expansion and platform expansion. Budget combines the 0.6.7 graphics measurement and PR #76 platform additions; replace with CI size measurement. Standard 2% headroom."
     },
     "android-arm64": {
-      "bytes": 17620992,
-      "measured": 17274984,
-      "date": "2026-12-18",
-      "note": "PR #69 release CI at aa4f65ff, 555,072 B above the previous measurement. The runtime now ships expanded CSS parsing, gradient and mask rendering, 3D and view transitions, and Kurbo-based motion paths. Budget uses the standard 2% headroom rounded up to KiB."
+      "bytes": 18392064,
+      "measured": 18030440,
+      "date": "2026-12-21",
+      "note": "PR #76 CI at db965d1, 755,456 B above the previous measurement. The runtime now includes native platform expansion modules (crypto_ext, compress, fs_ext, sys, db, net, mobile), Web Platform JS preludes (Streams, CompressionStream, MessageChannel, BroadcastChannel, URLPattern, PerformanceObserver, SubtleCrypto, indexedDB), window commands, rotating logging, and DevTools diagnostics. Budget uses the standard 2% headroom rounded up to KiB."
     }
   }
 }

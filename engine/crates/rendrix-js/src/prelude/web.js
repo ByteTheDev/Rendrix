@@ -486,6 +486,10 @@ function systemDone(id, status, tag, bodyB64, err) {
     } catch (e) { f.reject(e); }
     return;
   }
+  if (tag === 'rendrix:db' || tag === 'rendrix:net') {
+    if (typeof global.__rendrix_asyncResolve === 'function') global.__rendrix_asyncResolve(id, status, bodyB64, err);
+    return;
+  }
 }
 
 // ----- storage --------------------------------------------------------------------------------

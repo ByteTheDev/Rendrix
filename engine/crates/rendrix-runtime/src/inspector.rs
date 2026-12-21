@@ -123,10 +123,13 @@ pub fn snapshot(session: &Session) -> Value {
         "js": {
             "engine": session.js.engine_name(),
             "memory_bytes": session.js.memory_usage(),
+            "memory_details": serde_json::from_str::<Value>(&session.js.memory_stats_json()).unwrap_or(Value::Null),
             "wants_frame": tick.wants_frame,
             "next_timer_ms": tick.next_timer_ms,
             "pending_io": tick.pending_io,
         },
+        "resources": session.js.host.borrow().resource_stats_json(),
+        "permissions": session.js.host.borrow().permissions.to_json(),
         "console": console,
         "recent_errors": errors,
     })

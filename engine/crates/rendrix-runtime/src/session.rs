@@ -110,6 +110,8 @@ pub struct FrameInfo {
     pub quit: bool,
     pub title: Option<String>,
     pub resize: Option<(f32, f32)>,
+    /// Additional desktop window commands queued for the native window driver.
+    pub window_commands: Vec<WindowCommand>,
     /// A text control has focus: show the soft keyboard / enable the IME.
     pub text_input: bool,
 }
@@ -1494,6 +1496,7 @@ impl Session {
                 }
                 WindowCommand::Resize(w, h) => out.resize = Some((w, h)),
                 WindowCommand::Close | WindowCommand::Quit => out.quit = true,
+                other => out.window_commands.push(other),
             }
         }
         out

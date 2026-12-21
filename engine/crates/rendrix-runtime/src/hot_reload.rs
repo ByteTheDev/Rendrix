@@ -199,6 +199,7 @@ pub fn apply_module_update(
             notifications: perms.notifications,
             shortcuts: perms.shortcuts,
             tray: perms.tray,
+            ..Default::default()
         },
     };
     // Constructing the scratch session runs the updated entries against a copy of the live

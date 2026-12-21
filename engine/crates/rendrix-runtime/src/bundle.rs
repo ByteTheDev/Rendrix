@@ -29,6 +29,10 @@ pub struct PermissionConfig {
     #[serde(default)]
     pub network: bool,
     #[serde(default)]
+    pub network_allowlist: Vec<String>,
+    #[serde(default)]
+    pub network_server: bool,
+    #[serde(default)]
     pub fs_read: Vec<String>,
     #[serde(default)]
     pub fs_write: Vec<String>,
@@ -38,6 +42,30 @@ pub struct PermissionConfig {
     pub shortcuts: bool,
     #[serde(default)]
     pub tray: bool,
+    #[serde(default)]
+    pub env_read: Vec<String>,
+    #[serde(default)]
+    pub env_write: Vec<String>,
+    #[serde(default)]
+    pub process: bool,
+    #[serde(default)]
+    pub process_allowlist: Vec<String>,
+    #[serde(default)]
+    pub keychain: bool,
+    #[serde(default)]
+    pub screen_capture: bool,
+    #[serde(default)]
+    pub media_capture: bool,
+    #[serde(default)]
+    pub background_service: bool,
+    #[serde(default)]
+    pub db: bool,
+    #[serde(default)]
+    pub max_execution_ms: Option<u64>,
+    #[serde(default)]
+    pub max_memory_mb: Option<usize>,
+    #[serde(default)]
+    pub csp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,11 +112,25 @@ impl AppBundle {
     pub fn permissions(&self) -> Permissions {
         Permissions {
             network: self.permissions.network,
+            network_allowlist: self.permissions.network_allowlist.clone(),
+            network_server: self.permissions.network_server,
             fs_read: self.permissions.fs_read.iter().map(PathBuf::from).collect(),
             fs_write: self.permissions.fs_write.iter().map(PathBuf::from).collect(),
             notifications: self.permissions.notifications,
             shortcuts: self.permissions.shortcuts,
             tray: self.permissions.tray,
+            env_read: self.permissions.env_read.clone(),
+            env_write: self.permissions.env_write.clone(),
+            process: self.permissions.process,
+            process_allowlist: self.permissions.process_allowlist.clone(),
+            keychain: self.permissions.keychain,
+            screen_capture: self.permissions.screen_capture,
+            media_capture: self.permissions.media_capture,
+            background_service: self.permissions.background_service,
+            db: self.permissions.db,
+            max_execution_ms: self.permissions.max_execution_ms,
+            max_memory_mb: self.permissions.max_memory_mb,
+            csp: self.permissions.csp.clone(),
         }
     }
 
