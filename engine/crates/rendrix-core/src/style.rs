@@ -902,11 +902,18 @@ mod tests {
         let motions = e.take_motions();
         assert_eq!(motions.len(), 2);
         assert!(motions.iter().all(|m| m.ends().is_infinite()));
+        // A text item also carries its element's style. The opacity and transform in there are not
+        // drawn (the layer and transform items around it are), so only its key and place count.
+        let drawn = |items: &[rendrix_gfx::Item]| -> Vec<String> {
+            items.iter().map(|i| match i {
+                rendrix_gfx::Item::Text(t) => format!("text {} at {} {} {}", t.content.key(), t.x, t.y, t.width),
+                i => format!("{i:?}"),
+            }).collect()
+        };
         for t in [0.31, 0.9, 1.7, 2.6] {
             motions.iter().for_each(|m| m.apply(&mut moved.items, t));
             e.update(t);
-            // Text contents compare by identity, which a repaint does not keep.
-            assert_eq!(format!("{:?}", moved.items), format!("{:?}", e.display_list().items), "at {t}");
+            assert_eq!(drawn(&moved.items), drawn(&e.display_list().items), "at {t}");
         }
     }
 

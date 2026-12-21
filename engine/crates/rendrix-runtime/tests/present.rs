@@ -91,7 +91,8 @@ impl Page {
     }
 
     fn js(&mut self, src: &str) {
-        self.session.js.eval(src).unwrap();
+        // `eval` takes one expression.
+        self.session.js.eval(&format!("(() => {{ {src} }})()")).unwrap();
     }
 
     /// The pixels on the screen.
