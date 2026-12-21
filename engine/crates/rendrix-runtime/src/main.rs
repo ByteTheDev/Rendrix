@@ -106,10 +106,28 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn doctor() -> Result<(), String> {
+    let backends = rendrix_gfx::context::default_backends();
     println!("Runtime: rendrix-runtime {}", env!("CARGO_PKG_VERSION"));
+    println!("Platform: {}-{}", std::env::consts::OS, std::env::consts::ARCH);
     println!("JavaScript engine: QuickJS (ES modules, async/await, promises)");
+    println!("Enabled backends: {backends:?}");
+    println!("Native WebGPU API: unavailable (canvas.getContext('webgpu') returns null; native rendering uses wgpu)");
     match rendrix_gfx::GpuContext::headless() {
-        Ok(ctx) => println!("GPU adapter: {}", ctx.adapter_name()),
+        Ok(ctx) => {
+            let info = ctx.adapter.get_info();
+            println!("GPU adapter: {}", ctx.adapter_name());
+            println!("Graphics backend: {:?}", info.backend);
+            println!("GPU device type: {:?}", info.device_type);
+            let driver = match (info.driver.is_empty(), info.driver_info.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => info.driver.clone(),
+                (true, false) => info.driver_info.clone(),
+                (false, false) => format!("{} ({})", info.driver, info.driver_info),
+            };
+            if !driver.is_empty() {
+                println!("GPU driver: {driver}");
+            }
+        }
         Err(e) => {
             println!("GPU adapter: no suitable adapter found ({e})");
             return Err("no GPU adapter".into());

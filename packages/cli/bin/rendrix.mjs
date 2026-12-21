@@ -27,7 +27,7 @@ Usage:
   rendrix render <page.html|dir> -o out.png|out.pdf|frames/ [--size WxH] [--scale S] [--frames N] [--frame-ms MS] [--script steps.json]
   render a page headlessly (PNG, PDF, or a PNG frame sequence for the /video pipeline)
   rendrix clean [dir]                               delete the project's dist/ and .rendrix/ folders
-  rendrix doctor [dir]                              verify the toolchain, GPU and runtime
+  rendrix doctor [dir] [--json]                     verify the toolchain, GPU, runtime and project
   rendrix docs [page] [--search words] [--json]     read the documentation
   rendrix mcp                                       serve the documentation to agents (MCP over stdio)
   rendrix setup | mcp install [--client claude|cursor] [--yes]  add the MCP server to an AI client
@@ -129,7 +129,7 @@ async function main() {
     case 'package': await pack(dir, opts); return 0;
     case 'render': if (!opts._[0]) throw new BuildError('usage: rendrix render <page.html|dir> -o out.png|out.pdf|frames/'); await render(opts._[0], opts); return 0;
     case 'clean': await clean(dir); return 0;
-    case 'doctor': return doctor(dir);
+    case 'doctor': return doctor(dir, opts);
     case 'docs': return docs(opts);
     case 'setup': return setup(opts);
     case 'mcp':

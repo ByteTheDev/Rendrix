@@ -531,43 +531,523 @@ export async function clean(dir) {
 
 // ----- doctor ---------------------------------------------------------------------------------
 
-export async function doctor(dir) {
-  let bad = 0;
-  const row = (good, label, detail = '') => { console.log(`${good ? color(32, '✓') : color(31, '✗')} ${label}${detail ? color(90, '  ' + detail) : ''}`); if (!good) bad++; };
-  row(Number(process.versions.node.split('.')[0]) >= 18, 'Node.js', process.version);
-  let tsv = '';
-  try { tsv = (await import('typescript')).default.version; } catch { /* reported below */ }
-  row(!!tsv, 'TypeScript compiler', tsv || 'not installed (npm i -D typescript)');
-  const rt = findRuntime();
-  row(!!rt, 'Rendrix runtime', rt || 'not found. Build with: cargo build --release -p rendrix-runtime --manifest-path engine/Cargo.toml (or set RENDRIX_RUNTIME)');
-  row(true, 'release targets', `${currentTarget().key} (host); packaging: ${supportedTargets().join(', ')}`);
-  if (rt) {
-    const r = spawnSync(rt, ['doctor'], { encoding: 'utf8' });
-    if (r.status === 0) for (const line of r.stdout.trim().split('\n')) row(!/no suitable|error|failed/i.test(line), line.split(':')[0].trim(), line.split(':').slice(1).join(':').trim());
-    else row(false, 'runtime self-check', (r.stderr || r.stdout || 'failed to start').trim());
+const KNOWN_BOOL_PERMS = new Set(['network', 'notifications', 'shortcuts', 'tray']);
+const KNOWN_LIST_PERMS = new Set(['fs_read', 'fs_write']);
+const BUILD_RUNTIME_CMD = 'cargo build --release -p rendrix-runtime --manifest-path engine/Cargo.toml';
+
+function cliPackageVersion() {
+  try {
+    return JSON.parse(readFileSync(path.join(cliRoot, 'package.json'), 'utf8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
   }
-  const sdk = androidSdkRoot();
-  console.log(color(90, `· Android SDK  ${sdk || 'not found (only needed for --target android-*)'}`));
+}
+
+function parseSemver(v) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(String(v || '').trim());
+  return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), raw: String(v).trim() } : null;
+}
+
+export function compareVersions(cliVer, runtimeVer) {
+  const c = parseSemver(cliVer);
+  const r = parseSemver(runtimeVer);
+  if (!c || !r) {
+    return {
+      compatible: null,
+      status: 'info',
+      detail: `CLI ${cliVer || 'unknown'}, runtime ${runtimeVer || 'unknown'} (unable to compare versions)`,
+    };
+  }
+  if (c.major === r.major && c.minor === r.minor && c.patch === r.patch) {
+    return { compatible: true, status: 'ok', detail: `CLI ${c.raw} matches runtime ${r.raw}` };
+  }
+  if (c.major === r.major && c.minor === r.minor) {
+    return {
+      compatible: true,
+      status: 'warn',
+      detail: `CLI ${c.raw} vs runtime ${r.raw} (patch mismatch)`,
+      remediation: `Rebuild the runtime (\`${BUILD_RUNTIME_CMD}\`) or update @renasine-studios/rendrix so versions match.`,
+    };
+  }
+  return {
+    compatible: false,
+    status: 'fail',
+    detail: `CLI ${c.raw} is incompatible with runtime ${r.raw}`,
+    remediation: `Rebuild the runtime (\`${BUILD_RUNTIME_CMD}\`) or update @renasine-studios/rendrix to version ${r.raw}.`,
+  };
+}
+
+export function parseRuntimeDoctor(stdout) {
+  const entries = [];
+  const map = new Map();
+  for (const raw of String(stdout || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const idx = line.indexOf(':');
+    if (idx === -1) continue;
+    const key = line.slice(0, idx).trim();
+    const value = line.slice(idx + 1).trim();
+    entries.push({ key, value });
+    map.set(key.toLowerCase(), value);
+  }
+  const runtimeRaw = map.get('runtime') || '';
+  const versionMatch = /(\d+\.\d+\.\d+(?:[-+][^\s]+)?)/.exec(runtimeRaw);
+  const adapter = map.get('gpu adapter') || null;
+  let backend = map.get('graphics backend') || null;
+  if (!backend && adapter && !/no suitable|error|failed/i.test(adapter)) {
+    const m = /\(([^)]+)\)\s*$/.exec(adapter);
+    if (m) backend = m[1];
+  }
+  return {
+    runtimeRaw,
+    version: versionMatch ? versionMatch[1] : null,
+    platform: map.get('platform') || null,
+    jsEngine: map.get('javascript engine') || null,
+    enabledBackends: map.get('enabled backends') || null,
+    nativeWebGpu: map.get('native webgpu api') || null,
+    adapter,
+    backend,
+    deviceType: map.get('gpu device type') || null,
+    driver: map.get('gpu driver') || null,
+    entries,
+  };
+}
+
+function gpuRemediation(platform = process.platform) {
+  if (platform === 'win32') return 'Install or update DirectX 12 / Vulkan GPU drivers, or ensure WARP software rendering is available.';
+  if (platform === 'darwin') return 'Ensure macOS supports Metal (macOS 10.13+) and GPU passthrough is enabled if running in a VM.';
+  return 'Install Vulkan/Mesa or EGL drivers (e.g. `sudo apt-get install mesa-vulkan-drivers libegl1 libgles2`).';
+}
+
+function probeCommand(cmd, args = ['--version']) {
+  try {
+    const r = spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true });
+    const out = (r.stdout || r.stderr || '').trim().split(/\r?\n/)[0] || '';
+    return { ok: r.status === 0, status: r.status, output: out };
+  } catch {
+    return { ok: false, status: null, output: '' };
+  }
+}
+
+export function detectPlatformCapabilities(platform = process.platform, arch = process.arch, env = process.env) {
+  const target = currentTarget().key;
+  const display = platform === 'linux'
+    ? (env.WAYLAND_DISPLAY ? `wayland (${env.WAYLAND_DISPLAY})` : env.DISPLAY ? `x11 (${env.DISPLAY})` : 'headless (no DISPLAY or WAYLAND_DISPLAY)')
+    : platform === 'win32' ? 'desktop (Win32)' : platform === 'darwin' ? 'desktop (Cocoa/Metal)' : platform;
+  const desktop = platform === 'win32' || platform === 'darwin' || platform === 'linux' || platform === 'freebsd' || platform === 'openbsd' || platform === 'netbsd';
+  return {
+    target,
+    platform,
+    arch,
+    release: os.release(),
+    display,
+    capabilities: {
+      shortcuts: desktop,
+      tray: desktop,
+      audio: desktop,
+      h264Video: platform === 'win32' || platform === 'darwin' || platform === 'linux',
+      notifications: platform === 'win32' ? 'Windows toasts' : platform === 'darwin' ? 'UNUserNotificationCenter' : desktop ? 'org.freedesktop.Notifications (D-Bus)' : 'unavailable',
+    },
+    targets: supportedTargets(),
+  };
+}
+
+export async function inspectProjectConfig(dir) {
+  dir = path.resolve(dir);
+  const configPath = path.join(dir, 'rendrix.json');
+  const checks = [];
+  if (!existsSync(configPath)) {
+    checks.push({
+      id: 'project-config',
+      category: 'project',
+      label: 'project',
+      status: 'info',
+      detail: 'no rendrix.json here (fine outside a project)',
+    });
+    return { present: false, checks };
+  }
+
+  let raw;
+  try {
+    raw = JSON.parse(await readFile(configPath, 'utf8'));
+  } catch (e) {
+    checks.push({
+      id: 'project-config',
+      category: 'project',
+      label: 'project config (rendrix.json)',
+      status: 'fail',
+      detail: `invalid JSON: ${e.message}`,
+      remediation: `Fix the JSON syntax error in ${configPath}.`,
+    });
+    return { present: true, checks };
+  }
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    checks.push({
+      id: 'project-config',
+      category: 'project',
+      label: 'project config (rendrix.json)',
+      status: 'fail',
+      detail: 'must be a JSON object',
+      remediation: `Replace the top-level value in ${configPath} with a JSON object containing at least "name".`,
+    });
+    return { present: true, checks };
+  }
+
+  const errors = [];
+  const warnings = [];
+  if (typeof raw.name !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(raw.name)) {
+    errors.push('"name" must be 1-64 letters, digits, "-" or "_", starting with a letter');
+  }
+  if (raw.window !== undefined) {
+    if (!raw.window || typeof raw.window !== 'object' || Array.isArray(raw.window)) {
+      errors.push('"window" must be an object');
+    } else {
+      for (const dim of ['width', 'height']) {
+        const v = raw.window[dim];
+        if (v !== undefined && (!Number.isInteger(v) || v < 100 || v > 8192)) {
+          errors.push(`"window.${dim}" must be an integer between 100 and 8192 (got ${JSON.stringify(v)})`);
+        }
+      }
+    }
+  }
+  if (raw.permissions !== undefined) {
+    if (!raw.permissions || typeof raw.permissions !== 'object' || Array.isArray(raw.permissions)) {
+      errors.push('"permissions" must be an object');
+    } else {
+      for (const [k, v] of Object.entries(raw.permissions)) {
+        if (KNOWN_BOOL_PERMS.has(k)) {
+          if (typeof v !== 'boolean') errors.push(`"permissions.${k}" must be a boolean`);
+        } else if (KNOWN_LIST_PERMS.has(k)) {
+          if (!Array.isArray(v) || v.some(x => typeof x !== 'string')) errors.push(`"permissions.${k}" must be an array of strings`);
+        } else {
+          warnings.push(`unknown permission "${k}"`);
+        }
+      }
+    }
+  }
+
+  const entry = raw.entry === undefined ? 'index.html' : raw.entry;
+  if (typeof entry !== 'string' || !entry.trim()) {
+    errors.push('"entry" must be a non-empty file path string');
+  } else if (!existsSync(path.join(dir, entry))) {
+    errors.push(`entry file "${entry}" does not exist`);
+  }
+
+  if (errors.length) {
+    checks.push({
+      id: 'project-config',
+      category: 'project',
+      label: 'project config (rendrix.json)',
+      status: 'fail',
+      detail: errors.join('; '),
+      remediation: `Update ${configPath} to fix the invalid fields listed above.`,
+    });
+  } else {
+    const w = raw.window?.width ?? 960;
+    const h = raw.window?.height ?? 640;
+    const net = raw.permissions?.network === true ? 'allowed' : 'denied';
+    checks.push({
+      id: 'project-config',
+      category: 'project',
+      label: `project '${raw.name}'`,
+      status: 'ok',
+      detail: `${w}x${h}, entry ${entry}, network ${net}`,
+    });
+  }
+
+  if (warnings.length) {
+    checks.push({
+      id: 'project-permissions',
+      category: 'project',
+      label: 'project permissions',
+      status: 'warn',
+      detail: warnings.join('; '),
+      remediation: 'Supported permissions are: network, fs_read, fs_write, notifications, shortcuts, tray.',
+    });
+  }
+
+  const tsconfigPath = path.join(dir, 'tsconfig.json');
+  if (existsSync(tsconfigPath)) {
+    let ts = null;
+    try { ts = (await import('typescript')).default; } catch { /* reported by typescript check */ }
+    if (ts) {
+      const res = ts.parseConfigFileTextToJson(tsconfigPath.split(path.sep).join('/'), readFileSync(tsconfigPath, 'utf8'));
+      if (res.error) {
+        const msg = ts.flattenDiagnosticMessageText(res.error.messageText, ' ');
+        checks.push({
+          id: 'project-tsconfig',
+          category: 'project',
+          label: 'tsconfig.json',
+          status: 'fail',
+          detail: msg,
+          remediation: `Fix the syntax or configuration error in ${tsconfigPath}.`,
+        });
+      } else {
+        checks.push({
+          id: 'project-tsconfig',
+          category: 'project',
+          label: 'tsconfig.json',
+          status: 'ok',
+          detail: 'valid',
+        });
+      }
+    }
+  }
+
+  return { present: true, name: raw.name, entry, checks };
+}
+
+export async function collectDoctorReport(dir, opts = {}) {
+  const probe = opts.probe || {};
+  const platform = probe.platform || process.platform;
+  const arch = probe.arch || process.arch;
+  const env = probe.env || process.env;
+  const nodeVersion = probe.nodeVersion || process.version;
+  const cliVer = probe.cliVersion || cliPackageVersion();
+  const checks = [];
+  const add = (id, category, label, status, detail = '', remediation) => {
+    const entry = { id, category, label, status, detail };
+    if (remediation) entry.remediation = remediation;
+    checks.push(entry);
+  };
+
+  // Toolchain: Node.js & TypeScript
+  const nodeMajor = Number(String(nodeVersion).replace(/^v/, '').split('.')[0]);
+  add(
+    'node', 'toolchain', 'Node.js',
+    nodeMajor >= 18 ? 'ok' : 'fail',
+    nodeVersion,
+    nodeMajor >= 18 ? undefined : 'Install Node.js 18 or newer from https://nodejs.org/.'
+  );
+
+  let tsv = '';
+  if (probe.typescriptVersion !== undefined) {
+    tsv = probe.typescriptVersion || '';
+  } else {
+    try { tsv = (await import('typescript')).default.version; } catch { /* reported below */ }
+  }
+  add(
+    'typescript', 'toolchain', 'TypeScript compiler',
+    tsv ? 'ok' : 'fail',
+    tsv || 'not installed',
+    tsv ? undefined : 'Install TypeScript with `npm i -D typescript` (or `npm install` at the repository root).'
+  );
+
+  // Runtime & version compatibility
+  const rt = probe.runtime !== undefined ? probe.runtime : findRuntime();
+  if (env.RENDRIX_RUNTIME && !existsSync(env.RENDRIX_RUNTIME) && probe.runtime === undefined) {
+    add(
+      'runtime-env', 'runtime', 'RENDRIX_RUNTIME',
+      'warn',
+      `${env.RENDRIX_RUNTIME} does not exist`,
+      'Unset RENDRIX_RUNTIME or point it to an existing rendrix-runtime executable.'
+    );
+  }
+  add(
+    'runtime', 'runtime', 'Rendrix runtime',
+    rt ? 'ok' : 'fail',
+    rt || 'not found',
+    rt ? undefined : `Build it with \`${BUILD_RUNTIME_CMD}\`, or set RENDRIX_RUNTIME to a rendrix-runtime executable.`
+  );
+
+  let rtInfo = null;
+  let versionCompat = null;
+  const gpuInfo = {
+    adapter: null,
+    backend: null,
+    deviceType: null,
+    driver: null,
+    enabledBackends: null,
+    nativeWebGpu: false,
+  };
+
+  if (rt) {
+    const r = probe.runRuntimeDoctor ? probe.runRuntimeDoctor(rt) : spawnSync(rt, ['doctor'], { encoding: 'utf8', windowsHide: true });
+    if (r.status === 0) {
+      rtInfo = parseRuntimeDoctor(r.stdout);
+      add('runtime-self-check', 'runtime', 'runtime self-check', 'ok', rtInfo.runtimeRaw || 'ok');
+      if (rtInfo.jsEngine) add('js-engine', 'runtime', 'JavaScript engine', 'ok', rtInfo.jsEngine);
+
+      versionCompat = compareVersions(cliVer, rtInfo.version);
+      add('version-compat', 'runtime', 'CLI/runtime compatibility', versionCompat.status, versionCompat.detail, versionCompat.remediation);
+
+      gpuInfo.adapter = rtInfo.adapter;
+      gpuInfo.backend = rtInfo.backend;
+      gpuInfo.deviceType = rtInfo.deviceType;
+      gpuInfo.driver = rtInfo.driver;
+      gpuInfo.enabledBackends = rtInfo.enabledBackends;
+
+      const adapterBad = !rtInfo.adapter || /no suitable|error|failed/i.test(rtInfo.adapter);
+      const isSoftware = rtInfo.deviceType && /cpu|virtual/i.test(rtInfo.deviceType);
+      add(
+        'gpu-adapter', 'gpu', 'GPU adapter',
+        adapterBad ? 'fail' : isSoftware ? 'warn' : 'ok',
+        rtInfo.adapter || 'not reported by runtime',
+        adapterBad ? gpuRemediation(platform) : isSoftware ? 'Using a software/virtual adapter; performance may be reduced. Install hardware GPU drivers if available.' : undefined
+      );
+      if (rtInfo.backend) {
+        add('gpu-backend', 'gpu', 'Graphics backend', 'ok', rtInfo.backend);
+      }
+      if (rtInfo.deviceType) {
+        add('gpu-device-type', 'gpu', 'GPU device type', isSoftware ? 'warn' : 'ok', rtInfo.deviceType);
+      }
+      if (rtInfo.driver) {
+        add('gpu-driver', 'gpu', 'GPU driver', 'info', rtInfo.driver);
+      }
+      if (rtInfo.enabledBackends) {
+        add('gpu-enabled-backends', 'gpu', 'Enabled backends', 'info', rtInfo.enabledBackends);
+      }
+    } else {
+      const msg = (r.stderr || r.stdout || 'failed to start').trim();
+      rtInfo = parseRuntimeDoctor(r.stdout);
+      const noGpu = /no gpu adapter|no suitable adapter/i.test(msg);
+      add(
+        'runtime-self-check', 'runtime', 'runtime self-check',
+        'fail', msg,
+        noGpu ? gpuRemediation(platform) : `Verify the runtime executable at ${rt} is valid for ${currentTarget().key}, or rebuild with \`${BUILD_RUNTIME_CMD}\`.`
+      );
+    }
+  } else {
+    add(
+      'gpu-adapter', 'gpu', 'GPU adapter',
+      'info', 'skipped (runtime not built)',
+      `Build the runtime with \`${BUILD_RUNTIME_CMD}\` to detect GPU adapters and graphics backends.`
+    );
+  }
+
+  // Native WebGPU availability (canvas.getContext('webgpu') returns null on native)
+  add(
+    'native-webgpu', 'gpu', 'Native WebGPU API',
+    'info',
+    rtInfo?.nativeWebGpu || 'unavailable (canvas.getContext(\'webgpu\') returns null; native rendering uses wgpu)',
+    'Use Canvas 2D, RendrixScene (<canvas data-3d>) for native 3D, or the web target for browser WebGPU.'
+  );
+
+  // Platform capabilities
+  const plat = detectPlatformCapabilities(platform, arch, env);
+  add('platform', 'platform', 'Platform', 'ok', `${plat.target} (${plat.platform} ${plat.release}, ${plat.arch})`);
+  add(
+    'display', 'platform', 'Display session',
+    platform === 'linux' && plat.display.startsWith('headless') ? 'warn' : 'ok',
+    plat.display,
+    platform === 'linux' && plat.display.startsWith('headless') ? 'Windowed runs require DISPLAY (X11) or WAYLAND_DISPLAY. Use `--headless` for offscreen rendering.' : undefined
+  );
+  add(
+    'platform-capabilities', 'platform', 'Platform capabilities',
+    'info',
+    `notifications: ${plat.capabilities.notifications}; shortcuts/tray: ${plat.capabilities.shortcuts ? 'yes' : 'no'}; audio: ${plat.capabilities.audio ? 'yes' : 'no'}; H.264 video: ${plat.capabilities.h264Video ? 'yes' : 'no'}`
+  );
+  add('release-targets', 'platform', 'Release targets', 'info', `${plat.target} (host); packaging: ${plat.targets.join(', ')}`);
+
+  // System dependencies
+  const runProbe = probe.probeCommand || probeCommand;
+  const cargo = runProbe('cargo', ['--version']);
+  const rustc = runProbe('rustc', ['--version']);
+  if (cargo.ok && rustc.ok) {
+    add('rust', 'dependencies', 'Rust toolchain', 'ok', `${rustc.output}; ${cargo.output}`);
+  } else {
+    add(
+      'rust', 'dependencies', 'Rust toolchain',
+      rt ? 'info' : 'warn',
+      'not found (only needed to build the runtime from source)',
+      'Install Rust from https://rustup.rs/ to build rendrix-runtime from source.'
+    );
+  }
+
+  if (platform === 'linux') {
+    const pkgConfig = runProbe('pkg-config', ['--version']);
+    add(
+      'pkg-config', 'dependencies', 'pkg-config',
+      pkgConfig.ok ? 'ok' : (rt ? 'info' : 'warn'),
+      pkgConfig.ok ? pkgConfig.output : 'not found (needed when building Linux runtime dependencies)',
+      pkgConfig.ok ? undefined : 'Install build dependencies: `sudo apt-get install build-essential pkg-config libudev-dev libasound2-dev`.'
+    );
+  } else if (platform === 'darwin') {
+    const xcode = runProbe('xcode-select', ['-p']);
+    add(
+      'xcode-cli', 'dependencies', 'Xcode Command Line Tools',
+      xcode.ok ? 'ok' : (rt ? 'info' : 'warn'),
+      xcode.ok ? xcode.output : 'not found (needed when building the runtime on macOS)',
+      xcode.ok ? undefined : 'Install with `xcode-select --install`.'
+    );
+  }
+
+  const sdk = probe.androidSdk !== undefined ? probe.androidSdk : androidSdkRoot();
+  add('android-sdk', 'dependencies', 'Android SDK', 'info', sdk || 'not found (only needed for --target android-*)');
+
   // S1: report the signing/installer toolchain so `package --sign --installer nsis` failures
   // are diagnosed here instead of at release time.
-  if (process.platform === 'win32') {
-    let makensis = false;
-    try { makensis = spawnSync('makensis', ['-VERSION'], { encoding: 'utf8', windowsHide: true }).status === 0; } catch { /* absent */ }
-    row(makensis, 'NSIS installer (makensis)', makensis ? 'available' : 'not found (install NSIS to build --installer nsis)');
-    const tool = findSigntool();
-    row(!!(tool || process.env.RENDRIX_SIGN_COMMAND), 'code signing', tool || process.env.RENDRIX_SIGN_COMMAND || 'unsigned (set RENDRIX_SIGN_COMMAND or RENDRIX_CERT_FILE to sign)');
-  } else if (process.platform === 'darwin') {
-    const tool = findCodesign();
-    row(!!(tool || process.env.RENDRIX_SIGN_COMMAND), 'code signing', tool ? 'codesign available' : (process.env.RENDRIX_SIGN_COMMAND || 'unsigned (set RENDRIX_SIGN_COMMAND or RENDRIX_CODESIGN_IDENTITY to sign)'));
+  if (platform === 'win32') {
+    const makensis = probe.makensis !== undefined ? { ok: !!probe.makensis } : runProbe('makensis', ['-VERSION']);
+    add(
+      'nsis', 'dependencies', 'NSIS installer (makensis)',
+      makensis.ok ? 'ok' : 'warn',
+      makensis.ok ? 'available' : 'not found (only needed for --installer nsis)',
+      makensis.ok ? undefined : 'Install NSIS (https://nsis.sourceforge.io/) and add `makensis` to PATH to build Windows installers.'
+    );
+    const tool = probe.signtool !== undefined ? probe.signtool : findSigntool();
+    const hasSign = !!(tool || env.RENDRIX_SIGN_COMMAND);
+    add(
+      'signing', 'dependencies', 'code signing',
+      hasSign ? 'ok' : 'warn',
+      tool || env.RENDRIX_SIGN_COMMAND || 'unsigned',
+      hasSign ? undefined : 'Set RENDRIX_SIGN_COMMAND or RENDRIX_CERT_FILE (with Windows SDK signtool.exe) to sign releases.'
+    );
+  } else if (platform === 'darwin') {
+    const tool = probe.codesign !== undefined ? probe.codesign : findCodesign();
+    const hasSign = !!(tool || env.RENDRIX_SIGN_COMMAND);
+    add(
+      'signing', 'dependencies', 'code signing',
+      hasSign ? 'ok' : 'warn',
+      tool ? 'codesign available' : (env.RENDRIX_SIGN_COMMAND || 'unsigned'),
+      hasSign ? undefined : 'Set RENDRIX_SIGN_COMMAND or RENDRIX_CODESIGN_IDENTITY to sign releases.'
+    );
   } else {
-    row(true, 'code signing', process.env.RENDRIX_SIGN_COMMAND || process.env.RENDRIX_GPG_KEY ? 'gpg signing configured' : 'unsigned (set RENDRIX_GPG_KEY to sign; Linux ships the raw binary)');
+    const hasSign = !!(env.RENDRIX_SIGN_COMMAND || env.RENDRIX_GPG_KEY);
+    add(
+      'signing', 'dependencies', 'code signing',
+      hasSign ? 'ok' : 'info',
+      hasSign ? 'configured' : 'unsigned (set RENDRIX_GPG_KEY to sign; Linux ships the raw binary)'
+    );
   }
-  try {
-    const p = await loadProject(dir);
-    row(true, `project '${p.name}'`, `${p.width}x${p.height}, network ${p.permissions.network ? 'allowed' : 'denied'}`);
-  } catch (e) { row(true, 'project', 'no rendrix.json here (fine outside a project)'); void e; }
-  console.log(bad ? `\n${bad} problem${bad === 1 ? '' : 's'} found.` : '\nEverything looks good.');
-  return bad ? 1 : 0;
+
+  // Project configuration
+  const proj = await inspectProjectConfig(dir);
+  for (const c of proj.checks) checks.push(c);
+
+  const passed = checks.filter(c => c.status === 'ok').length;
+  const warnings = checks.filter(c => c.status === 'warn').length;
+  const failed = checks.filter(c => c.status === 'fail').length;
+  return {
+    ok: failed === 0,
+    summary: { passed, warnings, failed },
+    cli: { version: cliVer, nodeVersion },
+    runtime: { path: rt || null, version: rtInfo?.version || null, compatible: versionCompat?.compatible ?? null },
+    platform: plat,
+    gpu: gpuInfo,
+    checks,
+  };
+}
+
+export async function doctor(dir, opts = {}) {
+  const report = await collectDoctorReport(dir, opts);
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return report.ok ? 0 : 1;
+  }
+  const icon = status => status === 'ok' ? color(32, '✓') : status === 'warn' ? color(33, '!') : status === 'fail' ? color(31, '✗') : color(90, '·');
+  for (const c of report.checks) {
+    console.log(`${icon(c.status)} ${c.label}${c.detail ? color(90, '  ' + c.detail) : ''}`);
+    if (c.remediation && (c.status === 'fail' || c.status === 'warn')) {
+      console.log(color(90, `  → ${c.remediation}`));
+    }
+  }
+  const { failed, warnings } = report.summary;
+  if (failed) console.log(`\n${failed} problem${failed === 1 ? '' : 's'} found${warnings ? `, ${warnings} warning${warnings === 1 ? '' : 's'}` : ''}.`);
+  else if (warnings) console.log(`\nNo fatal problems (${warnings} warning${warnings === 1 ? '' : 's'}).`);
+  else console.log('\nEverything looks good.');
+  return report.ok ? 0 : 1;
 }
 
 // ----- render ---------------------------------------------------------------------------------

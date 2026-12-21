@@ -750,7 +750,7 @@ Several of these APIs are partial or unverified on some platforms; see [Compatib
 | `rendrix render <page.html\|dir> -o out.png\|out.pdf\|frames/` | Headless render of a page. Also `--size`, `--scale`, `--frames`, `--frame-ms`, `--script`. Default size 1280x720. No type-check. |
 | `rendrix package [dir]` | Standalone app. Options: `--out`, `--runtime`, `--target`, `--icon`, `--installer none\|nsis\|zip\|tarball`, `--sign`, `--manifest`, `--manifest-key`, `--publish-url`, `--app-version`. |
 | `rendrix clean [dir]` | Delete `dist/` and `.rendrix/` (only inside a project). |
-| `rendrix doctor [dir]` | Check Node, TypeScript, runtime, GPU and project. Non-zero exit on problems. |
+| `rendrix doctor [dir] [--json]` | Check Node, TypeScript, runtime and CLI version compatibility, GPU adapter/backend, native WebGPU availability, platform capabilities, system dependencies, and project config (including `tsconfig.json`), with remediation hints. `--json` prints a machine-readable report. Non-zero exit on errors. |
 | `rendrix docs [page] [--search words] [--json]` | Read these docs in the terminal. |
 | `rendrix mcp` | Serve these docs to agents over the Model Context Protocol (stdio). |
 | `rendrix setup` | Ask whether to add the MCP server to Claude Code or Cursor. `--yes` adds it to every one found. |

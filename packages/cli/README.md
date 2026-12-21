@@ -11,7 +11,7 @@ rendrix render page.html -o out.png   # headless page render: PNG, PDF (-o out.p
 rendrix check           # type-check only
 rendrix package         # standalone executable (needs a built runtime; see below)
 rendrix clean           # delete the project's dist/ and .rendrix/ folders
-rendrix doctor          # toolchain, GPU adapter and project checks
+rendrix doctor [--json] # toolchain, version, GPU/backend, WebGPU, platform, deps and project checks
 rendrix docs            # read the documentation (--search words, --json)
 rendrix mcp             # serve the documentation to AI agents (MCP over stdio)
 rendrix setup           # asks whether to add that MCP server to Claude Code or Cursor
