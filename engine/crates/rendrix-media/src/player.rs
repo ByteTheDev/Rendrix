@@ -46,6 +46,7 @@ pub struct Player {
     looping: bool,
     volume: f32,
     muted: bool,
+    playback_rate: f64,
     /// Decoded tail the sink had no room for; written first on the next pump.
     pending: Vec<f32>,
     scratch: Vec<f32>,
@@ -68,10 +69,24 @@ impl Player {
             looping: false,
             volume: 1.0,
             muted: false,
+            playback_rate: 1.0,
             pending: Vec::new(),
             scratch: Vec::new(),
             eof: false,
             error: None,
+        }
+    }
+
+    pub fn playback_rate(&self) -> f64 {
+        self.playback_rate
+    }
+
+    pub fn set_playback_rate(&mut self, rate: f64) {
+        if rate.is_finite() && rate > 0.0 {
+            let pos = self.position();
+            self.base_time = pos;
+            self.base_played = self.sink.frames_played();
+            self.playback_rate = rate.clamp(0.125, 8.0);
         }
     }
 
@@ -94,7 +109,7 @@ impl Player {
             self.base_time
         } else {
             let rate = self.sink.rate().max(1) as f64;
-            self.base_time + self.sink.frames_played().saturating_sub(self.base_played) as f64 / rate
+            self.base_time + (self.sink.frames_played().saturating_sub(self.base_played) as f64 / rate) * self.playback_rate
         };
         match self.info.duration {
             Some(d) if d.is_finite() => raw.min(d.max(0.0)),

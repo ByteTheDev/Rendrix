@@ -546,6 +546,82 @@ impl App {
         if let Some((w, h)) = info.resize {
             let _ = state.window.request_inner_size(LogicalSize::new(w as f64, h as f64));
         }
+        for cmd in &info.window_commands {
+            use rendrix_js::WindowCommand as WC;
+            match cmd {
+                WC::SetMinSize(w, h) => state.window.set_min_inner_size(Some(LogicalSize::new(*w as f64, *h as f64))),
+                WC::SetMaxSize(w, h) => state.window.set_max_inner_size(Some(LogicalSize::new(*w as f64, *h as f64))),
+                WC::SetPosition(x, y) => state.window.set_outer_position(LogicalPosition::new(*x as f64, *y as f64)),
+                WC::SetAlwaysOnTop(on) => {
+                    state.window.set_window_level(if *on { winit::window::WindowLevel::AlwaysOnTop } else { winit::window::WindowLevel::Normal });
+                }
+                WC::SetDecorations(on) => state.window.set_decorations(*on),
+                WC::SetResizable(on) => state.window.set_resizable(*on),
+                WC::SetClickThrough(on) => { let _ = state.window.set_cursor_hittest(!*on); }
+                WC::SetTransparent(on) => state.window.set_transparent(*on),
+                WC::SetFullscreen(on) => {
+                    state.window.set_fullscreen(if *on { Some(winit::window::Fullscreen::Borderless(None)) } else { None });
+                }
+                WC::Minimize => state.window.set_minimized(true),
+                WC::Maximize => state.window.set_maximized(true),
+                WC::Unmaximize => state.window.set_maximized(false),
+                WC::Focus => state.window.focus_window(),
+                WC::Center => {
+                    if let Some(mon) = state.window.current_monitor() {
+                        let ms = mon.size();
+                        let ws = state.window.outer_size();
+                        let mp = mon.position();
+                        let x = mp.x + ((ms.width as i32 - ws.width as i32) / 2).max(0);
+                        let y = mp.y + ((ms.height as i32 - ws.height as i32) / 2).max(0);
+                        state.window.set_outer_position(PhysicalPosition::new(x, y));
+                    }
+                }
+                WC::Relaunch => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe).args(std::env::args().skip(1)).spawn();
+                        event_loop.exit();
+                    }
+                }
+                WC::SetTaskbarProgress(_, _) | WC::SetBadge(_) | WC::SetTitle(_) | WC::Close | WC::Resize(_, _) | WC::Quit => {}
+            }
+        }
+        // Keep sys.monitors() and window.saveState() fresh with zero per-frame allocation when idle.
+        if info.repainted || !info.window_commands.is_empty() {
+            let monitors: Vec<serde_json::Value> = state
+                .window
+                .available_monitors()
+                .enumerate()
+                .map(|(idx, m)| {
+                    let sz = m.size();
+                    let pos = m.position();
+                    serde_json::json!({
+                        "name": m.name(),
+                        "width": sz.width,
+                        "height": sz.height,
+                        "scaleFactor": m.scale_factor(),
+                        "refreshRateMillihertz": m.refresh_rate_millihertz(),
+                        "x": pos.x,
+                        "y": pos.y,
+                        "primary": idx == 0,
+                    })
+                })
+                .collect();
+            let ws = state.window.inner_size();
+            let sf = state.window.scale_factor();
+            let pos = state.window.outer_position().ok();
+            let wstate = serde_json::json!({
+                "width": ws.width as f64 / sf,
+                "height": ws.height as f64 / sf,
+                "x": pos.map(|p| p.x as f64 / sf),
+                "y": pos.map(|p| p.y as f64 / sf),
+                "maximized": state.window.is_maximized(),
+                "minimized": state.window.is_minimized().unwrap_or(false),
+                "fullscreen": state.window.fullscreen().is_some(),
+            });
+            let mut host = state.session.js.host.borrow_mut();
+            host.sys_state.monitors_json = serde_json::Value::Array(monitors).to_string();
+            host.window_state_json = wstate.to_string();
+        }
         if let Some(c) = info.cursor {
             state.window.set_cursor(cursor_icon(c));
         }

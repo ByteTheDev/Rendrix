@@ -101,6 +101,11 @@ pub trait JsEngine {
     /// Drain the microtask (promise job) queue.
     fn run_jobs(&mut self) -> Result<(), JsError>;
     fn memory_usage(&self) -> usize;
+    fn memory_stats_json(&self) -> String {
+        format!("{{\"memoryUsedSize\":{}}}", self.memory_usage())
+    }
+    fn set_memory_limit(&mut self, _bytes: usize) {}
+    fn set_gc_threshold(&mut self, _bytes: usize) {}
     fn collect_garbage(&mut self);
     /// Unhandled promise rejections observed since the last call (message text).
     fn take_rejections(&mut self) -> Vec<String> {

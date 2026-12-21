@@ -1,0 +1,5 @@
+{
+  "name": "__NAME__",
+  "window": { "title": "__NAME__ — SQLite App", "width": 840, "height": 540 },
+  "permissions": { "db": false, "network": false }
+}
