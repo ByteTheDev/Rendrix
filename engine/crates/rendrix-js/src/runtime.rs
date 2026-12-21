@@ -157,6 +157,9 @@ impl JsRuntime {
         self.js.clear_execution_deadline();
     }
 
+    #[cfg(feature = "native-modules")]
+    pub fn native_diagnostics(&self) -> Vec<serde_json::Value> { self.js.native_diagnostics() }
+
     pub fn engine_name(&self) -> &'static str {
         self.js.name()
     }

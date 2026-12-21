@@ -60,6 +60,7 @@ export async function loadProject(dir) {
     width: size(win.width, 960), height: size(win.height, 640),
     entry: raw.entry || 'index.html',
     permissions: normalizePermissions(raw.permissions),
+    nativeModules: raw.nativeModules,
   };
 }
 
@@ -169,18 +170,42 @@ function formatDiagnostic(project, d) {
  * and flow through the same transpile/bundle path as `.ts`; `checkJs` defaults to off so dirty
  * JavaScript passes unless the caller opts in (`{ checkJs: true }`, CLI `--check-js`). */
 export async function typeCheck(project, { checkJs = false } = {}) {
+  await prepareNative(project);
   const configPath = path.join(project.dir, 'tsconfig.json');
   if (!(await exists(configPath))) return [];
   // `allowJs`/`checkJs` are extended here (not just on the program) so file enumeration also
   // picks up `.js` sources: without this a `.js` file is never a rootName and `checkJs` is a no-op.
   const cfg = ts.getParsedCommandLineOfConfigFile(configPath, { allowJs: true, checkJs, noEmit: true }, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: d => { throw new BuildError(formatDiagnostic(project, d)); } });
+  if (project.plugins?.length) {
+    const { mkdir, writeFile } = await import('node:fs/promises');
+    const dir = path.join(project.dir, '.rendrix', 'types');
+    await mkdir(dir, { recursive: true });
+    cfg.options.paths = { ...cfg.options.paths };
+    for (const [i, plugin] of project.plugins.entries()) {
+      const file = path.join(dir, i + '.d.ts');
+      await writeFile(file, plugin.ts);
+      cfg.options.paths[plugin.m.name] = [file];
+    }
+  }
   const program = ts.createProgram({ rootNames: cfg.fileNames, options: { ...cfg.options, noEmit: true, allowJs: true, checkJs } });
   return ts.getPreEmitDiagnostics(program).filter(d => d.category === ts.DiagnosticCategory.Error).map(d => formatDiagnostic(project, d));
 }
 
-export async function buildApp(projectDir, { typecheck = true, checkJs = false } = {}) {
+async function prepareNative(project, release = false) {
+  if (project.nativeModules && !project.plugins) {
+    const { prepare } = await import('./native.mjs');
+    project.plugins = [];
+    for (const [name, config] of Object.entries(project.nativeModules)) {
+      const plugin = prepare(path.resolve(project.dir, config.path), release, { ...config, name, permissions: project.permissions });
+      project.plugins.push(plugin);
+    }
+  }
+}
+
+export async function buildApp(projectDir, { typecheck = true, checkJs = false, nativeRelease = false } = {}) {
   const project = await loadProject(projectDir);
   const warnings = [];
+  await prepareNative(project, nativeRelease);
   const errors = typecheck ? await typeCheck(project, { checkJs }) : [];
   if (errors.length) throw new BuildError(`Type errors in ${project.name}:\n${errors.join('\n')}`, errors);
 
@@ -189,6 +214,12 @@ export async function buildApp(projectDir, { typecheck = true, checkJs = false }
   try { html = await readFile(htmlPath, 'utf8'); } catch { throw new BuildError(`${project.entry} not found in ${project.dir}`); }
 
   const modules = {};
+  const nativeKeys = new Map();
+  for (const [i, plugin] of (project.plugins || []).entries()) {
+    const key = '__rendrix_native/' + i + '.js';
+    modules[key] = plugin.js;
+    nativeKeys.set(plugin.m.name, key);
+  }
   const sourceMaps = {}; // bundle key → tsc source map (sources rewritten to project-relative paths)
   const compiled = new Map(); // abs file → key
   const sources = [];         // abs files that went into the bundle (for watching)
@@ -252,6 +283,10 @@ export async function buildApp(projectDir, { typecheck = true, checkJs = false }
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, kind);
     const edits = [];
     for (const imp of collectSpecifiers(sf)) {
+      if (nativeKeys.has(imp.spec)) {
+        edits.push({ ...imp, replacement: relativeSpecifier(key, nativeKeys.get(imp.spec)) });
+        continue;
+      }
       if (BUILTIN_MODULES.has(imp.spec)) continue;
       if (bareOnly && (imp.spec.startsWith('.') || path.isAbsolute(imp.spec))) continue;
       let target;
@@ -291,6 +326,7 @@ export async function buildApp(projectDir, { typecheck = true, checkJs = false }
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
+      if (project.plugins?.some(plugin => path.resolve(plugin.dir) === full)) continue;
       if (entry.isDirectory()) { await walk(full); continue; }
       if (SKIP_FILES.has(entry.name) && dir === project.dir) continue;
       if (isCode(full) || entry.name.endsWith('.d.ts')) continue;

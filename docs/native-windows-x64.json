@@ -1,0 +1,177 @@
+{
+  "main": {
+    "bytes": 22436352,
+    "samples": [
+      {
+        "idle frame (nothing changed)": 0.492,
+        "toggle a class on 1 item": 2.714,
+        "change text of 1 item": 4.447,
+        "hover change (pointer moves between items)": 0.659,
+        "scroll by one wheel notch": 1.259,
+        "add + remove 10 items": 2.325,
+        "viewport resize (full restyle + relayout)": 7.114,
+        "JS handler: classList.toggle via script": 1.624,
+        "startup_total_ms": 774.36,
+        "first_frame_ms": 184.124,
+        "app3dWallMs": 2669.3842000000004
+      },
+      {
+        "idle frame (nothing changed)": 0.376,
+        "toggle a class on 1 item": 1.874,
+        "change text of 1 item": 3.266,
+        "hover change (pointer moves between items)": 0.616,
+        "scroll by one wheel notch": 1.448,
+        "add + remove 10 items": 2.61,
+        "viewport resize (full restyle + relayout)": 8.46,
+        "JS handler: classList.toggle via script": 1.721,
+        "startup_total_ms": 559.511,
+        "first_frame_ms": 177.631,
+        "app3dWallMs": 2669.8613000000005
+      },
+      {
+        "idle frame (nothing changed)": 0.418,
+        "toggle a class on 1 item": 1.744,
+        "change text of 1 item": 2.637,
+        "hover change (pointer moves between items)": 0.497,
+        "scroll by one wheel notch": 1.191,
+        "add + remove 10 items": 2.362,
+        "viewport resize (full restyle + relayout)": 8.731,
+        "JS handler: classList.toggle via script": 1.953,
+        "startup_total_ms": 525.934,
+        "first_frame_ms": 167.492,
+        "app3dWallMs": 2661.9349
+      },
+      {
+        "idle frame (nothing changed)": 0.355,
+        "toggle a class on 1 item": 1.533,
+        "change text of 1 item": 3.279,
+        "hover change (pointer moves between items)": 0.454,
+        "scroll by one wheel notch": 1.395,
+        "add + remove 10 items": 2.84,
+        "viewport resize (full restyle + relayout)": 6.649,
+        "JS handler: classList.toggle via script": 1.39,
+        "startup_total_ms": 478.493,
+        "first_frame_ms": 152.838,
+        "app3dWallMs": 2614.278099999996
+      }
+    ]
+  },
+  "branch": {
+    "bytes": 22436352,
+    "samples": [
+      {
+        "idle frame (nothing changed)": 0.385,
+        "toggle a class on 1 item": 1.821,
+        "change text of 1 item": 3.069,
+        "hover change (pointer moves between items)": 0.529,
+        "scroll by one wheel notch": 1.351,
+        "add + remove 10 items": 3.421,
+        "viewport resize (full restyle + relayout)": 11.294,
+        "JS handler: classList.toggle via script": 1.794,
+        "startup_total_ms": 532.067,
+        "first_frame_ms": 165.404,
+        "app3dWallMs": 2773.0962999999992
+      },
+      {
+        "idle frame (nothing changed)": 0.376,
+        "toggle a class on 1 item": 1.636,
+        "change text of 1 item": 2.859,
+        "hover change (pointer moves between items)": 0.511,
+        "scroll by one wheel notch": 1.185,
+        "add + remove 10 items": 2.518,
+        "viewport resize (full restyle + relayout)": 7.23,
+        "JS handler: classList.toggle via script": 1.428,
+        "startup_total_ms": 522.984,
+        "first_frame_ms": 147.99,
+        "app3dWallMs": 2670.2693
+      },
+      {
+        "idle frame (nothing changed)": 0.392,
+        "toggle a class on 1 item": 1.918,
+        "change text of 1 item": 2.713,
+        "hover change (pointer moves between items)": 0.486,
+        "scroll by one wheel notch": 1.225,
+        "add + remove 10 items": 2.502,
+        "viewport resize (full restyle + relayout)": 7.221,
+        "JS handler: classList.toggle via script": 1.553,
+        "startup_total_ms": 523.617,
+        "first_frame_ms": 156.124,
+        "app3dWallMs": 2626.8668000000034
+      },
+      {
+        "idle frame (nothing changed)": 0.42,
+        "toggle a class on 1 item": 1.235,
+        "change text of 1 item": 2.354,
+        "hover change (pointer moves between items)": 0.417,
+        "scroll by one wheel notch": 1.039,
+        "add + remove 10 items": 2.17,
+        "viewport resize (full restyle + relayout)": 6.965,
+        "JS handler: classList.toggle via script": 1.26,
+        "startup_total_ms": 579.058,
+        "first_frame_ms": 158.017,
+        "app3dWallMs": 2601.044600000001
+      }
+    ]
+  },
+  "demo": {
+    "bytes": 22688621,
+    "samples": [
+      {
+        "wallMs": 861.9531999999999,
+        "log": [
+          "[log] Native SDK passed",
+          "[log] C no arguments us/op 1.9726599999999963",
+          "[log] Rust add us/op 2.93134",
+          "[log] Rust record us/op 6.10300000000002",
+          "[log] 256B roundtrip us/op 3.9115799999999807",
+          "[log] 1MiB roundtrip us/op 894.4519999999989",
+          "[log] create + dispose us/op 6.13130000000001",
+          "[log] 4 dispatches ms 0.4856999999999516",
+          "[log] events 60, frames 36, elapsed ms 162.43599999999992"
+        ]
+      },
+      {
+        "wallMs": 679.7476000000024,
+        "log": [
+          "[log] Native SDK passed",
+          "[log] C no arguments us/op 2.590370000000007",
+          "[log] Rust add us/op 2.8507200000000013",
+          "[log] Rust record us/op 5.86722000000002",
+          "[log] 256B roundtrip us/op 3.1883000000000035",
+          "[log] 1MiB roundtrip us/op 612.0740000000001",
+          "[log] create + dispose us/op 5.376099999999951",
+          "[log] 4 dispatches ms 0.356899999999996",
+          "[log] events 60, frames 36, elapsed ms 160.7492000000001"
+        ]
+      },
+      {
+        "wallMs": 711.7782999999981,
+        "log": [
+          "[log] Native SDK passed",
+          "[log] C no arguments us/op 2.0432600000000036",
+          "[log] Rust add us/op 2.7084999999999924",
+          "[log] Rust record us/op 6.933039999999982",
+          "[log] 256B roundtrip us/op 4.239940000000002",
+          "[log] 1MiB roundtrip us/op 653.1739999999991",
+          "[log] create + dispose us/op 5.251649999999983",
+          "[log] 4 dispatches ms 0.24869999999998527",
+          "[log] events 60, frames 36, elapsed ms 163.10389999999995"
+        ]
+      },
+      {
+        "wallMs": 630.433100000002,
+        "log": [
+          "[log] Native SDK passed",
+          "[log] C no arguments us/op 1.9081200000000023",
+          "[log] Rust add us/op 2.6901999999999986",
+          "[log] Rust record us/op 5.973060000000009",
+          "[log] 256B roundtrip us/op 2.9414000000000216",
+          "[log] 1MiB roundtrip us/op 606.6999999999985",
+          "[log] create + dispose us/op 6.087550000000021",
+          "[log] 4 dispatches ms 0.2477000000001226",
+          "[log] events 60, frames 36, elapsed ms 162.3664"
+        ]
+      }
+    ]
+  }
+}

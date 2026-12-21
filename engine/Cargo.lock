@@ -3411,6 +3411,7 @@ dependencies = [
  "rendrix-gfx",
  "rendrix-layout",
  "rendrix-media",
+ "rendrix-native-host",
  "rfd",
  "rquickjs",
  "rusqlite",
@@ -3444,6 +3445,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "rendrix-native"
+version = "0.7.0"
+dependencies = [
+ "pollster 0.4.0",
+ "rendrix-native-abi",
+ "rendrix-native-macros",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rendrix-native-abi"
+version = "0.7.0"
+
+[[package]]
+name = "rendrix-native-host"
+version = "0.7.0"
+dependencies = [
+ "libloading",
+ "rendrix-native",
+ "rendrix-native-abi",
+ "rquickjs",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "rendrix-native-macros"
+version = "0.7.0"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "rendrix-runtime"
 version = "0.6.6"
 dependencies = [
@@ -3465,6 +3501,7 @@ dependencies = [
  "rendrix-dom",
  "rendrix-gfx",
  "rendrix-js",
+ "rendrix-native-host",
  "serde",
  "serde_json",
  "tray-icon",

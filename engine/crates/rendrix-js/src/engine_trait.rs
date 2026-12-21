@@ -100,6 +100,8 @@ pub trait JsEngine {
     fn call_global(&mut self, func: &str, args: Vec<Val>) -> Result<Val, JsError>;
     /// Drain the microtask (promise job) queue.
     fn run_jobs(&mut self) -> Result<(), JsError>;
+    #[cfg(feature = "native-modules")]
+    fn native_diagnostics(&self) -> Vec<serde_json::Value> { Vec::new() }
     fn memory_usage(&self) -> usize;
     fn collect_garbage(&mut self);
     /// Unhandled promise rejections observed since the last call (message text).

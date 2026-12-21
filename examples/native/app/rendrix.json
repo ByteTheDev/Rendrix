@@ -1,0 +1,29 @@
+{
+  "name": "NativeDemo",
+  "nativeModules": {
+    "@example/math": {
+      "path": "../math",
+      "link": "static"
+    },
+    "@example/image": {
+      "path": "../image",
+      "link": "dynamic"
+    },
+    "@example/resource": {
+      "path": "../resource",
+      "link": "dynamic"
+    },
+    "@example/events": {
+      "path": "../events",
+      "link": "dynamic"
+    },
+    "@example/c": {
+      "path": "../c",
+      "link": "dynamic"
+    },
+    "@example/cpp": {
+      "path": "../cpp",
+      "link": "dynamic"
+    }
+  }
+}

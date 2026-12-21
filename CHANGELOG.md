@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Native module SDK preview for 0.7.0
+
+- Added a versioned C ABI, Rust export macros, C++ helpers, typed package bindings and an
+  opt-in QuickJS host for trusted desktop extensions.
+- Added native project tooling, source linking, hash-pinned library packaging, session
+  diagnostics and [six reference modules](examples/native).
+- See [native module limitations](docs/NATIVE_MODULES.md) before distributing applications.
+
 ## 0.6.6
 
 ### Added

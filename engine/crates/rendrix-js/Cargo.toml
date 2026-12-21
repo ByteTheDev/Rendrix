@@ -7,7 +7,11 @@ license.workspace = true
 [lib]
 doctest = false
 
+[features]
+native-modules = ["dep:rendrix-native-host"]
+
 [dependencies]
+rendrix-native-host = { path = "../rendrix-native-host", optional = true }
 rendrix-core.workspace = true
 rendrix-dom.workspace = true
 rendrix-css.workspace = true

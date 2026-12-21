@@ -1,0 +1,8 @@
+{
+  "name": "@example/math",
+  "version": "1.0.0",
+  "abi": 1,
+  "license": "MIT",
+  "language": "rust",
+  "permissions": {}
+}

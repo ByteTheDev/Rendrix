@@ -96,7 +96,7 @@ fn parse() -> Args {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() {
+pub fn main() {
     let args = parse();
     if let Err(e) = real_main(args) {
         eprintln!("rendrix-runtime: {e}");

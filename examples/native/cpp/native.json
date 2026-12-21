@@ -1,0 +1,8 @@
+{
+  "name": "@example/cpp",
+  "version": "1.0.0",
+  "abi": 1,
+  "language": "cpp",
+  "license": "MIT",
+  "permissions": {}
+}

@@ -2,6 +2,27 @@
 
 The `rendrix` command builds and runs TypeScript applications on the Rendrix engine.
 
+### Native SDK preview
+
+Only run native commands on trusted projects. Inspection and type checking can execute machine
+code. Set RENDRIX_ENGINE to the absolute engine source directory when using an installed CLI.
+The [developer guide](../../docs/NATIVE_MODULES.md) covers permissions, signatures and linking.
+
+```sh
+rendrix native init my-module rust  # rust, c or cpp
+rendrix native check my-module      # compile, validate target, load and negotiate ABI
+rendrix native inspect my-module    # print export schema and SHA-256
+rendrix native test my-module       # Rust library tests plus a session open/close check
+rendrix native types my-module      # generate JS and d.ts
+rendrix native build my-module --release
+rendrix native package my-module    # npm-ready host package under dist/
+```
+
+Use nativeModules in rendrix.json to authorize each path and link mode. Run, build, dev and
+package generate a matching launcher. Native development restarts the process on changes.
+A dynamic deployment must include the adjacent hashed libraries.
+
+
 ```sh
 rendrix init my-app     # new project; --template app (default) | form | list-detail | 3d
 rendrix dev             # build, open a native window, rebuild + restart on change

@@ -1,0 +1,9 @@
+[package]
+name = "rendrix-native-abi"
+version = "0.7.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+doctest = false
+
