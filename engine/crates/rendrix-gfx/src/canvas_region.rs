@@ -32,6 +32,35 @@ pub(crate) fn after(x: f32) -> i32 {
 }
 
 impl Region {
+    /// Intersect each scanline with the same transformed unit disc or ring as the GPU.
+    pub fn ellipse(c: [f32; 2], u: [f32; 2], v: [f32; 2], inner: f32, limit: [i32; 4]) -> Region {
+        let height = u[1].hypot(v[1]);
+        let det = u[0] * v[1] - u[1] * v[0];
+        if height == 0.0 || det == 0.0 {
+            return Region::default();
+        }
+        // Project the x axis onto the scanline normal and tangent in unit-disc space.
+        let shift = (u[0] * u[1] + v[0] * v[1]) / height;
+        let width = det.abs() / height;
+        let mut iv = Vec::new();
+        for y in first(c[1] - height).max(limit[1])..after(c[1] + height).min(limit[3]) {
+            let t = (y as f32 + 0.5 - c[1]) / height;
+            let x = c[0] + shift * t;
+            let dx = width * (1.0 - t * t).max(0.0).sqrt();
+            let a = first(x - dx).max(limit[0]);
+            let b = after(x + dx).min(limit[2]);
+            if t * t < inner {
+                // Only the open interior of the hole is excluded.
+                let hole = width * (inner - t * t).sqrt();
+                iv.push((y, a, b.min(after(x - hole))));
+                iv.push((y, a.max(first(x + hole)), b));
+            } else {
+                iv.push((y, a, b));
+            }
+        }
+        Region::from_intervals(iv)
+    }
+
     pub fn rect(b: [i32; 4]) -> Region {
         if b[0] >= b[2] || b[1] >= b[3] {
             return Region::default();

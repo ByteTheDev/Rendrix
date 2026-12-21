@@ -88,7 +88,7 @@ fn rectangles_with_transforms() {
 
 #[test]
 fn circles_and_ellipses() {
-    // The CPU fills a polygon, the GPU the exact ellipse: only edge pixels may differ.
+    // Both use analytic coverage. Interpolation can still round differently at an edge.
     same("circles", 1, 60, |c| {
         backdrop(c);
         c.set_line_width(6.0);

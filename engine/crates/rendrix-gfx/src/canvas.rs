@@ -1238,7 +1238,7 @@ impl Canvas2D {
         if paint.alpha() * self.alpha <= 0.0 {
             return;
         }
-        if self.gpu.is_some() && !self.shadow_active() {
+        if !self.shadow_active() {
             if let Some([c, u, v]) = whole_ellipse(cmds, self.xf) {
                 return self.paint_ellipse(c, u, v, 0.0, &paint, inv);
             }
@@ -1255,7 +1255,7 @@ impl Canvas2D {
         }
         let half = self.half_width();
         let quads = self.gpu.is_some() && !self.shadow_active();
-        if quads {
+        if !self.shadow_active() {
             if let Some([c, u, v]) = whole_ellipse(cmds, self.xf) {
                 // Under a similarity a stroked circle is a ring.
                 let (r, r2) = (u[0].hypot(u[1]), v[0].hypot(v[1]));
@@ -1292,6 +1292,10 @@ impl Canvas2D {
     /// Ellipse with centre `c` and half axes `u`, `v`; `inner` is the squared relative radius of
     /// the hole.
     fn paint_ellipse(&mut self, c: [f32; 2], u: [f32; 2], v: [f32; 2], inner: f32, paint: &Paint, inv: [f32; 6]) {
+        if self.gpu.is_none() {
+            let shape = Region::ellipse(c, u, v, inner, self.limit());
+            return self.paint_region(&shape, paint, inv, false);
+        }
         let quad = [[c[0] - u[0] - v[0], c[1] - u[1] - v[1]], [u[0] * 2.0, u[1] * 2.0], [v[0] * 2.0, v[1] * 2.0]];
         let alpha = self.alpha;
         let (mix, g) = self.recorder(false);
