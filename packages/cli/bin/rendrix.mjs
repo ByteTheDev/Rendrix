@@ -40,7 +40,7 @@ Usage:
   rendrix licenses [dir] [--json]                   report dependency licenses
   rendrix verify <exe> [--json]                     verify packaged executable trailer and SHA-256
   rendrix upgrade [--json]                          show upgrade guidance and version status
-  rendrix doctor [dir]                              verify the toolchain, GPU and runtime
+  rendrix doctor [dir] [--json]                     verify the toolchain, GPU, runtime and project
   rendrix docs [page] [--search words] [--json]     read the documentation
   rendrix mcp                                       serve the documentation to agents (MCP over stdio)
   rendrix setup | mcp install [--client claude|cursor] [--yes]  add the MCP server to an AI client
@@ -155,7 +155,7 @@ async function main() {
     case 'licenses': console.log(JSON.stringify(await generateLicenseReport(dir), null, 2)); return 0;
     case 'verify': if (!opts._[0]) throw new BuildError('usage: rendrix verify <file>'); { const r = await verifyPackage(path.resolve(opts._[0])); console.log(JSON.stringify(r, null, 2)); return r.valid ? 0 : 1; }
     case 'upgrade': return upgradeCmd(opts, VERSION);
-    case 'doctor': return doctor(dir);
+    case 'doctor': return doctor(dir, opts);
     case 'docs': return docs(opts);
     case 'setup': return setup(opts);
     case 'mcp':

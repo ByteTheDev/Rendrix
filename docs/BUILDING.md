@@ -38,7 +38,7 @@ rendrix run        # build and run once
 rendrix check      # type-check only
 rendrix package    # dist/my-app.exe: one standalone executable, no Node/Bun/browser needed
 rendrix render     # headless page → PNG, PDF or a PNG frame sequence
-rendrix doctor     # Node, TypeScript, runtime, GPU adapter, project config
+rendrix doctor     # toolchain, version compatibility, GPU/backend, WebGPU, platform, deps and project config (--json for CI)
 ```
 
 ### Cross-target packaging
