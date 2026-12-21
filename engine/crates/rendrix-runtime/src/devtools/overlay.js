@@ -162,6 +162,23 @@
     ].join('\n');
   };
 
+  const graphics = (g) => {
+    const mb = (n) => `${((n || 0) / 1048576).toFixed(1)} MB`;
+    const f = g.frame;
+    const used = Object.entries(g.resources || {}).filter((r) => r[1]).map((r) => `${r[1]} ${r[0]}`).join(', ');
+    sections.appendChild(label('graphics'));
+    sections.appendChild(line([
+      g.adapter ? `${g.adapter.description} (${g.adapter.backend})` : 'no GPU',
+      f ? `draws ${f.draws}  passes ${f.passes}  instances ${f.instances}` : '',
+      f ? `frame cpu ${f.cpu_micros}µs  gpu ${f.gpu_micros === null ? 'not measured' : Math.round(f.gpu_micros) + 'µs'}` : '',
+      f ? `layers ${f.layers} (${f.layers_reused} from cache)  redrawn ${Math.round(100 * f.damaged_pixels / (f.pixels || 1))}%` : '',
+      `textures ${mb(f && f.texture_bytes)}  canvas 2d ${mb(g.canvas2d.textureBytes)}  webgpu ${mb(g.memory.bytes)} of ${mb(g.memory.budget)}`,
+      used ? `live: ${used}` : '',
+      ...g.canvases.slice(0, 8).map((c) => `canvas ${c.width} x ${c.height}: ${c.backend}`),
+      ...g.errors.concat(g.device_errors).slice(-3).map((e) => `error: ${typeof e === 'string' ? e : e.message}`),
+    ].filter(Boolean).join('\n')));
+  };
+
   const render = () => {
     if (!visible || !sections) return;
     while (sections.firstChild) sections.removeChild(sections.firstChild);
@@ -192,6 +209,7 @@
         snapshot.viewport ? `viewport ${snapshot.viewport.width} x ${snapshot.viewport.height} @${snapshot.viewport.scale}` : '',
         snapshot.recent_errors && snapshot.recent_errors.length ? `${snapshot.recent_errors.length} console error(s)` : '',
       ].filter(Boolean).join('\n')));
+      if (snapshot.graphics) graphics(snapshot.graphics);
     }
     updateStatus();
   };

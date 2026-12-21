@@ -53,8 +53,19 @@ fn to_val(v: &Value<'_>) -> Val {
             Some(a) => Val::List((0..a.len()).map(|i| a.get::<Value>(i).map(|x| to_val(&x)).unwrap_or(Val::Undefined)).collect()),
             None => Val::Undefined,
         },
-        _ => Val::Undefined,
+        _ => bytes_of(v).map_or(Val::Undefined, Val::Bytes),
     }
+}
+
+/// Contents of an `ArrayBuffer` or `Uint8Array`; detached ones read as empty.
+fn bytes_of(v: &Value<'_>) -> Option<Vec<u8>> {
+    let o = v.as_object()?;
+    let raw = match o.as_typed_array::<u8>() {
+        Some(a) => a.as_raw(),
+        None => o.as_array_buffer()?.as_raw(),
+    };
+    // SAFETY: the pointer covers the live view, and no script runs while it is copied.
+    Some(raw.map_or(Vec::new(), |p| unsafe { p.as_ref() }.to_vec()))
 }
 
 fn from_val<'js>(ctx: &Ctx<'js>, v: &Val) -> QResult<Value<'js>> {
@@ -71,6 +82,7 @@ fn from_val<'js>(ctx: &Ctx<'js>, v: &Val) -> QResult<Value<'js>> {
             }
             arr.into_value()
         }
+        Val::Bytes(b) => rquickjs::ArrayBuffer::new_copy(ctx.clone(), b)?.into_value(),
     })
 }
 

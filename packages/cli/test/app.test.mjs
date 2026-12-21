@@ -256,7 +256,7 @@ test('a compiled bundle runs in the real runtime and responds to a scripted clic
 });
 
 test('every init template type-checks, builds and starts headlessly', async () => {
-  assert.deepEqual(templateNames(), ['3d', 'app', 'chat', 'console', 'dashboard', 'database', 'form', 'kanban', 'list-detail', 'music', 'notes', 'service', 'settings', 'utility']);
+  assert.deepEqual(templateNames(), ['3d', 'app', 'chat', 'console', 'dashboard', 'database', 'form', 'kanban', 'list-detail', 'music', 'notes', 'service', 'settings', 'shader-playground', 'utility', 'webgpu']);
   const root = await mkdtemp(path.join(os.tmpdir(), 'rendrix-cli-tpl-'));
   try {
     for (const template of templateNames()) {

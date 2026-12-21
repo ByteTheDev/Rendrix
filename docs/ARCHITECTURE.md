@@ -22,7 +22,7 @@ and Rendrix makes no attempt to be API-compatible with any of them.
 | `rendrix-css` | Tokenizer/parser, selectors + specificity, cascade, inheritance, custom properties (`var()`), media queries, `@keyframes`, timing functions, interpolation, computed style | `SelectorElement` trait (style any tree), `ComputedStyle`, `compute_style` |
 | `rendrix-dom` | Arena DOM: nodes, attributes, mutation records, selector queries, tolerant HTML parser/serializer, form state, dirty tracking, node GC | `Document`; `ElRef` implements `SelectorElement` |
 | `rendrix-layout` | Layout-engine-neutral box tree and the `LayoutEngine` trait; a persistent Taffy backend (flex, grid, block) that only re-lays out what changed | `LayoutNode`, `LayoutEngine`, `TextMeasurer` |
-| `rendrix-gfx` | Display list, cosmic-text shaping + paragraph cache + disk font-DB cache, glyph atlas with LRU, wgpu renderer (SDF rounded rects/per-side/dashed borders/gradients/shadows/clips/transforms, images, text), a shared atlas that batches small images into one draw, offscreen compositing layers (isolated opacity, separable Gaussian blur, real backdrop-filter), CPU-rasterized Canvas 2D, SVG painting and 3D scene rasterization with dynamic uniform offsets | `DisplayList`, `TextSystem`, `Renderer`, `Canvas` |
+| `rendrix-gfx` | Display list, cosmic-text shaping + paragraph cache + disk font-DB cache, glyph atlas with LRU, wgpu renderer (SDF rounded rects/per-side/dashed borders/gradients/shadows/clips/transforms, images, text), a shared atlas that batches small images into one draw, offscreen compositing layers (isolated opacity, separable Gaussian blur, real backdrop-filter), a layer cache and damage tracking, Canvas 2D on the GPU with a CPU fallback, application shaders on elements, SVG painting and 3D scene rasterization with dynamic uniform offsets | `DisplayList`, `TextSystem`, `Renderer`, `Canvas` |
 | `rendrix-core` | `Engine`: DOM → styles (+transitions/animations) → incremental box generation and dirty-subtree patching (block/inline/flex/grid, anonymous boxes, whitespace, replaced elements, form controls) → layout → painting; hit testing, scrolling, text editing | `Engine::update(now)`, `hit_test`, `edit`, `display_list` |
 | `rendrix-js` | `JsEngine` trait + QuickJS backend, ES module loader, DOM and Web API prelude (JavaScript), host operations, event-loop glue, dedicated workers, source-map remapping and the AccessKit tree builder | `JsEngine`, `Host`, `JsRuntime` |
 | `rendrix-runtime` | App bundle loader, `Session` (input state machine and frame loop), winit window driver (multi-window, touch, gamepads, IME), headless driver, benchmark, `--inspect` snapshot | `Session`, `AppBundle` |
@@ -53,7 +53,9 @@ and Rendrix makes no attempt to be API-compatible with any of them.
      polygon clips) route through isolated offscreen compositing layers; ordinary frames keep the
      single-draw-call path.
 5. `Renderer` flattens the display list into one instance buffer and draws it in a single pipeline and
-   usually one draw call. Canvas content is uploaded as its own texture and composited in the same pass.
+   usually one draw call. Canvases, 2D and WebGPU, are textures on the same device and are sampled in that pass.
+   Unchanged layers come from a cache, and small changes to flat pages redraw only what they touched. See
+   [GRAPHICS.md](GRAPHICS.md).
 
 An idle application does no work: no timer, no animation and no pending change means no frame.
 

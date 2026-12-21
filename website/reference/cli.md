@@ -4,7 +4,7 @@
 
 | Command | Does |
 |---|---|
-| `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
+| `rendrix init <dir> [--name N] [--template T] [--theme X]` | New project. Templates: `app`, `form`, `list-detail`, `3d`, `webgpu`, `shader-playground`, and designed apps `dashboard`, `notes`, `music`, `chat`, `kanban`, `console`, `settings` (each with its own [design](design.md) theme). `--theme` installs the design kit with that theme. The folder must be empty or new. |
 | `rendrix dev [dir] [--no-hot] [--devtools] [--devtools-port P]` | Build, open a window, rebuild on change. Runs until Ctrl+C. |
 | `rendrix build [dir] [--out file] [--no-typecheck] [--check-js]` | Write `dist/<name>.rdxapp`. |
 | `rendrix check [dir] [--check-js] [--strict]` | Type-check, then list CSS declarations the engine ignores (`file:line` and a fix). `--strict` makes those an error. |

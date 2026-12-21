@@ -44,7 +44,8 @@ Paint emits items in paint order: rects, shadows, text, images, 3D scenes, and p
 transforms, opacity, filters and layers. Rounded rects, borders, gradients and shadows are evaluated in the
 shader. Ordinary frames use one pipeline and usually one draw call. Small images pack into a shared atlas.
 Effects that must read pixels (`filter: blur()`, `backdrop-filter`, polygon clips, group opacity) render into
-offscreen compositing layers. Canvas 2D is rasterized on the CPU and composited as a texture.
+offscreen compositing layers, which are reused while their content is unchanged. Canvas 2D and WebGPU canvases are
+textures on the renderer's device. See [Graphics](graphics.md).
 
 ## Replaceable parts
 

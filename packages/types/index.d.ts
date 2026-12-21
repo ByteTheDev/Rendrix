@@ -420,6 +420,84 @@ export interface RendrixTray extends EventTarget {
 }
 export const tray: { create(options?: RendrixTrayOptions): Promise<RendrixTray> };
 
+/** A uniform value: `f32`, `vec2f`, `vec3f`, `vec4f`, `mat4x4f` (column by column), or a CSS colour as a `vec4f`. */
+export type RendrixUniform = number | string | readonly number[] | Float32Array;
+/** Anything with pixels. A `GPUTexture` must be a filterable, single-sampled 2D texture with TEXTURE_BINDING usage. */
+export type RendrixShaderTexture = HTMLCanvasElement | OffscreenCanvas | ImageBitmap | ImageData | HTMLImageElement | { readonly width: number; readonly height: number; createView(): unknown };
+/** Why a shader does not compile, located in the code you passed. */
+export interface RendrixShaderError extends Error {
+  readonly name: "ShaderError";
+  /** Line and column count from 1; 0 when the problem has no place in your code. */
+  readonly messages: ReadonlyArray<{ readonly type: "error"; readonly message: string; readonly line: number; readonly column: number }>;
+}
+export interface RendrixShaderOptions<U extends Record<string, RendrixUniform>, T extends string> {
+  /** Uniforms to change; the others keep the defaults given to `createShader`. */
+  uniforms?: { [K in keyof U]?: RendrixUniform };
+  textures?: { [K in T]?: RendrixShaderTexture | null };
+  /** Redraw every frame. Defaults to whether the code reads `in.time`. */
+  animate?: boolean;
+  /** CSS pixels around the border box that the shader may also draw on. Default 0. */
+  margin?: number;
+}
+/** One element drawn through a shader. */
+export interface RendrixShaderEffect<U extends Record<string, RendrixUniform>, T extends string> {
+  readonly shader: RendrixShader<U, T>;
+  readonly element: Element;
+  set(options: Pick<RendrixShaderOptions<U, T>, "uniforms" | "textures">): this;
+  /** Draw the element normally again and free what the effect holds. */
+  dispose(): void;
+}
+export interface RendrixShader<U extends Record<string, RendrixUniform> = {}, T extends string = never> {
+  readonly label: string;
+  /** Rejects with a {@link RendrixShaderError}, which is also logged. */
+  readonly ready: Promise<RendrixShader<U, T>>;
+  /** Draw `element` and its content through the shader, replacing any effect it had. */
+  apply(element: Element, options?: RendrixShaderOptions<U, T>): RendrixShaderEffect<U, T>;
+  /** Remove the shader from every element and free it. */
+  dispose(): void;
+}
+export type RendrixComputeData = Float32Array | Int32Array | Uint32Array;
+export interface RendrixCompute {
+  readonly label: string;
+  readonly ready: Promise<RendrixCompute>;
+  /**
+   * Bind `buffers` to group 0 in order, dispatch, and resolve with the storage buffers afterwards.
+   * `{ uniform }` binds a uniform buffer, which is not returned.
+   */
+  run<T extends RendrixComputeData>(workgroups: number | readonly [number, number?, number?], buffers?: ReadonlyArray<T | { uniform: RendrixComputeData }>): Promise<T[]>;
+  dispose(): void;
+}
+export interface RendrixGraphicsStats {
+  /** Buffers and textures created through WebGPU and `gfx`, in bytes. */
+  memory: { bytes: number; budget: number };
+  /** Live objects by kind. */
+  resources: Record<string, number>;
+  /** Totals since the session started. */
+  webgpu: { submits: number; renderPasses: number; computePasses: number; draws: number; dispatches: number; pipelines: number; errors: number };
+  canvas2d: { primitives: number; draws: number; passes: number; submits: number; readbacks: number; textureBytes: number; accelerated: number };
+  canvases: Array<{ node: number; width: number; height: number; backend: "cpu" | "gpu" | "webgpu" }>;
+  /** The most recent GPU errors. */
+  errors: string[];
+}
+/** Shader effects on elements, compute, and GPU statistics. See docs/SHADERS.md. */
+export const gfx: {
+  /** Whether a GPU is attached. Always false in the web target, where the functions below throw. */
+  readonly supported: boolean;
+  readonly adapter: { readonly vendor: string; readonly description: string; readonly backend: string; readonly type: string; readonly driver: string } | null;
+  /** Compile `fn effect(in: EffectInput) -> vec4f`; `uniforms` gives names, types and defaults. */
+  createShader<U extends Record<string, RendrixUniform> = {}, T extends string = never>(descriptor: {
+    code: string;
+    uniforms?: U;
+    textures?: readonly T[] | Record<T, RendrixShaderTexture | null>;
+    animate?: boolean;
+    label?: string;
+  }): RendrixShader<U, T>;
+  createCompute(descriptor: { code: string; entryPoint?: string; constants?: Record<string, number>; label?: string }): RendrixCompute;
+  stats(): RendrixGraphicsStats;
+  /** Bytes WebGPU and `gfx` may hold in this session; more fails with an out-of-memory error. */
+  memoryBudget: number;
+};
+
 declare const rendrix: {
   version: string;
   engine: "rendrix";
@@ -433,6 +511,7 @@ declare const rendrix: {
   update: typeof update;
   globalShortcut: typeof globalShortcut;
   tray: typeof tray;
+  gfx: typeof gfx;
   sys: typeof sys;
   env: typeof env;
   process: typeof process;

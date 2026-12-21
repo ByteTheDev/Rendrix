@@ -115,6 +115,11 @@ impl Images {
         Some(entry)
     }
 
+    /// Queue everything decoded so far for upload again (the GPU lost it).
+    pub fn restage(&mut self) {
+        self.pending_upload = self.by_url.values().flatten().chain(self.svg_inline.values().map(|(_, _, _, e)| e)).cloned().collect();
+    }
+
     /// Number of decoded images waiting for GPU upload. Used by tests and the
     /// future per-frame upload budget; the drivers currently drain all.
     #[allow(dead_code)]

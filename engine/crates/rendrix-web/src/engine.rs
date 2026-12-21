@@ -61,6 +61,10 @@ fn to_val(v: &JsValue) -> Val {
         Val::Str(s)
     } else if js_sys::Array::is_array(v) {
         Val::List(js_sys::Array::from(v).iter().map(|x| to_val(&x)).collect())
+    } else if let Some(b) = v.dyn_ref::<js_sys::Uint8Array>() {
+        Val::Bytes(b.to_vec())
+    } else if let Some(b) = v.dyn_ref::<js_sys::ArrayBuffer>() {
+        Val::Bytes(js_sys::Uint8Array::new(b).to_vec())
     } else {
         Val::Undefined
     }
@@ -74,6 +78,7 @@ fn from_val(v: &Val) -> JsValue {
         Val::Num(n) => JsValue::from_f64(*n),
         Val::Str(s) => JsValue::from_str(s),
         Val::List(items) => items.iter().map(from_val).collect::<js_sys::Array>().into(),
+        Val::Bytes(b) => js_sys::Uint8Array::from(b.as_slice()).buffer().into(),
     }
 }
 

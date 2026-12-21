@@ -1,6 +1,44 @@
 //! wgpu device creation, windowed and headless.
 
+use std::sync::{Arc, Mutex};
+
+/// What the driver reported about a device outside any call: its loss, and errors no error scope
+/// caught. Every holder of a [`GpuContext`] clone sees the same state.
+#[derive(Default)]
+pub struct DeviceHealth {
+    lost: Mutex<Option<String>>,
+    errors: Mutex<Vec<String>>,
+}
+
+/// Uncaught errors kept for DevTools; later ones are only counted by the log.
+const MAX_ERRORS: usize = 32;
+
+impl DeviceHealth {
+    pub fn lost(&self) -> Option<String> {
+        self.lost.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Record the loss of the device (also how tests simulate one). The first reason wins.
+    pub fn mark_lost(&self, reason: String) {
+        self.lost.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(reason);
+    }
+
+    pub fn errors(&self) -> Vec<String> {
+        self.errors.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn error(&self, e: String) {
+        let mut errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+        if errors.len() < MAX_ERRORS {
+            eprintln!("[rendrix] GPU error: {e}");
+            errors.push(e);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct GpuContext {
+    pub health: Arc<DeviceHealth>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
@@ -63,14 +101,27 @@ impl GpuContext {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("rendrix device"),
-                required_features: wgpu::Features::empty(),
+                required_features: adapter.features() & optional_features(),
                 required_limits,
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: wgpu::Trace::Off,
             })
             .await
             .map_err(|e| format!("request device: {e}"))?;
-        Ok(GpuContext { instance, adapter, device, queue })
+        let health = Arc::new(DeviceHealth::default());
+        // The default handler aborts the process; a rejected command only loses that command.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let h = health.clone();
+            device.on_uncaptured_error(Box::new(move |e| h.error(e.to_string())));
+            let h = health.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+                    h.mark_lost(message);
+                }
+            });
+        }
+        Ok(GpuContext { health, instance, adapter, device, queue })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -82,6 +133,26 @@ impl GpuContext {
         let i = self.adapter.get_info();
         format!("{} ({:?})", i.name, i.backend)
     }
+}
+
+/// Features enabled when the adapter has them: the ones the WebGPU standard defines, which
+/// applications can then ask for. Nothing in the renderer depends on them.
+pub fn optional_features() -> wgpu::Features {
+    if cfg!(target_arch = "wasm32") {
+        return wgpu::Features::empty();
+    }
+    wgpu::Features::DEPTH_CLIP_CONTROL
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8
+        | wgpu::Features::TEXTURE_COMPRESSION_BC
+        | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+        | wgpu::Features::TEXTURE_COMPRESSION_ASTC
+        | wgpu::Features::TIMESTAMP_QUERY
+        | wgpu::Features::INDIRECT_FIRST_INSTANCE
+        | wgpu::Features::SHADER_F16
+        | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+        | wgpu::Features::BGRA8UNORM_STORAGE
+        | wgpu::Features::FLOAT32_FILTERABLE
+        | wgpu::Features::DUAL_SOURCE_BLENDING
 }
 
 /// Phone GPUs routinely miss the desktop default limits; older GLES devices also lack storage
@@ -105,7 +176,13 @@ fn mobile_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 fn desktop_limits(have: &wgpu::Limits) -> wgpu::Limits {
     let want = wgpu::Limits::default();
     if want.check_limits(have) {
-        return want;
+        // Sizes are free to raise and matter to canvases and WebGPU applications.
+        return wgpu::Limits {
+            max_texture_dimension_2d: have.max_texture_dimension_2d,
+            max_buffer_size: have.max_buffer_size,
+            max_storage_buffer_binding_size: have.max_storage_buffer_binding_size,
+            ..want
+        };
     }
     let base = if have.max_storage_buffers_per_shader_stage == 0 { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::downlevel_defaults() };
     base.using_resolution(have.clone())

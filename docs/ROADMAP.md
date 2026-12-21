@@ -1,7 +1,6 @@
 # Rendrix roadmap
 
-This page tracks open work on the current branch. See the [0.6.0 release notes](../RELEASE.md) and
-[changelog](../CHANGELOG.md) for shipped changes, and [COMPATIBILITY.md](COMPATIBILITY.md) for
+This page tracks open work on the current branch. See the [changelog](../CHANGELOG.md) for shipped changes, and [COMPATIBILITY.md](COMPATIBILITY.md) for
 feature-level status and test evidence.
 
 ## Current priorities
@@ -15,15 +14,22 @@ feature-level status and test evidence.
    without WebGPU and exercise a browser on a physical GPU. Browser-backed WebSockets, dedicated workers
    and storage have landed. Static import cycles and runaway-script interruption remain open.
 3. **Measure scaling and reduce mutation latency.** The [performance audit](PERFORMANCE_AUDIT.md)
-   records a quiet-machine median of 99.5 ms to first frame and 4.01 ms for a one-item text edit. Add
-   50k+ node coverage and repeat the measurements on another machine and GPU. Reaching the 3 ms
-   mutation goal depends on reducing the work Taffy does when a descendant invalidates a container.
+   records a one-item text edit under 3 ms since 0.6.6, which was the goal; earlier figures on that page
+   (99.5 ms to first frame, 4.01 ms per edit) predate that work. Add 50k+ node coverage and repeat the
+   measurements on another machine and GPU. What is left of an edit is mostly Taffy solving the container.
 4. **Close high-value compatibility gaps.** Prioritize rotated glyph runs in vertical writing modes,
    float interaction across containing blocks, percentage columns in auto-width tables and CSS mask
    sizing and positioning based on target applications. See the compatibility matrix for coverage.
 5. **Improve developer inspection.** `--inspect` produces a JSON snapshot, and `--devtools` adds a live
-   element picker, box model, computed styles and engine statistics. An attachable devtools protocol
-   remains open.
+   element picker, box model, computed styles, engine and graphics statistics. The attachable protocol
+   (`--devtools-port`, a CDP subset) landed in 0.6.6. Open: a debugger domain, network events and frame
+   timelines.
+6. **Take the 0.6.7 graphics work beyond one GPU.** WebGPU, GPU Canvas 2D, shader effects and the layer cache
+   have run on one Windows machine with an NVIDIA GPU. Run the graphics tests and
+   `bench graphics` on integrated and AMD/Intel GPUs, macOS (Metal), Linux and a phone, and exercise
+   recovery from a real driver reset. Open features: antialiased canvas edges, canvas `filter` and patterns,
+   external textures, GPU-side `transform`/`opacity` animation without a new display list, and WebGPU in the
+   web target and in workers. See [GRAPHICS.md](GRAPHICS.md) and [WEBGPU.md](WEBGPU.md).
 
 ## Known scope limits
 

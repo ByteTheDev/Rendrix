@@ -1,8 +1,11 @@
 //! Rendrix graphics: the display list, text shaping, the wgpu renderer, and Canvas 2D raster state.
 
 pub mod canvas;
+pub mod canvas_gpu;
+mod canvas_region;
 pub mod context;
 pub mod display;
+pub mod effects;
 pub mod gltf;
 pub mod renderer;
 pub mod scene3d;

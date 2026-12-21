@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Rendrix WebGPU</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="src/main.ts"></script>
+  </head>
+  <body>
+    <main>
+      <h1>WebGPU</h1>
+      <h2>Particles moved by a compute shader, under ordinary elements</h2>
+      <div class="stage">
+        <canvas id="particles" width="520" height="300"></canvas>
+        <div class="overlay">
+          <button id="pause">Pause</button>
+          <label>Pull <input id="pull" type="range" min="0" max="100" value="40" /></label>
+        </div>
+      </div>
+      <h2>Two more surfaces of the same device</h2>
+      <div class="row">
+        <canvas id="triangle" width="180" height="120"></canvas>
+        <canvas id="triangle-2" width="180" height="120"></canvas>
+      </div>
+      <p class="status" id="status">starting…</p>
+    </main>
+  </body>
+</html>

@@ -204,6 +204,10 @@ pub struct Session {
     modal_scope: Option<NodeId>,
     /// `Document::tree_epoch` at the last focus/semantics sync.
     synced_tree_epoch: u64,
+    /// Set while DevTools show graphics numbers: frames are then timed on the GPU and reported.
+    pub measure_gpu: bool,
+    /// What the last frame drew and the renderer's texture memory, while `measure_gpu` is set.
+    pub rendered: Option<(rendrix_gfx::renderer::FrameStats, u64)>,
 }
 
 /// Does this element act as a control through `role` alone (a `<div role=button>` and friends)?
@@ -250,7 +254,7 @@ impl Session {
         for (path, map) in &bundle.source_maps {
             js.add_source_map(path, &map.to_string());
         }
-        let mut session = Session { engine, js, input: InputState { window_focused: true, ..Default::default() }, clipboard, last_cursor: None, title: bundle.window_title(), bundle_name: bundle.name.clone(), modal_scope: None, synced_tree_epoch: 0 };
+        let mut session = Session { engine, js, input: InputState { window_focused: true, ..Default::default() }, clipboard, last_cursor: None, title: bundle.window_title(), bundle_name: bundle.name.clone(), modal_scope: None, synced_tree_epoch: 0, measure_gpu: false, rendered: None };
         session.js.set_worker_modules(bundle.modules.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         session.run_document_scripts(bundle)?;
         session.js.set_worker_network(bundle.permissions.network);
@@ -264,8 +268,8 @@ impl Session {
     /// A windowed session is also the only place that plays audio through the OS: `play()` opens
     /// the output device here, while headless sessions and every test keep the in-memory sink.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn new_native(bundle: &AppBundle, clipboard: Box<dyn Clipboard>, viewport: (f32, f32, f32), desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>>) -> Result<Session, String> {
-        Self::new_with_engine(bundle, clipboard, viewport, move |host| {
+    pub fn new_native(bundle: &AppBundle, clipboard: Box<dyn Clipboard>, viewport: (f32, f32, f32), desktop: Option<Box<dyn rendrix_js::desktop::DesktopBackend>>, gpu: rendrix_gfx::GpuContext) -> Result<Session, String> {
+        let make = move |host: Rc<RefCell<rendrix_js::DomHost>>| {
             {
                 let mut h = host.borrow_mut();
                 if let Some(d) = desktop {
@@ -274,7 +278,8 @@ impl Session {
                 h.set_media_output(rendrix_js::MediaOutput::Device);
             }
             Ok(Box::new(rendrix_js::quickjs::QuickJsEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
-        })
+        };
+        Self::new_with_engine_setup(bundle, clipboard, viewport, make, |s| s.js.attach_gpu(gpu))
     }
 
     /// Like [`Session::new`] on a caller-supplied JavaScript engine (the web driver passes the
@@ -309,7 +314,7 @@ impl Session {
         for (path, map) in &bundle.source_maps {
             js.add_source_map(path, &map.to_string());
         }
-        let mut session = Session { engine, js, input: InputState { window_focused: true, ..Default::default() }, clipboard, last_cursor: None, title: bundle.window_title(), bundle_name: bundle.name.clone(), modal_scope: None, synced_tree_epoch: 0 };
+        let mut session = Session { engine, js, input: InputState { window_focused: true, ..Default::default() }, clipboard, last_cursor: None, title: bundle.window_title(), bundle_name: bundle.name.clone(), modal_scope: None, synced_tree_epoch: 0, measure_gpu: false, rendered: None };
         session.js.set_worker_modules(bundle.modules.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         setup(&mut session);
         let script_start = Instant::now();
@@ -319,6 +324,22 @@ impl Session {
         session.js.set_worker_network(bundle.permissions.network);
         session.js.boot();
         Ok(session)
+    }
+
+    /// Note what `renderer` just drew, if anyone is looking.
+    pub fn observe(&mut self, renderer: &mut rendrix_gfx::Renderer) {
+        if self.measure_gpu || self.rendered.is_some() {
+            renderer.set_timing(self.measure_gpu);
+            self.rendered = self.measure_gpu.then(|| (renderer.frame_stats(), renderer.texture_bytes()));
+        }
+    }
+
+    /// Continue on another device after losing one. The renderer that goes with it starts empty, so
+    /// everything it needs is queued again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn replace_gpu(&mut self, ctx: rendrix_gfx::GpuContext) {
+        self.engine.borrow_mut().restage_images();
+        self.js.attach_gpu(ctx);
     }
 
     /// Route dedicated workers to the platform's own implementation (the web target passes the
@@ -1424,6 +1445,7 @@ impl Session {
         if tick.wants_frame {
             self.js.run_animation_frame(now * 1000.0);
         }
+        self.js.present_gpu();
         let flinging = self.step_fling();
         let long_press_due = self.step_long_press();
         let mut info = self.engine.borrow_mut().update(now);

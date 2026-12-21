@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+
+## 0.6.7
+
+### Added
+- **WebGPU.** `navigator.gpu` runs on the native GPU API: adapters and devices with real limits and features, buffers and textures, bind groups, WGSL, render and compute pipelines, asynchronous mapping, error scopes, device loss, and `canvas.getContext('webgpu')`. Unsupported features throw or report an error; they are listed in `docs/WEBGPU.md`. Types are opt-in from `packages/types/webgpu.d.ts`.
+- **Shaders.** `rendrix.gfx` applies a WGSL function to any element or canvas, with typed uniforms, textures and animation, and runs compute shaders. A shader sees only its element and what it was given. Compile errors carry the line and column of your source. See `docs/SHADERS.md`.
+- **Canvas 2D on the GPU** for canvases of at least 128×128. The software rasterizer remains for small canvases and where there is no GPU, and both produce the same picture within rounding.
+- **Layer cache and damage tracking.** A layer whose content is unchanged is composited from a kept texture, and on pages without layers only the changed area of a frame is redrawn. See `docs/GRAPHICS.md`.
+- Recovery from a lost GPU device: a new device is opened, images, canvases and shader effects are restored, and script is told through `device.lost`.
+- `rendrix.gfx.stats()`, `rendrix.gfx.memoryBudget`, a graphics section in DevTools, and `Rendrix.getGraphics` in the DevTools protocol. Nothing is measured unless asked.
+- Templates `webgpu` and `shader-playground`; examples `webgpu`, `shaders` and `canvas-2d`; `rendrix-runtime bench graphics`.
+
+### Fixed
+- Content that follows a nested layer keeps the transforms and clips of its ancestors. In 0.6.6 it lost them.
+- The `app-3d` walkthrough no longer depends on which face of the cube is under the pixel it probes.
+
+### Performance
+- Release builds of both versions, medians: 10,000 canvas shapes 92 → 25 ms, 60 large gradients 22 → 2.9 ms, `putImageData` of 512×512 277 → 1.2 ms, 1,000 labels 17 → 3.8 ms, 40 translucent cards with one changing 3.2 → 1.3 ms. DOM scenarios, startup and process memory are unchanged. Measured on one machine (Windows, RTX 3060); see `docs/PERFORMANCE_AUDIT.md`.
+
+### Changed
+- `wgpu-core` 25.0.2 is vendored with one change: losing a device no longer deadlocks while its resources are released (`engine/vendor/wgpu-core/RENDRIX-PATCHES.md`).
+- The Windows runtime is 0.87 MB (3.9 %) larger.
+
+### Known limits
+- Canvas 2D edges are still not antialiased, and `filter` and patterns on the context are not supported.
+- The graphics work was run on hardware only on Windows with an NVIDIA GPU. The web target has no WebGPU or shaders and draws Canvas 2D in software.
 ### Added
 - **System APIs (`rendrix.sys`, `rendrix.env`, `rendrix.process`, `rendrix.ipc`, `rendrix.app`)**: OS info, CPU/memory/battery/network/disk metrics, theme, monitor enumeration, permission-gated env vars and shell-free process spawning with output streaming, Unix domain socket IPC, single-instance locking, startup/protocol/file-association registration (Linux XDG), and deep-link polling.
 - **Filesystem expansion (`rendrix.fs`)**: Binary I/O, atomic writes, `stat`/`lstat`, `mkdir`/`remove`/`rename`/`copyFile`/`chmod`, temp files/dirs, advisory file locks, read-only `mmap` (`memmap2`), streaming chunk handles, directory watching, streaming checksums (`sha-1`/`256`/`384`/`512`, `crc32`), `dirSize`, `walkDir`, trash integration (Linux/macOS), GZIP, and ZIP/TAR archives with traversal protection.
@@ -12,6 +38,7 @@
 - **Security & permissions**: Expanded default-deny `Permissions`/`PermissionConfig` (`network_allowlist`, `network_server`, `env_read`/`write`, `process`/`process_allowlist`, `keychain`, `screen_capture`, `media_capture`, `background_service`, `db`, `max_execution_ms`, `max_memory_mb`, `csp`), runtime permission revocation, and Ed25519 detached signature verification (`rendrix.security.verifyEd25519`).
 - **Mobile & media**: Truthful `MobileBackend` capability abstraction (`rendrix.mobile`), `Player` playback rate control, WebVTT/SRT subtitle parser (`rendrix-media::subtitles`), and audio waveform RMS/peak/bucket analyzer (`rendrix-media::waveform`).
 - **CLI & packaging**: Added `info`, `inspect`, `benchmark`, `profile`, `test`, `audit`, `migrate`, `sbom` (CycloneDX 1.5), `licenses`, `verify`, `upgrade`, Linux `.deb`/Flatpak/AppImage metadata generators, config validation, and `database`/`service`/`utility` templates. Updated `packages/types/index.d.ts`.
+
 
 ## 0.6.6
 

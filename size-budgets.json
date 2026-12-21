@@ -9,16 +9,16 @@
   ],
   "budgets": {
     "win32-x64": {
-      "bytes": 24243200,
-      "measured": 23767552,
+"bytes": 25134080,
+      "measured": 24641216,
       "date": "2026-12-21",
-      "note": "PR #76 CI at db965d1, 1,500,160 B above the previous measurement. The runtime now includes native platform expansion modules (crypto_ext, compress, fs_ext, sys, db, net, mobile), Web Platform JS preludes (Streams, CompressionStream, MessageChannel, BroadcastChannel, URLPattern, PerformanceObserver, SubtleCrypto, indexedDB), window commands, rotating logging, and DevTools diagnostics. Budget uses the standard 2% headroom rounded up to KiB."
+      "note": "Combined graphics expansion and platform expansion. Budget combines the 0.6.7 graphics measurement and PR #76 platform additions; replace with CI size measurement. Standard 2% headroom."
     },
     "android-arm64": {
-      "bytes": 18392064,
-      "measured": 18030440,
+      "bytes": 18978816,
+      "measured": 18606312,
       "date": "2026-12-21",
-      "note": "PR #76 CI at db965d1, 755,456 B above the previous measurement. The runtime now includes native platform expansion modules (crypto_ext, compress, fs_ext, sys, db, net, mobile), Web Platform JS preludes (Streams, CompressionStream, MessageChannel, BroadcastChannel, URLPattern, PerformanceObserver, SubtleCrypto, indexedDB), window commands, rotating logging, and DevTools diagnostics. Budget uses the standard 2% headroom rounded up to KiB."
+      "note": "PR #77 Android CI run 50869783856 measured librendrix_runtime.so at 575,872 B above PR #76. The native runtime now includes WebGPU, WGSL effects, GPU Canvas 2D, layer caching and device recovery. The budget adds 2% headroom rounded up to KiB."
     }
   }
 }

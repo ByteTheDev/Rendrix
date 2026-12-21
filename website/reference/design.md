@@ -21,7 +21,7 @@ rendrix init my-app --template notes --theme atelier
 | `console` | Developer console: services, live log stream, command line | terminal |
 | `settings` | Preferences: section nav, profile form, switches, plan, danger zone | atelier |
 
-The plain templates (`app`, `form`, `list-detail`, `3d`) have no kit; add one with `--theme`.
+The plain templates (`app`, `form`, `list-detail`, `3d`, `webgpu`, `shader-playground`) have no kit; add one with `--theme`.
 Each designed template is a complete, working app. Start from the closest one and change the
 content and structure. That is faster than starting from an empty page and gives a better result.
 

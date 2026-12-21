@@ -92,6 +92,7 @@ pub struct ShadowItem {
     pub hole: [f32; 4],
 }
 
+/// Two text items are equal when they show the same shaped content, not merely equal text.
 #[derive(Debug, Clone)]
 pub struct TextItem {
     pub content: Arc<InlineContent>,
@@ -102,7 +103,13 @@ pub struct TextItem {
     pub width: f32,
 }
 
-#[derive(Debug, Clone)]
+impl PartialEq for TextItem {
+    fn eq(&self, o: &TextItem) -> bool {
+        Arc::ptr_eq(&self.content, &o.content) && self.x == o.x && self.y == o.y && self.width == o.width
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImageItem {
     pub image: ImageId,
     pub rect: [f32; 4],
@@ -140,7 +147,7 @@ pub struct MaskInfo {
     pub rect: [f32; 4],
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LayerInfo {
     /// Border box in logical pixels. The offscreen target is sized from its device-space AABB.
     pub rect: [f32; 4],
@@ -168,6 +175,8 @@ pub struct LayerInfo {
     /// `rect`) and composited as a quad through this homography, row-major
     /// `[x', y', w] = H · [x, y, 1]`, into the parent's coordinates.
     pub projection: Option<[f32; 9]>,
+    /// An application shader the layer's pixels go through before anything else here applies.
+    pub effect: Option<Arc<crate::effects::Effect>>,
 }
 
 impl LayerInfo {
@@ -184,10 +193,11 @@ impl LayerInfo {
             || self.blend != BlendMode::Normal
             || self.isolate
             || self.projection.is_some()
+            || self.effect.is_some()
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     /// Render everything up to the matching `PopLayer` into an offscreen texture and
     /// composite it with `LayerInfo`'s effects. Nested layers are supported.

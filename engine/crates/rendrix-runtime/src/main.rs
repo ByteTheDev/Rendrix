@@ -124,6 +124,10 @@ fn real_main(args: Args) -> Result<(), String> {
         return doctor();
     }
     if args.cmd == "bench" {
+        // `bench graphics`; RENDRIX_BENCH picks scenarios by part of their name
+        if args.path.as_ref().is_some_and(|p| p.to_str() == Some("graphics")) {
+            return rendrix_runtime::bench_graphics::run(std::env::var("RENDRIX_BENCH").ok().as_deref());
+        }
         let items = args.path.as_ref().and_then(|p| p.to_str()).and_then(|s| s.parse().ok()).unwrap_or(1000);
         return rendrix_runtime::bench::run(items, 30);
     }
