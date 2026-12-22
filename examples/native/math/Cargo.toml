@@ -1,0 +1,14 @@
+[workspace]
+[package]
+name="native-math"
+version="1.0.0"
+edition="2021"
+license="MIT"
+[lib]
+crate-type=["rlib","cdylib"]
+[features]
+dynamic=[]
+[dependencies]
+rendrix-native={path="../../../engine/crates/rendrix-native"}
+
+serde={version="1",features=["derive"]}

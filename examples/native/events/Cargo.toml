@@ -1,0 +1,13 @@
+[workspace]
+[package]
+name="native-events"
+version="1.0.0"
+edition="2021"
+license="MIT"
+[lib]
+crate-type=["rlib","cdylib"]
+[features]
+dynamic=[]
+[dependencies]
+rendrix-native={path="../../../engine/crates/rendrix-native"}
+

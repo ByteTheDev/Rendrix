@@ -1,5 +1,8 @@
 # Rendrix
 
+[Native module SDK preview](docs/NATIVE_MODULES.md) - Build trusted Rust, C and C++ extensions
+with generated TypeScript bindings for desktop QuickJS applications.
+
 **If you can build it with TypeScript, you should be able to build it with Rendrix.**
 
 Rendrix is a rendering engine and application runtime. Your TypeScript runs in an embedded JavaScript

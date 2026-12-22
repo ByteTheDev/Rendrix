@@ -1,0 +1,12 @@
+[package]
+name = "rendrix-native-macros"
+version = "0.7.0"
+edition = "2021"
+license = "MIT"
+[lib]
+doctest = false
+proc-macro = true
+
+[dependencies]
+syn = {version="2",features=["full"]}
+quote = "1"

@@ -232,11 +232,30 @@ impl Drop for Session {
     }
 }
 
+#[cfg(feature = "native-modules")]
+pub static NATIVE_MODULES: std::sync::OnceLock<(AppBundle, Vec<rendrix_native_host::Registration>)> = std::sync::OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn app_engine(_bundle: &AppBundle, host: Rc<RefCell<rendrix_js::DomHost>>) -> Result<Box<dyn rendrix_js::JsEngine>, rendrix_js::JsError> {
+    let engine = rendrix_js::quickjs::QuickJsEngine::new(host)?;
+    #[cfg(feature = "native-modules")]
+    if let Some((expected, modules)) = NATIVE_MODULES.get() {
+        let serialize = |app: &AppBundle| serde_json::to_vec(app).map_err(|e| rendrix_js::JsError { message: e.to_string(), stack: None });
+        if serialize(expected)? != serialize(_bundle)? {
+            return Err(rendrix_js::JsError { message: "native runtime is pinned to a different application bundle".into(), stack: None });
+        }
+        for module in modules {
+            engine.install_module(module)?;
+        }
+    }
+    Ok(Box::new(engine))
+}
+
 impl Session {
     /// Parse the bundle's document, install the runtime and run its scripts in document order.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(bundle: &AppBundle, clipboard: Box<dyn Clipboard>, viewport: (f32, f32, f32)) -> Result<Session, String> {
-        Self::new_with_engine(bundle, clipboard, viewport, |host| Ok(Box::new(rendrix_js::quickjs::QuickJsEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>))
+        Self::new_with_engine(bundle, clipboard, viewport, |host| app_engine(bundle, host))
     }
 
     /// Like [`Session::new`] with durable `localStorage` disabled (in-memory only), for scratch
@@ -277,7 +296,7 @@ impl Session {
                 }
                 h.set_media_output(rendrix_js::MediaOutput::Device);
             }
-            Ok(Box::new(rendrix_js::quickjs::QuickJsEngine::new(host)?) as Box<dyn rendrix_js::JsEngine>)
+            app_engine(bundle, host)
         };
         Self::new_with_engine_setup(bundle, clipboard, viewport, make, |s| s.js.attach_gpu(gpu))
     }

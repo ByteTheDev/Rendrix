@@ -108,6 +108,8 @@ pub trait JsEngine {
     fn call_global(&mut self, func: &str, args: Vec<Val>) -> Result<Val, JsError>;
     /// Drain the microtask (promise job) queue.
     fn run_jobs(&mut self) -> Result<(), JsError>;
+    #[cfg(feature = "native-modules")]
+    fn native_diagnostics(&self) -> Vec<serde_json::Value> { Vec::new() }
     fn memory_usage(&self) -> usize;
     fn memory_stats_json(&self) -> String {
         format!("{{\"memoryUsedSize\":{}}}", self.memory_usage())

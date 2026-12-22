@@ -75,10 +75,14 @@ function needRuntime(target) {
 
 export async function build(dir, opts = {}) {
   const t0 = Date.now();
-  const { bundle, project, warnings, sources } = await buildApp(dir, { typecheck: opts.typecheck !== false, checkJs: opts.checkJs === true });
+  const { bundle, project, warnings, sources } = await buildApp(dir, { typecheck: opts.typecheck !== false, checkJs: opts.checkJs === true, nativeRelease: opts.nativeRelease });
   for (const w of warnings) warn(w);
   const out = path.resolve(opts.out || path.join(project.dir, 'dist', `${project.name}.rdxapp`));
   await writeBundle(bundle, out);
+  if (project.plugins?.length) {
+    if (opts.runtime || isCrossTarget(resolveTarget(opts.target))) throw new BuildError('Native apps require a host-target source runtime');
+    project.runtime = (await import('./native.mjs')).linkApp(project,bundle,opts.nativeRelease);
+  }
   const s = bundleStats(bundle);
   ok(`built ${project.name}: ${s.modules} module${s.modules === 1 ? '' : 's'} (${(s.moduleBytes / 1024).toFixed(1)} KB JS), ${s.assets} asset${s.assets === 1 ? '' : 's'} in ${Date.now() - t0} ms → ${path.relative(process.cwd(), out)}`);
   return { out, bundle, project, sources };
@@ -120,8 +124,8 @@ export async function lintProjectCss(root) {
 }
 
 export async function run(dir, opts = {}) {
-  const { out } = await build(dir, opts);
-  const rt = needRuntime();
+  const { out, project } = await build(dir, opts);
+  const rt = project.runtime || needRuntime();
   const args = ['run', out, ...(opts.runtimeArgs || [])];
   const child = spawnSync(rt, args, { stdio: 'inherit' });
   return child.status ?? 1;
@@ -132,8 +136,10 @@ export async function pack(dir, opts = {}) {
   const version = await appVersion(path.resolve(dir), opts);
   // Linux packaging recursively clears a staging directory named with this version.
   if (/[\\/]/.test(version)) throw new BuildError('Invalid app version: path separators are not allowed');
-  const { bundle, project } = await build(dir, { ...opts, out: opts.bundleOut });
-  const rt = opts.runtime || needRuntime(target);
+  const { bundle, project } = await build(dir, { ...opts, nativeRelease: true, out: opts.bundleOut });
+  const rt = project.runtime || opts.runtime || needRuntime(target);
+  const stage = project.runtime ? (await import('./native.mjs')).stage : () => [];
+  if (project.runtime && opts.installer === 'nsis') throw new BuildError('Native apps do not yet support NSIS');
   const icon = await resolveIcon(project.dir, opts.icon);
   const dist = path.join(project.dir, 'dist');
 
@@ -153,6 +159,7 @@ export async function pack(dir, opts = {}) {
       appDir, project, version, runtime: rt, bundle, target, icon,
       icns: icnsFromIcon(icon, warn),
     });
+    stage(project, executable);
     const zipPath = path.join(path.dirname(appDir), `${project.name}-${version}-${target.key}.zip`);
     // --keepParent semantics: notarytool expects the .app folder itself inside the zip.
     await writeFile(zipPath, await zipDirectory(appDir, path.basename(appDir)));
@@ -174,6 +181,7 @@ export async function pack(dir, opts = {}) {
       root, project, version, runtime: rt, bundle, target,
       png: pngFromIcon(icon, warn),
     });
+    stage(project, executable);
     const tarPath = path.resolve(opts.out || path.join(dist, `${rootName}.tar.gz`));
     await writeFile(tarPath, await tarDirectory(root));
     ok(`packaged ${path.relative(process.cwd(), tarPath)} (${(statSync(executable).size / 1048576).toFixed(1)} MB standalone binary + desktop entry)`);
@@ -186,7 +194,7 @@ export async function pack(dir, opts = {}) {
   }
   const out = path.resolve(opts.out || path.join(dist, project.name + target.exe));
   await packExecutable(rt, bundle, out, target);
-  const artifacts = [out];
+  const artifacts = [out, ...stage(project, out)];
   ok(`packaged ${path.relative(process.cwd(), out)} (${(statSync(out).size / 1048576).toFixed(1)} MB, standalone; needs no Node, Bun or browser)`);
   let installer = null;
   if (opts.installer === 'nsis') {
@@ -268,7 +276,7 @@ async function finishPack(pack, opts) {
 }
 
 export async function dev(dir, opts = {}) {
-  const rt = needRuntime();
+  let rt;
   let child = null;
   let building = false, again = false, watched = new Set();
   // D2 incremental path: the last good bundle, diffed against each rebuild so the runtime can
@@ -292,8 +300,11 @@ export async function dev(dir, opts = {}) {
     if (building) { again = true; return; }
     building = true;
     try {
-      const { out, sources, bundle } = await build(dir, opts);
-      if (lastBundle) {
+      const { out, sources, bundle, project } = await build(dir, opts);
+      rt = project.runtime || needRuntime();
+      if (project.runtime) {
+        start(out);
+      } else if (lastBundle) {
         const { changed, removed } = diffModules(lastBundle.modules, bundle.modules);
         const sidecar = await writeHotUpdate(dir, bundle);
         const names = [...changed.map(k => `~${k}`), ...removed.map(k => `-${k}`)].slice(0, 5).join(' ');
@@ -313,8 +324,8 @@ export async function dev(dir, opts = {}) {
         const sidecar = await writeHotUpdate(dir, bundle);
         if (opts.hot === false) start(out); else startHot(out, sidecar);
       }
-      lastBundle = bundle;
-      sources.forEach(s => watched.add(path.dirname(s)));
+      lastBundle = project.runtime ? null : bundle;
+      for (const plugin of project.plugins || []) watched.add(plugin.dir);
       if (first) attachWatchers();
     } catch (e) {
       fail(e instanceof BuildError ? e.message : e.stack || String(e));
@@ -326,8 +337,7 @@ export async function dev(dir, opts = {}) {
   }
   let timer;
   function attachWatchers() {
-    const root = path.resolve(dir);
-    try {
+    for (const root of new Set([path.resolve(dir), ...watched])) try {
       watchers.push(watch(root, { recursive: true }, (_ev, file) => {
         if (!file || /(^|[\\/])(node_modules|dist|\.git|\.rendrix|target)([\\/]|$)/.test(file)) return;
         clearTimeout(timer);

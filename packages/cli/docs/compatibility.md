@@ -1,5 +1,17 @@
 # Compatibility matrix
 
+### Native module preview
+
+| Capability | Status |
+| --- | --- |
+| Rust SDK, C ABI 1, C++ helper, typed ES imports | 🟡 Tested on Windows x64 with the native example app |
+| Static and dynamic desktop linking | 🟡 Host builds from source. Linux and macOS unverified |
+| Async jobs and binary data | 🟡 Cooperative cancellation, bounded progress, one binary input per call |
+| Android, iOS, web, dedicated workers, cross-target packaging | ❌ Unsupported in the native module workflow |
+| OS sandbox for native extensions | ❌ Trusted in-process code only |
+
+See the [SDK guide](https://github.com/ByteTheDev/Rendrix/blob/main/docs/NATIVE_MODULES.md) for ownership and packaging constraints.
+
 Rendrix is **not a browser** and does not claim browser compatibility. This page lists what is
 implemented and covered by an automated test (✅), implemented with known gaps (🟡), and not
 implemented (❌). Anything not listed is not supported. Tests live next to the code:

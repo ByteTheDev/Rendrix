@@ -99,7 +99,7 @@ pub fn snapshot(session: &Session) -> Value {
         .map(|(level, msg)| json!({ "level": level, "message": msg }))
         .collect();
     let errors: Vec<&Value> = console.iter().filter(|c| c["level"] == "error").collect();
-    json!({
+    let snapshot = json!({
         "app": session.bundle_name,
         "viewport": { "width": vw, "height": vh, "scale": e.scale, "dark": e.dark },
         "stats": {
@@ -132,5 +132,12 @@ pub fn snapshot(session: &Session) -> Value {
         "permissions": session.js.host.borrow().permissions.to_json(),
         "console": console,
         "recent_errors": errors,
-    })
+    });
+    #[cfg(feature = "native-modules")]
+    let snapshot = {
+        let mut snapshot = snapshot;
+        snapshot["nativeModules"] = session.js.native_diagnostics().into();
+        snapshot
+    };
+    snapshot
 }

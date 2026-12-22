@@ -1,0 +1,16 @@
+[
+  {
+    "type": "eval",
+    "js": "void globalThis.nativeBench()"
+  },
+  {
+    "type": "wait",
+    "ms": 1800
+  },
+  {
+    "type": "expect",
+    "js": "globalThis.finished",
+    "equals": "true"
+  }
+]
+

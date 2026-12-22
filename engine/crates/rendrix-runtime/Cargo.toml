@@ -13,7 +13,11 @@ name = "rendrix_runtime"
 name = "rendrix-runtime"
 path = "src/main.rs"
 
+[features]
+native-modules = ["dep:rendrix-native-host", "rendrix-js/native-modules"]
+
 [dependencies]
+rendrix-native-host = { path = "../rendrix-native-host", optional = true }
 rendrix-core.workspace = true
 rendrix-dom.workspace = true
 rendrix-css.workspace = true

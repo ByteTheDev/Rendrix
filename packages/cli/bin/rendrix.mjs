@@ -21,6 +21,7 @@ Usage:
   rendrix init <dir> [--name N] [--template T] [--theme X]  create a new project (templates: ${templateNames().join(', ')})
   rendrix ui themes | ui add [dir] --theme X        add the rendrix/ui design kit (themes: ${themeNames().join(', ')})
   rendrix dev [dir] [--devtools] [--devtools-port P]  build, run with the overlay/protocol devtools, and rebuild on change
+  rendrix native init|build|check|test|types|inspect|package [dir] [rust|c|cpp] [--release]
   rendrix build [dir] [--out file] [--no-typecheck] [--check-js] compile to a .rdxapp bundle
   rendrix run [dir] [--devtools] [--devtools-port P]  build and run once
   rendrix check [dir] [--check-js] [--strict]       type-check, and flag CSS the engine ignores
@@ -129,6 +130,7 @@ function docs(opts) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  if (argv[0] === 'native') return (await import('../src/app/native.mjs')).nativeCommand(argv.slice(1));
   if (argv.includes('--help') || argv.includes('-h')) { console.log(HELP); return 0; }
   if (argv[0] === '--version') { console.log(VERSION); return 0; }
   const cmd = argv[0] && !argv[0].startsWith('-') ? argv.shift() : 'help';

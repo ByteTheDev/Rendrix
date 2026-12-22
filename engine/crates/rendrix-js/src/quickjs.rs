@@ -30,6 +30,8 @@ impl Loader for MapLoader {
 }
 
 pub struct QuickJsEngine {
+    #[cfg(feature = "native-modules")]
+    native: RefCell<Vec<(String, rendrix_native_host::Diagnostics)>>,
     rt: Runtime,
     ctx: rquickjs::Context,
     modules: ModuleMap,
@@ -118,6 +120,13 @@ fn install_native<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<dyn Host>>) -> QResult<(
 }
 
 impl QuickJsEngine {
+    #[cfg(feature = "native-modules")]
+    pub fn install_module(&self, module: &rendrix_native_host::Registration) -> Result<(), JsError> {
+        let diagnostics = self.ctx.with(|ctx| module.install(&ctx)).map_err(|message| JsError { message, stack: None })?;
+        self.native.borrow_mut().push((module.version.clone(), diagnostics));
+        Ok(())
+    }
+
     pub fn new(host: Rc<RefCell<dyn Host>>) -> Result<QuickJsEngine, JsError> {
         Self::with_cancellation(host, None)
     }
@@ -170,7 +179,10 @@ impl QuickJsEngine {
         }
         let ctx = rquickjs::Context::full(&rt).map_err(|e| JsError { message: e.to_string(), stack: None })?;
         ctx.with(|ctx| install_native(&ctx, host).map_err(|e| describe_exception(&ctx, e)))?;
-        Ok(QuickJsEngine { rt, ctx, modules, rejections, deadline, interrupted })
+        Ok(QuickJsEngine {
+            #[cfg(feature = "native-modules")]
+            native: RefCell::default(),
+            rt, ctx, modules, rejections, deadline, interrupted })
     }
 
     /// If the interrupt handler fired while this error was produced, the script was preempted by
@@ -244,6 +256,15 @@ impl JsEngine for QuickJsEngine {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "native-modules")]
+    fn native_diagnostics(&self) -> Vec<serde_json::Value> {
+        self.native.borrow().iter().filter_map(|(version, trace)| {
+            let mut data = trace.snapshot()?;
+            data["version"] = version.clone().into();
+            Some(data)
+        }).collect()
     }
 
     fn memory_usage(&self) -> usize {
