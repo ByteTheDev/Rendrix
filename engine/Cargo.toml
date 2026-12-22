@@ -3,6 +3,7 @@ resolver = "2"
 exclude = ["vendor"]
 members = [
     "crates/rendrix-native*",
+    "crates/rendrix-sched",
     "crates/rendrix-css",
     "crates/rendrix-dom",
     "crates/rendrix-media",
@@ -43,6 +44,7 @@ glam = "0.34"
 # wasm32 backend, so the web target keeps the page-backed mirror instead (see `rendrix-web`).
 rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
 
+rendrix-sched = { path = "crates/rendrix-sched" }
 rendrix-css = { path = "crates/rendrix-css" }
 rendrix-dom = { path = "crates/rendrix-dom" }
 rendrix-layout = { path = "crates/rendrix-layout" }

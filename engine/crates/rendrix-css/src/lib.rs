@@ -15,7 +15,7 @@ pub mod style;
 pub mod ua;
 pub mod values;
 
-pub use cascade::{compute_style, with_container_basis, Origin, RuleSet};
+pub use cascade::{compute_style, compute_style_shared, with_container_basis, Origin, RuleSet, StyleCache};
 pub use color::Color;
 pub use parser::{parse_declarations, Declaration, MediaContext, Stylesheet};
 pub use properties::{apply_declaration, ContainerInfo, StyleContext};

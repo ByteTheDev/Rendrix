@@ -244,7 +244,23 @@ my-app/
 | `window.title` | Default: `name`. |
 | `window.width`, `window.height` | Integers from 100 to 8192. Anything else falls back to 960 × 640. Ignored on phones. |
 | `permissions` | Everything is denied unless set. `fs_read` and `fs_write` are lists of directories. |
+| `rendering` | How the app uses the machine; see below. The defaults suit most apps. |
 | `mobile` | Android and iOS only; see [Mobile](mobile.md). |
+
+### rendering
+
+```json
+"rendering": { "threading": "auto", "workerThreads": "auto", "frameRate": "display", "powerMode": "balanced" }
+```
+
+| Key | Values |
+|---|---|
+| `threading` | `"auto"`: windows present from their own thread and large updates use worker threads. `"single"`: everything on one thread, for debugging or very small machines. |
+| `workerThreads` | `"auto"`, or 0 to 16 worker threads shared by all windows. |
+| `frameRate` | `"display"`, or a limit in frames per second (1 to 1000). |
+| `powerMode` | `"balanced"`; `"performance"` uses more cores for large updates; `"efficiency"` uses two threads and at most 60 frames per second. |
+
+What is drawn is the same with every setting.
 
 ## tsconfig.json
 

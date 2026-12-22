@@ -12,6 +12,7 @@ rendrix-css.workspace = true
 rendrix-dom.workspace = true
 rendrix-layout.workspace = true
 rendrix-gfx.workspace = true
+rendrix-sched.workspace = true
 image.workspace = true
 web-time = "1"
 

@@ -11,12 +11,14 @@ mod assets;
 mod boxtree;
 mod table;
 mod edit;
+pub mod motion;
 mod paint;
 mod style;
 
 pub use assets::{AssetProvider, DirAssets, ImageEntry, MapAssets};
 pub use edit::{EditOp, EditResult};
 pub use paint::{HitEntry, ScrollInfo};
+pub use motion::Motion;
 
 use assets::Images;
 use rendrix_css::animation::mat_apply;
@@ -68,6 +70,10 @@ pub struct EngineStats {
     pub restyles: u64,
     pub layouts: u64,
     pub full_restyles: u64,
+    /// Elements and generated boxes whose style was worked out, and those that reused the result
+    /// of an equal one in the same restyle.
+    pub style_computed: u64,
+    pub style_shared: u64,
     pub last_layout_micros: u64,
     pub last_style_micros: u64,
     pub last_paint_micros: u64,
@@ -137,6 +143,10 @@ pub struct Engine {
     layout: TaffyEngine,
     pub(crate) assets: Box<dyn AssetProvider>,
     pub(crate) images: RefCell<Images>,
+    /// Bytes of decoded pictures handed to the renderer per frame, so a page full of them does not
+    /// spend one long frame on copies. Unlimited by default.
+    pub upload_budget: usize,
+    uploads_left: std::cell::Cell<bool>,
     /// Current picture size per `<video>` node (what layout treats as its intrinsic size).
     pub(crate) video_frames: RefCell<HashMap<NodeId, (u32, u32)>>,
     /// Pictures waiting for the renderer to upload them under `video_image_id(node)`.
@@ -151,6 +161,10 @@ pub struct Engine {
     pub safe_area: [f32; 4],
     /// On-screen keyboard height in CSS px, exposed as `env(keyboard-inset-height)`.
     pub keyboard_h: f32,
+
+    /// Threads one frame of this engine may use, this one included. 1 keeps everything on the
+    /// calling thread; the result is the same for every value.
+    pub threads: usize,
 
     pub(crate) rules: RuleSet,
     pub(crate) rules_dirty: bool,
@@ -168,7 +182,11 @@ pub struct Engine {
     layout_result: LayoutResult,
     /// Container sizes from the last layout, used to evaluate `@container` during restyle.
     pub(crate) container_sizes: Arc<HashMap<u64, rendrix_css::ContainerInfo>>,
-    display: DisplayList,
+    /// Never changed once painted, so other threads can keep drawing it while the next one is made.
+    display: Arc<DisplayList>,
+    /// Note motion a presenter may advance on its own (see [`motion`]). Off by default.
+    pub record_motion: bool,
+    motions: Vec<motion::Motion>,
     hits: Vec<HitEntry>,
     scrolls: Vec<ScrollInfo>,
     rects: HashMap<NodeId, [f32; 4]>,
@@ -261,6 +279,8 @@ impl Engine {
             layout: TaffyEngine::new(),
             assets,
             images: RefCell::new(Images::default()),
+            upload_budget: usize::MAX,
+            uploads_left: Default::default(),
             video_frames: RefCell::new(HashMap::new()),
             video_uploads: RefCell::new(Vec::new()),
             viewport: (800.0, 600.0),
@@ -269,6 +289,7 @@ impl Engine {
             reduced_motion: false,
             safe_area: [0.0; 4],
             keyboard_h: 0.0,
+            threads: rendrix_sched::default_threads(),
             rules: RuleSet::new(),
             rules_dirty: true,
             rules_media_sig: None,
@@ -281,7 +302,9 @@ impl Engine {
             layout_tree: None,
             layout_result: LayoutResult::default(),
             container_sizes: Arc::new(HashMap::new()),
-            display: DisplayList::new(800.0, 600.0, Color::WHITE),
+            display: Arc::new(DisplayList::new(800.0, 600.0, Color::WHITE)),
+            record_motion: false,
+            motions: Vec::new(),
             hits: Vec::new(),
             scrolls: Vec::new(),
             rects: HashMap::new(),
@@ -367,8 +390,27 @@ impl Engine {
         self.text.borrow_mut().load_font(data);
     }
 
+    /// A picture and its size. Its pixels may still be on their way, see
+    /// [`Engine::decode_images_in_background`].
     pub fn image_entry(&self, url: &str) -> Option<ImageEntry> {
         self.images.borrow_mut().get(url, self.assets.as_ref())
+    }
+
+    /// A picture together with its pixels, waiting for them if necessary.
+    pub fn image_pixels(&self, url: &str) -> Option<ImageEntry> {
+        self.images.borrow_mut().get_pixels(url, self.assets.as_ref())
+    }
+
+    /// Decode large pictures on worker threads. They take part in layout at once, from the size in
+    /// their header, and appear in the first frame after their pixels arrive. Off by default: a
+    /// driver that draws a single frame wants everything in it.
+    pub fn decode_images_in_background(&mut self) {
+        self.images.get_mut().decode_in_background();
+    }
+
+    /// Pictures being decoded on worker threads.
+    pub fn images_decoding(&self) -> usize {
+        self.images.borrow().decoding()
     }
 
     /// Rasterized inline `<svg>` for `node` at `w`×`h` px (cached by markup + size).
@@ -389,9 +431,13 @@ impl Engine {
         std::mem::take(&mut self.freed_log)
     }
 
-    /// Images decoded since the last call; the renderer must upload them under their ids.
+    /// Images decoded since the last call; the renderer must upload them under their ids. At most
+    /// [`Engine::upload_budget`] bytes come at once; the rest asks for another frame.
     pub fn take_image_uploads(&self) -> Vec<ImageEntry> {
-        std::mem::take(&mut self.images.borrow_mut().pending_upload)
+        let mut images = self.images.borrow_mut();
+        let out = images.take_uploads(self.upload_budget);
+        self.uploads_left.set(!images.pending_upload.is_empty());
+        out
     }
 
     /// Show a decoded video picture for `node`. The picture is queued for upload under
@@ -435,7 +481,7 @@ impl Engine {
     }
 
     pub fn scenes_mut(&mut self) -> &mut rendrix_gfx::SceneStore {
-        self.display.scenes_mut()
+        Arc::make_mut(&mut self.display).scenes_mut()
     }
 
     pub fn remove_scene(&mut self, node: NodeId) {
@@ -515,6 +561,23 @@ impl Engine {
 
     pub fn display_list(&self) -> &DisplayList {
         &self.display
+    }
+
+    /// The last painted frame, to be drawn elsewhere.
+    pub fn display_snapshot(&self) -> Arc<DisplayList> {
+        self.display.clone()
+    }
+
+    /// Motion in the last painted frame (see [`Engine::record_motion`]). It refers to items of
+    /// that frame's display list.
+    pub fn take_motions(&mut self) -> Vec<motion::Motion> {
+        std::mem::take(&mut self.motions)
+    }
+
+    /// Whether drawing the last frame reads something scripts can change without a repaint: canvas
+    /// textures and effect uniforms. Such a frame has to be drawn before they run again.
+    pub fn draws_live_resources(&self) -> bool {
+        self.doc.has_canvas || !self.effects.is_empty()
     }
 
     pub fn caret_geometry(&self, content: &InlineContent, width: Option<f32>, byte: usize) -> (f32, f32, f32) {
@@ -637,7 +700,7 @@ impl Engine {
     /// Does the document need a new frame? Cheap check used by the frame scheduler.
     pub fn needs_update(&self) -> bool {
         let d = &self.doc.dirty;
-        d.all_style || d.layout || d.paint || !d.style_roots.is_empty() || !d.state_roots.is_empty() || self.doc.sheets_dirty || self.rules_dirty || self.viewport_changed || self.force_repaint || !self.anim.is_empty() || self.effect_running.get()
+        d.all_style || d.layout || d.paint || !d.style_roots.is_empty() || !d.state_roots.is_empty() || self.doc.sheets_dirty || self.rules_dirty || self.viewport_changed || self.force_repaint || self.motion_running() || self.effect_running.get() || self.uploads_left.get() || self.images.borrow().has_arrivals()
     }
 
     /// Bring styles, layout and paint up to date. When layout changes the size of a query
@@ -676,6 +739,12 @@ impl Engine {
         // when restyle is skipped it must read false (not the previous frame's value).
         self.style_layout_changed = false;
         let t0 = web_time::Instant::now();
+        let arrived = self.images.get_mut().collect();
+        self.doc.dirty.paint |= arrived.decoded > 0 || self.uploads_left.take();
+        if arrived.broken > 0 {
+            // Boxes were sized for a picture that does not exist.
+            self.doc.mark_all_style_dirty();
+        }
         let sheets_were_dirty = self.doc.sheets_dirty || self.rules_dirty;
         let rules_rebuilt = self.refresh_rules();
         // Sweep detached, unreferenced subtrees at most once a second.
@@ -728,7 +797,7 @@ impl Engine {
         let transitioning = self.tick_view_transition(now);
         let scrolling = self.tick_scroll(now) || snapping || transitioning;
         let (ended, ended_layout) = self.tick_motion(now);
-        let animating = !self.anim.is_empty() || scrolling || self.effect_running.get();
+        let animating = self.motion_running() || scrolling || self.effect_running.get();
 
         // Caret blink toggles need a repaint without any DOM change.
         let caret_state = self.focused_text_control().is_some() && self.caret_visible();
@@ -904,19 +973,15 @@ impl Engine {
                     tree.style = Arc::new(s);
                     let box_elapsed = t1.elapsed();
                     self.stats.last_box_build_micros += box_elapsed.as_micros() as u64;
-                    // Cold-start lever: on the first layout every text block is about to be
-                    // measured at min- and max-content, so its shaping is knowable now. Hand
-                    // the contents to the text system before Taffy runs; it decides whether
-                    // parallel prewarming pays off (`prewarm_parallel` no-ops below its
-                    // threshold). Later frames rely on incremental caching and never pay this.
-                    if is_first {
+                    // Layout measures every text block at min- and max-content, so what it needs
+                    // shaped is known now. The text system shapes what is new on the worker pool
+                    // when there is enough of it.
+                    if self.threads > 1 {
                         let mut contents = Vec::new();
                         collect_inline_texts(&tree, &mut contents);
-                        if !contents.is_empty() {
-                            let t_prewarm = web_time::Instant::now();
-                            self.text.borrow_mut().prewarm_parallel(&contents);
-                            self.stats.last_prewarm_micros = t_prewarm.elapsed().as_micros() as u64;
-                        }
+                        let t_prewarm = web_time::Instant::now();
+                        self.text.borrow_mut().prewarm_parallel(&contents, self.threads);
+                        self.stats.last_prewarm_micros = t_prewarm.elapsed().as_micros() as u64;
                     }
                     let t_taffy = web_time::Instant::now();
                     self.layout.calc_hint = calc_hint;
@@ -987,10 +1052,9 @@ impl Engine {
             let phase = (self.now - self.caret_epoch) * 2.0;
             self.caret_epoch + (phase.floor() + 1.0) / 2.0
         });
-        match (caret, self.snap_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        // Workers cannot wake the platform's event loop, so look again shortly.
+        let decoding = (self.images_decoding() > 0).then_some(self.now + 0.008);
+        [caret, self.snap_deadline(), decoding].into_iter().flatten().reduce(f64::min)
     }
 
     /// Viewport rects from the layout tree for boxes the painter did not reach, following
@@ -1016,9 +1080,10 @@ impl Engine {
     fn paint(&mut self) {
         self.effect_running.set(false);
         let Some(tree) = self.layout_tree.take() else {
-            let scenes = self.display.scenes.take();
-            self.display = DisplayList::new(self.viewport.0, self.viewport.1, Color::WHITE);
-            self.display.scenes = scenes;
+            let mut list = DisplayList::new(self.viewport.0, self.viewport.1, Color::WHITE);
+            list.scenes = self.display.scenes.clone();
+            self.display = Arc::new(list);
+            self.motions.clear();
             self.hits.clear();
             return;
         };
@@ -1045,8 +1110,11 @@ impl Engine {
             let content = self.bubble_content(message);
             painter.push_validation_bubble(rect, &content, self.bubble_colors());
         }
-        let paint::Painter { mut list, hits, scrolls, vt_ranges, .. } = painter;
+        let paint::Painter { mut list, hits, scrolls, vt_ranges, motions, .. } = painter;
+        self.motions = motions;
         if self.view_transition.is_some() {
+            // Rearranges the items the motions point at.
+            self.motions.clear();
             self.paint_view_transition(&mut list, &vt_ranges);
         }
         self.vt_ranges = vt_ranges;
@@ -1056,8 +1124,8 @@ impl Engine {
         }
         // Boxes culled from painting (outside a clip or the viewport) still have geometry.
         self.add_layout_rects(&tree, (0.0, 0.0), &mut rects, true);
-        list.scenes = self.display.scenes.take();
-        self.display = list;
+        list.scenes = self.display.scenes.clone();
+        self.display = Arc::new(list);
         self.hits = hits;
         self.scrolls = scrolls;
         self.rects = rects;
@@ -1143,7 +1211,7 @@ impl Engine {
     pub(crate) fn apply_float_clear(&mut self) -> bool {
         match self.layout_tree.as_mut() {
             Some(tree) => apply_float_clear(tree, &mut self.layout_result, &|url| {
-                self.images.borrow_mut().get(url, self.assets.as_ref())
+                self.images.borrow_mut().get_pixels(url, self.assets.as_ref())
             }),
             None => false,
         }

@@ -26,6 +26,9 @@ pub mod logging; // Phase 9: structured rotating logger & crash reports
 pub mod devtools; // R5.2: overlay inspector over the snapshot
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 pub mod devtools_protocol; // Attachable CDP-subset WebSocket protocol
+#[cfg(not(target_arch = "wasm32"))]
+pub mod present; // the render thread
+pub mod rendering;
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod window;

@@ -345,12 +345,9 @@ impl Session {
         Ok(session)
     }
 
-    /// Note what `renderer` just drew, if anyone is looking.
-    pub fn observe(&mut self, renderer: &mut rendrix_gfx::Renderer) {
-        if self.measure_gpu || self.rendered.is_some() {
-            renderer.set_timing(self.measure_gpu);
-            self.rendered = self.measure_gpu.then(|| (renderer.frame_stats(), renderer.texture_bytes()));
-        }
+    /// Note what the renderer drew last, if anyone is looking.
+    pub fn observe(&mut self, rendered: Option<(rendrix_gfx::renderer::FrameStats, u64)>) {
+        self.rendered = rendered.filter(|_| self.measure_gpu);
     }
 
     /// Continue on another device after losing one. The renderer that goes with it starts empty, so

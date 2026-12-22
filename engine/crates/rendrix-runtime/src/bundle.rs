@@ -91,6 +91,8 @@ pub struct AppBundle {
     pub assets: BTreeMap<String, Asset>,
     #[serde(default)]
     pub permissions: PermissionConfig,
+    #[serde(default)]
+    pub rendering: crate::rendering::RenderingConfig,
 }
 
 fn default_width() -> u32 {
@@ -170,6 +172,7 @@ impl AppBundle {
     fn from_directory_impl(dir: &Path, cli: CliLookup<'_>) -> Result<AppBundle, String> {
         let manifest = dir.join("rendrix.json");
         let has_manifest = manifest.is_file();
+        let mut rendering = crate::rendering::RenderingConfig::default();
         let (mut name, mut title, mut width, mut height, mut entry, mut perms) = (
             dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "app".into()),
             String::new(),
@@ -199,6 +202,7 @@ impl AppBundle {
             if let Ok(p) = serde_json::from_value::<PermissionConfig>(v["permissions"].clone()) {
                 perms = p;
             }
+            rendering = v["rendering"].clone().into();
         }
         let html_path = dir.join(&entry);
         let html = std::fs::read_to_string(&html_path).map_err(|e| format!("{}: {e}", html_path.display()))?;
@@ -248,7 +252,7 @@ impl AppBundle {
                 report.summary()
             ));
         }
-        Ok(AppBundle { format: FORMAT.into(), name, title, width, height, html, modules, source_maps: BTreeMap::new(), assets, permissions: perms })
+        Ok(AppBundle { format: FORMAT.into(), name, title, width, height, html, modules, source_maps: BTreeMap::new(), assets, permissions: perms, rendering })
     }
 
     /// Load from a `.rdxapp` file, a directory, or the trailer of the running executable.

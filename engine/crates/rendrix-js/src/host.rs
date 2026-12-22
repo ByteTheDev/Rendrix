@@ -2465,8 +2465,9 @@ impl Host for DomHost {
                 }
                 Val::Bool(matched)
             }
+            // Width, height, and whether the pixels are there yet.
             "image_info" => match doc!().image_entry(&s(a, 0)) {
-                Some(i) => Val::List(vec![Val::Num(i.width as f64), Val::Num(i.height as f64)]),
+                Some(i) => Val::List(vec![Val::Num(i.width as f64), Val::Num(i.height as f64), Val::Bool(i.is_decoded())]),
                 None => Val::Null,
             },
             "add_stylesheet" => {

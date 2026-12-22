@@ -13,6 +13,7 @@ import { resolveIcon, icnsFromIcon, pngFromIcon } from './icon.mjs';
 import { writeManifest, resolveSignCommand, signArtifact, notarizeArtifact, findSigntool, findCodesign } from '../signing.mjs';
 import { buildNsis } from '../installer/nsis.mjs';
 import { mobileConfig, writeApk, writeIosApp, signIosApp, writeIpa, androidSdkRoot } from './mobile.mjs';
+import { renderingErrors } from './rendering.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cliRoot = path.resolve(here, '..', '..');
@@ -736,6 +737,8 @@ export async function inspectProjectConfig(dir) {
       }
     }
   }
+
+  errors.push(...renderingErrors(raw.rendering));
 
   const entry = raw.entry === undefined ? 'index.html' : raw.entry;
   if (typeof entry !== 'string' || !entry.trim()) {
