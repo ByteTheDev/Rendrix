@@ -1,0 +1,10 @@
+{
+  "name": "rendrix-short",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "audio": "sh scripts/mix.sh",
+    "studio": "cd .. && remotion studio short/src/index.ts --public-dir short/public",
+    "render": "cd .. && remotion render short/src/index.ts Short short/out/rendrix-short.mp4 --public-dir short/public --image-format png --pixel-format yuv420p --codec h264 --crf 18 --overwrite"
+  }
+}
